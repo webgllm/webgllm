@@ -73,13 +73,34 @@ test("the thinking tracker reads thinking from the text alone, as the splitter d
 })
 
 test("the thinking tracker counts a token whose text the stream decoder held back, not the close it came out with", () => {
-  // LFM3's "<think>\uFFFD</think>": the decoder emits nothing for the middle token, then "\uFFFD</think>" with the close.
+  const utf8 = (text: string) => new TextEncoder().encode(text)
+  // LFM3's "<think>\uFFFD</think>": the decoder emits nothing for the middle token (an invalid byte), then "\uFFFD</think>" with the close.
   const t = createThinkingTracker({ startsInThinking: false })
-  for (const text of ["<think>", "", "\uFFFD</think>", "Hi"]) t.observe(text)
+  for (const [text, bytes] of [["<think>", utf8("<think>")], ["", Uint8Array.of(0xff)], ["\uFFFD</think>", utf8("</think>")], ["Hi", utf8("Hi")]] as const) t.observe(text, bytes)
   assert.equal(t.thinking, false)
   assert.equal(t.tokens, 1)
   // After some thinking too, and with the held text emitted beside more of the thought.
   const u = createThinkingTracker({ startsInThinking: true })
-  for (const text of ["plan", "", "\uFFFD more", "</think>"]) u.observe(text)
+  for (const [text, bytes] of [["plan", utf8("plan")], ["", Uint8Array.of(0xff)], ["\uFFFD more", utf8(" more")], ["</think>", utf8("</think>")]] as const) u.observe(text, bytes)
   assert.equal(u.tokens, 3)
+})
+
+test("the thinking tracker counts the thought's tokens by their own bytes, wherever the decoder puts their text", () => {
+  const b = (...bytes: number[]) => Uint8Array.from(bytes)
+  const utf8 = (text: string) => new TextEncoder().encode(text)
+  // "\u{1F307}" (F0 9F 8C 87) in two tokens: the decoder emits nothing, then the whole emoji. Two tokens of thought.
+  const emoji = createThinkingTracker({ startsInThinking: false })
+  emoji.observe("<think>", utf8("<think>"))
+  emoji.observe("", b(0xf0, 0x9f))
+  emoji.observe("\u{1F307}", b(0x8c, 0x87))
+  emoji.observe("</think>", utf8("</think>"))
+  assert.equal(emoji.thinking, false)
+  assert.equal(emoji.tokens, 2)
+  // One token whose bytes decode to two replacement characters, emitted with the close: one token of thought.
+  const two = createThinkingTracker({ startsInThinking: false })
+  two.observe("<think>", utf8("<think>"))
+  two.observe("", b(0xe2, 0x82))
+  two.observe("\uFFFD\uFFFD</think>", utf8("</think>"))
+  assert.equal(two.thinking, false)
+  assert.equal(two.tokens, 1)
 })

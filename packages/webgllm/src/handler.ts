@@ -1787,7 +1787,7 @@ async function generate(request: GenerateRequest) {
     policy.drawn(t)
     history.push(t)
     // The thinking's tokens, as the reply reader reads them, when no budget counts them.
-    if (!thinkingBudget) thought.observe(text)
+    if (!thinkingBudget) thought.observe(text, tokenizer.tokenBytes(t))
     // A "required" call is written once the answer has a call's opening
     // marker and then its closing one. What's answer and what's thinking is
     // read from the text as the reply reader reads it (tags split across
