@@ -84,6 +84,37 @@ test("outside a call nothing is constrained; inside a thought, the marker isn't 
   assert.equal(g.calling, true)
 })
 
+test("a <think> opens a thought only where the reply reader opens one: at the start of the reply", async () => {
+  // Text outside a call, one byte or special token at a time (nothing is constrained there).
+  const say = (g: ToolCallGrammar, parts: Array<number | string>) => {
+    for (const part of parts) for (const id of typeof part === "number" ? [part] : [...part].map((c) => c.charCodeAt(0))) g.observe(id)
+  }
+  // After answer text, <think> is text to the reader, so a call after it is a call and is held to its tool.
+  for (const think of [THINK, "<think>"]) {
+    const g = grammar("lfm3")
+    say(g, ["Hello", think])
+    g.observe(START)
+    assert.equal(g.calling, true)
+    await write(g, ["\n<function=", "get_weather", ">\n"])
+    await g.ready()
+    assert.ok(!allowed(g.mask(), idOf("</function>\n")), "city is still required")
+  }
+  // At the start (after whitespace too), it opens a thought, as before.
+  for (const lead of ["", " \n"]) {
+    for (const think of [THINK, "<think>"]) {
+      const g = grammar("lfm3")
+      say(g, [lead, think])
+      g.observe(START)
+      assert.equal(g.calling, false)
+    }
+  }
+  // After a thought has closed, another <think> is text too (the reader keeps it in the answer).
+  const g = grammar("lfm3")
+  say(g, [THINK, "plan", THINK_END, THINK, "x"])
+  g.observe(START)
+  assert.equal(g.calling, true)
+})
+
 test("XML: a call to an offered tool, required parameters first, strings raw, other values held to their schema", async () => {
   const g = grammar("lfm3")
   g.observe(START)

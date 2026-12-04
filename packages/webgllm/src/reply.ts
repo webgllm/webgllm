@@ -18,6 +18,53 @@ function partialTag(text: string, tag: string) {
 export type ReplyPiece = { kind: "thinking" | "answer"; text: string }
 
 /**
+ * Whether a reply is inside a thought, token by token, as the splitter below
+ * reads it: a `<think>` (the marker token, or the tag written as text)
+ * opens one only as the reply's first text; once there's answer text, a
+ * call or a closed thought, it's answer text. A `</think>` closes one.
+ */
+export function createThinkingTracker(o: { think: number | null; thinkEnd: number | null; startsInThinking: boolean }) {
+  let thinking = o.startsInThinking
+  let canThink = !o.startsInThinking
+  // The reply's text while a `<think>` still opens a thought; its last characters, for a `</think>` written as text.
+  let lead = ""
+  let tail = ""
+  return {
+    get thinking() {
+      return thinking
+    },
+    /** Takes in a token of the reply and its text. */
+    observe(token: number, text: string) {
+      if (token === o.think) {
+        if (canThink) thinking = true
+        canThink = false
+        return
+      }
+      if (token === o.thinkEnd) {
+        thinking = false
+        canThink = false
+        return
+      }
+      if (canThink) {
+        lead = (lead + text).trimStart()
+        if (lead.startsWith(THINK_OPEN)) {
+          thinking = true
+          canThink = false
+          tail = lead.slice(THINK_OPEN.length)
+        } else if (!THINK_OPEN.startsWith(lead)) canThink = false
+        return
+      }
+      if (!thinking) return
+      tail = (tail + text).slice(-16)
+      if (tail.includes(THINK_CLOSE)) {
+        thinking = false
+        tail = ""
+      }
+    }
+  }
+}
+
+/**
  * Splits a reply into thinking and answer while it streams. A reply that
  * starts with `<think>` is thinking until `</think>`; the rest is the
  * answer, with any stray close left out. Tags split across tokens are held

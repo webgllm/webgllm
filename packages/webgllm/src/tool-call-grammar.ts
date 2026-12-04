@@ -43,6 +43,7 @@
 import { StructuredOutputError, tokenAllowed } from "./constraint/index.js"
 import type { Constraint } from "./constraint/index.js"
 import type { ChatTool } from "./tokenizer.js"
+import { createThinkingTracker } from "./reply.js"
 import { closeObjects } from "./tool-choice.js"
 import type { ToolFormat } from "./tool-calls.js"
 import { isString, mayBeString, toolSchema, valueSchema } from "./tool-schemas.js"
@@ -421,9 +422,8 @@ export type ToolCallGrammarOptions = {
 /** A reply's tool calls, held to their tools as they're written (see the file's comment). */
 export class ToolCallGrammar {
   private state: State | null = null
-  private thinking: boolean
-  /** The reply's last few characters outside a call, for thinking tags split across ordinary tokens. */
-  private tail = ""
+  /** Whether the reply is in a thought (no call is read there), as the reply reader reads it. */
+  private readonly thinking: ReturnType<typeof createThinkingTracker>
   /** The JSON value being written, and the state after it. */
   private sub: Constraint | undefined
   private after: State | undefined
@@ -451,7 +451,7 @@ export class ToolCallGrammar {
   private readonly tools: Array<Tool>
 
   constructor(private readonly o: ToolCallGrammarOptions) {
-    this.thinking = o.startsInThinking
+    this.thinking = createThinkingTracker(o)
     this.tools = o.tools.map(toolSchema)
   }
 
@@ -621,17 +621,8 @@ export class ToolCallGrammar {
   observe(token: number) {
     const s = this.state
     if (s === null || s.k === "end") {
-      // Thinking as the reply reader reads it: its special tokens, or its tags written as text.
-      if (token === this.o.think) this.thinking = true
-      else if (token === this.o.thinkEnd) this.thinking = false
-      else if (!this.thinking && token === this.o.start && (s === null || this.o.parallel)) this.state = this.begin()
-      else {
-        this.tail = (this.tail + decoder.decode(this.o.vocab.bytes[token] ?? new Uint8Array(0))).slice(-16)
-        const open = this.tail.lastIndexOf("<think>"), close = this.tail.lastIndexOf("</think>")
-        if (open > close) this.thinking = true
-        else if (close > open) this.thinking = false
-        if (open >= 0 || close >= 0) this.tail = ""
-      }
+      if (!this.thinking.thinking && token === this.o.start && (s === null || this.o.parallel)) this.state = this.begin()
+      this.thinking.observe(token, decoder.decode(this.o.vocab.bytes[token] ?? new Uint8Array(0)))
       return
     }
     if (s.k === "special") {

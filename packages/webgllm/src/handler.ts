@@ -28,7 +28,7 @@ import { createSampler, draw, drawAt, logprobsOf, verify, verifyAt } from "./sam
 import { download, incumbentGpuTuning, previousGpuTuning, readGpuNotes, saveManifest, sharedGpuTuning, storedFile, writeGpuNote } from "./storage.js"
 import { loadTokenizer } from "./tokenizer.js"
 import type { Tokenizer } from "./tokenizer.js"
-import { createThinkingSplitter, THINK_OPEN } from "./reply.js"
+import { createThinkingSplitter, createThinkingTracker, THINK_OPEN } from "./reply.js"
 import { withCallsInText } from "./tool-calls.js"
 import { callVocab, ToolCallGrammar } from "./tool-call-grammar.js"
 import { budgetWrapUp, createThinkingBudget, templateClosing } from "./thinking-budget.js"
@@ -1760,6 +1760,9 @@ async function generate(request: GenerateRequest) {
   stats.firstTokenMs = firstTokenAt - requested
   const decoder = tokenizer.createStreamDecoder({ skipSpecialTokens: false })
   const eos = tokenizer.specialTokens.eos
+  // (Counts the thinking's tokens where there's no budget to: see thinkingBudget.stats.)
+  const thought = createThinkingTracker({ ...tokenizer.specialTokens, startsInThinking })
+  let thinkingTokens = 0
   // Prompt and reply so far, where drafts are looked up.
   const history = prompt.slice()
   // Writes out a token of the reply; false once the reply is over.
@@ -1783,6 +1786,11 @@ async function generate(request: GenerateRequest) {
     policy.drawn(t)
     history.push(t)
     const text = decoder.push(t)
+    if (!thinkingBudget) {
+      // The thinking's tokens, as the reply reader reads them, when no budget counts them.
+      if (thought.thinking && t !== tokenizer.specialTokens.think && t !== tokenizer.specialTokens.thinkEnd) thinkingTokens++
+      thought.observe(t, text)
+    }
     // A "required" call is written once the answer has a call's opening
     // marker and then its closing one. What's answer and what's thinking is
     // read from the text as the reply reader reads it (tags split across
@@ -1933,6 +1941,7 @@ async function generate(request: GenerateRequest) {
   if (cacheEnabled) engine.snapshot()
   stats.decodeMs = performance.now() - firstTokenAt
   if (thinkingBudget) Object.assign(stats, thinkingBudget.stats)
+  else if (thinkingTokens) stats.thinkingTokens = thinkingTokens
   // Programs the warm-up missed compile mid-request: worth knowing.
   const compiled = engine.gpu.compiled.count - compiledBefore
   if (compiled > 0) {
