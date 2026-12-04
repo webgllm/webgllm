@@ -41,7 +41,7 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
   import { CodedError } from './worker-errors.js';
   import { createSampler, draw, drawAt, logprobsOf, verify, verifyAt } from './sampler.js';
   import { DraftPolicy, draftTimes, lookupDraft } from './draft.js';
-  import { createThinkingSplitter, THINK_OPEN } from './reply.js';
+  import { createThinkingSplitter, createThinkingTracker, THINK_OPEN } from './reply.js';
   const MAX_CHUNKS = 64, TUNING = { draftMatch: 2, draftStart: 4, guessDrafts: 0 };
   const DRAFTS = 7, GUESS_MIN_HITS = 0.6, GUESS_WINDOW = 16, draftCosts = new WeakMap();
   // (Text prompts: the image steps pass the prompt through; image-input.test.ts covers them.)
@@ -361,19 +361,38 @@ test("the penalties apply inside a constrained answer too, as llama.cpp's do", a
   assert.deepEqual(new Set(s.penalties.map(String)), new Set(["1.1,1.5"]))
 })
 
-test("with thinking switched off, the reply can't open or close thinking", async () => {
-  const s = scripted([id("Hello")])
+test("with thinking switched off, the reply may still write the thinking markers, as llama.cpp's may", async () => {
+  // LFM3 sometimes reasons in its answer anyway and ends that with `</think>`; masking it out left it looping.
+  const s = scripted([id("Hello"), THINK_END, id(" world")])
   await s.generate(request({ thinking: false }))
-  const mask = s.masks.find((m) => m !== null)
-  assert.ok(mask, "a mask is applied")
-  const allowed = (t: number) => (mask[t >>> 5] & (1 << (t & 31))) !== 0
-  assert.equal(allowed(THINK), false)
-  assert.equal(allowed(THINK_END), false)
-  assert.equal(allowed(id("Hello")), true)
-  // Thinking left to the template (or on) is untouched.
-  const on = scripted([id("Hello")])
-  await on.generate(request({ thinking: undefined }))
-  assert.deepEqual(on.masks.filter((m) => m !== null), [])
+  assert.deepEqual(s.masks.filter((m) => m !== null), [])
+  assert.equal(text(s.messages), "Hello</think> world")
+})
+
+test("the thinking's tokens are counted without a budget too, as the reply reader reads the thinking", async () => {
+  // Thinking off, a thought the reply opens itself at its start: one token of thinking.
+  const off = scripted([THINK, id(" hm"), THINK_END, id("Hello")])
+  await off.generate(request({ thinking: false }))
+  assert.equal(done(off.messages).stats.thinkingTokens, 1)
+  // Thinking on, no budget.
+  const on = scripted([THINK, id(" hm"), id(" hm"), THINK_END, id("Hello")])
+  await on.generate(request({ thinking: true }))
+  assert.equal(done(on.messages).stats.thinkingTokens, 2)
+  // A closing tag written as ordinary tokens isn't thinking: none in an empty thought, one beside " hm".
+  const split = scripted([THINK, id("</thi"), id("nk>"), id("Hello")])
+  await split.generate(request({ thinking: false }))
+  assert.equal(done(split.messages).stats.thinkingTokens, undefined)
+  const splitOne = scripted([THINK, id(" hm"), id("</thi"), id("nk>"), id("Hello")])
+  await splitOne.generate(request({ thinking: false }))
+  assert.equal(done(splitOne.messages).stats.thinkingTokens, 1)
+  // Text that only looked like the start of a close is thinking.
+  const notClose = scripted([THINK, id("</thi"), id(" hm"), THINK_END, id("Hello")])
+  await notClose.generate(request({ thinking: false }))
+  assert.equal(done(notClose.messages).stats.thinkingTokens, 2)
+  // A <think> after answer text is answer text: no thinking.
+  const late = scripted([id("Hello"), THINK, id(" hm"), THINK_END])
+  await late.generate(request({ thinking: false }))
+  assert.equal(done(late.messages).stats.thinkingTokens, undefined)
 })
 
 const logprobs = (messages: WorkerResponse[]) =>
@@ -385,9 +404,8 @@ test("logprobs: each written token's log probability, with its likeliest alterna
   assert.equal(text(s.messages), "Hello world")
   const scored = logprobs(s.messages)
   assert.deepEqual(scored.map((l) => l.token), ["Hello", " world"])
-  // 64 logits: one at 4, one at 2 (the token scripted next), 60 at 0, and
-  // the two thinking markers out (the request has thinking off).
-  const z = Math.log(Math.exp(4) + Math.exp(2) + 60)
+  // 64 logits: one at 4, one at 2 (the token scripted next), 62 at 0.
+  const z = Math.log(Math.exp(4) + Math.exp(2) + 62)
   assert.ok(Math.abs(scored[0].logprob - (4 - z)) < 1e-5)
   assert.deepEqual(scored[0].top_logprobs.map((l) => l.token), ["Hello", " world"])
   assert.ok(Math.abs(scored[0].top_logprobs[1].logprob - (2 - z)) < 1e-5)

@@ -15,7 +15,108 @@ function partialTag(text: string, tag: string) {
   return 0
 }
 
+const utf8 = new TextEncoder()
+const CLOSE_BYTES = utf8.encode(THINK_CLOSE)
+
+/** Where `needle` first starts in `bytes`, or -1. */
+function indexOfBytes(bytes: Uint8Array, needle: Uint8Array) {
+  outer: for (let i = 0; i + needle.length <= bytes.length; i++) {
+    for (let j = 0; j < needle.length; j++) if (bytes[i + j] !== needle[j]) continue outer
+    return i
+  }
+  return -1
+}
+
+/** Length of the longest end of `bytes` that could be the start of `needle`. */
+function partialBytes(bytes: Uint8Array, needle: Uint8Array) {
+  for (let n = Math.min(needle.length - 1, bytes.length); n > 0; n--) {
+    let match = true
+    for (let j = 0; j < n; j++) if (bytes[bytes.length - n + j] !== needle[j]) { match = false; break }
+    if (match) return n
+  }
+  return 0
+}
+
 export type ReplyPiece = { kind: "thinking" | "answer"; text: string }
+
+/**
+ * Whether a reply is inside a thought, token by token, and how many of its
+ * tokens are the thought's text, read from the reply's text alone, as the
+ * splitter below reads it (a marker token's text is its tag). A `<think>`
+ * opens a thought only as the reply's first text, after nothing but
+ * whitespace; anywhere else it's text, the answer's or the thought's. A
+ * `</think>` closes one. A token is the thought's when any of its text is.
+ */
+export function createThinkingTracker(o: { startsInThinking: boolean }) {
+  let thinking = o.startsInThinking
+  let canThink = !o.startsInThinking
+  // The reply's text while a `<think>` still opens a thought.
+  let lead = ""
+  let counted = 0
+  // Inside a thought, by bytes (each token's own, wherever the stream decoder
+  // puts its text): the end that may be the start of a `</think>` written as
+  // text, and the tokens that lie wholly in it, not yet counted. (A token may
+  // be counted for its first bytes and still hold the start of the close,
+  // like LFM3's " </".) The close is ASCII, which UTF-8 never splits or
+  // hides, so it's found in the bytes where the reader finds it in the text.
+  let tail = new Uint8Array(0)
+  let heldTokens: Array<number> = []
+
+  /** Takes in a thought's bytes, one token's (or what's after a tag written as text, as part of its token). */
+  const thoughtBytes = (bytes: Uint8Array) => {
+    const all = new Uint8Array(tail.length + bytes.length)
+    all.set(tail)
+    all.set(bytes, tail.length)
+    const close = indexOfBytes(all, CLOSE_BYTES)
+    // Bytes before the close (or before what may begin one) are the thought's;
+    // each token with any of them is counted. Held tokens end the tail; this one ends `all`.
+    const known = close >= 0 ? close : all.length - partialBytes(all, CLOSE_BYTES)
+    const tokens = [...heldTokens, bytes.length]
+    let at = tail.length - heldTokens.reduce((sum, n) => sum + n, 0)
+    let i = 0
+    for (; i < tokens.length && at < known; i++) {
+      counted++
+      at += tokens[i]
+    }
+    if (close >= 0) {
+      thinking = false
+      tail = new Uint8Array(0)
+      heldTokens = []
+      return
+    }
+    tail = all.slice(known)
+    heldTokens = tokens.slice(i)
+  }
+
+  return {
+    get thinking() {
+      return thinking
+    },
+    /** The thought's tokens so far (a reply that ends in a thought: all its text is). */
+    get tokens() {
+      return counted + (thinking ? heldTokens.length : 0)
+    },
+    /**
+     * Takes in a token of the reply: its text as the reply reader gets it,
+     * which says where a thought opens, and its own bytes, which say what of
+     * the thought is whose (the text's, without them).
+     */
+    observe(text: string, bytes: Uint8Array = utf8.encode(text)) {
+      if (canThink) {
+        lead = (lead + text).trimStart()
+        if (lead.startsWith(THINK_OPEN)) {
+          thinking = true
+          canThink = false
+          // (Text after the tag in the same token is the thought's.)
+          const rest = lead.slice(THINK_OPEN.length)
+          if (rest) thoughtBytes(utf8.encode(rest))
+        } else if (!THINK_OPEN.startsWith(lead)) canThink = false
+        return
+      }
+      if (thinking) thoughtBytes(bytes)
+    }
+  }
+}
 
 /**
  * Splits a reply into thinking and answer while it streams. A reply that

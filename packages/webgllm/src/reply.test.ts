@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { createThinkingSplitter, splitThinking } from "./reply.js"
+import { createThinkingSplitter, createThinkingTracker, splitThinking } from "./reply.js"
 
 function streamed(chunks: string[]) {
   const splitter = createThinkingSplitter()
@@ -45,4 +45,62 @@ test("literal JSON retains Paris closing markers, nonempty thought tags and UTF-
     assert.equal(JSON.parse(answer).value,value)
     assert.equal(pieces.filter(piece=>piece.kind==="thinking").length,0)
   }
+})
+
+test("the thinking tracker finds a close that starts inside a token of the thought's text", () => {
+  // LFM3 has a token " </": its space is the thought's, its "</" the start of the close.
+  const t = createThinkingTracker({ startsInThinking: true })
+  for (const text of ["plan", " </", "think", ">", "Hello"]) t.observe(text)
+  assert.equal(t.thinking, false)
+  assert.equal(t.tokens, 2)
+  // The same, with the rest of the close in one token.
+  const u = createThinkingTracker({ startsInThinking: true })
+  for (const text of ["plan </", "think>", "Hi"]) u.observe(text)
+  assert.equal(u.thinking, false)
+  assert.equal(u.tokens, 1)
+})
+
+test("the thinking tracker reads thinking from the text alone, as the splitter does", () => {
+  // A marker token decoded with text before it ("\uFFFD<think>" in one chunk) is answer text.
+  const lead = createThinkingTracker({ startsInThinking: false })
+  lead.observe("\uFFFD<think>")
+  assert.equal(lead.thinking, false)
+  // A literal <think> inside a thought, the marker token included, is the thought's text.
+  const inside = createThinkingTracker({ startsInThinking: true })
+  for (const text of ["Use ", "<think>", " liter", "ally", "</think>", "Hi"]) inside.observe(text)
+  assert.equal(inside.thinking, false)
+  assert.equal(inside.tokens, 4)
+})
+
+test("the thinking tracker counts a token whose text the stream decoder held back, not the close it came out with", () => {
+  const utf8 = (text: string) => new TextEncoder().encode(text)
+  // LFM3's "<think>\uFFFD</think>": the decoder emits nothing for the middle token (an invalid byte), then "\uFFFD</think>" with the close.
+  const t = createThinkingTracker({ startsInThinking: false })
+  for (const [text, bytes] of [["<think>", utf8("<think>")], ["", Uint8Array.of(0xff)], ["\uFFFD</think>", utf8("</think>")], ["Hi", utf8("Hi")]] as const) t.observe(text, bytes)
+  assert.equal(t.thinking, false)
+  assert.equal(t.tokens, 1)
+  // After some thinking too, and with the held text emitted beside more of the thought.
+  const u = createThinkingTracker({ startsInThinking: true })
+  for (const [text, bytes] of [["plan", utf8("plan")], ["", Uint8Array.of(0xff)], ["\uFFFD more", utf8(" more")], ["</think>", utf8("</think>")]] as const) u.observe(text, bytes)
+  assert.equal(u.tokens, 3)
+})
+
+test("the thinking tracker counts the thought's tokens by their own bytes, wherever the decoder puts their text", () => {
+  const b = (...bytes: number[]) => Uint8Array.from(bytes)
+  const utf8 = (text: string) => new TextEncoder().encode(text)
+  // "\u{1F307}" (F0 9F 8C 87) in two tokens: the decoder emits nothing, then the whole emoji. Two tokens of thought.
+  const emoji = createThinkingTracker({ startsInThinking: false })
+  emoji.observe("<think>", utf8("<think>"))
+  emoji.observe("", b(0xf0, 0x9f))
+  emoji.observe("\u{1F307}", b(0x8c, 0x87))
+  emoji.observe("</think>", utf8("</think>"))
+  assert.equal(emoji.thinking, false)
+  assert.equal(emoji.tokens, 2)
+  // One token whose bytes decode to two replacement characters, emitted with the close: one token of thought.
+  const two = createThinkingTracker({ startsInThinking: false })
+  two.observe("<think>", utf8("<think>"))
+  two.observe("", b(0xe2, 0x82))
+  two.observe("\uFFFD\uFFFD</think>", utf8("</think>"))
+  assert.equal(two.thinking, false)
+  assert.equal(two.tokens, 1)
 })

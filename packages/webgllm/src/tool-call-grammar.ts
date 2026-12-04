@@ -43,6 +43,7 @@
 import { StructuredOutputError, tokenAllowed } from "./constraint/index.js"
 import type { Constraint } from "./constraint/index.js"
 import type { ChatTool } from "./tokenizer.js"
+import { createThinkingTracker } from "./reply.js"
 import { closeObjects } from "./tool-choice.js"
 import type { ToolFormat } from "./tool-calls.js"
 import { isString, mayBeString, toolSchema, valueSchema } from "./tool-schemas.js"
@@ -421,9 +422,8 @@ export type ToolCallGrammarOptions = {
 /** A reply's tool calls, held to their tools as they're written (see the file's comment). */
 export class ToolCallGrammar {
   private state: State | null = null
-  private thinking: boolean
-  /** The reply's last few characters outside a call, for thinking tags split across ordinary tokens. */
-  private tail = ""
+  /** Whether the reply is in a thought (no call is read there), as the reply reader reads it. */
+  private readonly thinking: ReturnType<typeof createThinkingTracker>
   /** The JSON value being written, and the state after it. */
   private sub: Constraint | undefined
   private after: State | undefined
@@ -451,7 +451,7 @@ export class ToolCallGrammar {
   private readonly tools: Array<Tool>
 
   constructor(private readonly o: ToolCallGrammarOptions) {
-    this.thinking = o.startsInThinking
+    this.thinking = createThinkingTracker({ startsInThinking: o.startsInThinking })
     this.tools = o.tools.map(toolSchema)
   }
 
@@ -617,21 +617,23 @@ export class ToolCallGrammar {
     }
   }
 
-  /** Takes in a token of the reply. */
-  observe(token: number) {
+  /** A token's text without the reader's: its bytes, or a thinking marker's tag (a special token has no bytes). */
+  private textOf(token: number) {
+    if (token === this.o.think) return "<think>"
+    if (token === this.o.thinkEnd) return "</think>"
+    return decoder.decode(this.o.vocab.bytes[token] ?? new Uint8Array(0))
+  }
+
+  /**
+   * Takes in a token of the reply, with its text as the reply reader gets it
+   * (a special token's too, like `<|im_start|>`): what's thinking and what's
+   * answer is read from that. Without it, the token's bytes (none for a special token).
+   */
+  observe(token: number, text?: string) {
     const s = this.state
     if (s === null || s.k === "end") {
-      // Thinking as the reply reader reads it: its special tokens, or its tags written as text.
-      if (token === this.o.think) this.thinking = true
-      else if (token === this.o.thinkEnd) this.thinking = false
-      else if (!this.thinking && token === this.o.start && (s === null || this.o.parallel)) this.state = this.begin()
-      else {
-        this.tail = (this.tail + decoder.decode(this.o.vocab.bytes[token] ?? new Uint8Array(0))).slice(-16)
-        const open = this.tail.lastIndexOf("<think>"), close = this.tail.lastIndexOf("</think>")
-        if (open > close) this.thinking = true
-        else if (close > open) this.thinking = false
-        if (open >= 0 || close >= 0) this.tail = ""
-      }
+      if (!this.thinking.thinking && token === this.o.start && (s === null || this.o.parallel)) this.state = this.begin()
+      this.thinking.observe(text ?? this.textOf(token))
       return
     }
     if (s.k === "special") {

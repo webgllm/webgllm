@@ -28,7 +28,7 @@ import { createSampler, draw, drawAt, logprobsOf, verify, verifyAt } from "./sam
 import { download, incumbentGpuTuning, previousGpuTuning, readGpuNotes, saveManifest, sharedGpuTuning, storedFile, writeGpuNote } from "./storage.js"
 import { loadTokenizer } from "./tokenizer.js"
 import type { Tokenizer } from "./tokenizer.js"
-import { createThinkingSplitter, THINK_OPEN } from "./reply.js"
+import { createThinkingSplitter, createThinkingTracker, THINK_OPEN } from "./reply.js"
 import { withCallsInText } from "./tool-calls.js"
 import { callVocab, ToolCallGrammar } from "./tool-call-grammar.js"
 import { budgetWrapUp, createThinkingBudget, templateClosing } from "./thinking-budget.js"
@@ -1588,14 +1588,10 @@ async function generate(request: GenerateRequest) {
   // forward meanwhile.
   let appliedMask: Uint32Array | null | undefined
   // Thinking switched off: the template closed it (LFM3's `<think></think>`)
-  // or left it out, and the reply can't open it again. A repetition penalty
-  // on the prompt's markers used to hide LFM3 reopening it.
-  const markers = [tokenizer.specialTokens.think, tokenizer.specialTokens.thinkEnd].filter((t): t is number => t !== null && t >= 0 && t < vocab)
-  let thinkingOff: Uint32Array | null = null
-  if (request.thinking === false && markers.length) {
-    thinkingOff = new Uint32Array(Math.ceil(vocab / 32)).fill(0xffffffff)
-    for (const t of markers) thinkingOff[t >>> 5] &= ~(1 << (t & 31))
-  }
+  // or left it out. The reply may still write either marker, as llama.cpp's
+  // may: LFM3 sometimes reasons in its answer anyway and ends that with
+  // `</think>` before the answer proper. Masking the marker took that way
+  // out from it, and it looped until max_tokens instead.
   // "required" before its call: every token but the end of the reply.
   let noEnd: Uint32Array | null = null
   const eosToken = tokenizer.specialTokens.eos
@@ -1612,11 +1608,10 @@ async function generate(request: GenerateRequest) {
   }
   const updateAllowed = () => {
     // JSON literals are governed by their grammar. Only unconstrained replies
-    // reserve control markers: with thinking off, or after an explicit
-    // budgeted reasoning span closes.
+    // reserve control markers: after an explicit budgeted reasoning span closes.
     // A tool call's mask, where one is being written, decides alone.
     const call = grammar?.mask() ?? null
-    const open = call ?? (structured ? structured.mask() : thinkingOff ?? thinkingBudget?.closedControlMask(vocab) ?? null)
+    const open = call ?? (structured ? structured.mask() : thinkingBudget?.closedControlMask(vocab) ?? null)
     const mask = !called && noEnd && !structured && !call ? withoutEnd(open) : open
     if (structured?.answering || call || appliedMask !== mask) engine.setAllowedTokens(mask)
     appliedMask = mask
@@ -1765,6 +1760,8 @@ async function generate(request: GenerateRequest) {
   stats.firstTokenMs = firstTokenAt - requested
   const decoder = tokenizer.createStreamDecoder({ skipSpecialTokens: false })
   const eos = tokenizer.specialTokens.eos
+  // (Counts the thinking's tokens where there's no budget to: see thinkingBudget.stats.)
+  const thought = createThinkingTracker({ startsInThinking })
   // Prompt and reply so far, where drafts are looked up.
   const history = prompt.slice()
   // Writes out a token of the reply; false once the reply is over.
@@ -1772,8 +1769,10 @@ async function generate(request: GenerateRequest) {
     stats.outputTokens++
     // (Whether this token is the answer's, before it may close the thinking.)
     const constrained = !!structured?.answering
+    // (The token's text as the reply reader gets it, special tokens' included: the grammar reads thinking from it.)
+    const text = t === eos ? "" : decoder.push(t)
     structured?.observe(t)
-    grammar?.observe(t)
+    grammar?.observe(t, text)
     processor?.processSampledToken(t)
     // (A token the model didn't choose, like a forced close of its thinking, has no distribution: probability 1.)
     if (scoring && t !== eos) waiting.push(scored?.token === t ? scored.of(t) : { ...logprobEntry(t, 0), top_logprobs: [] })
@@ -1787,7 +1786,8 @@ async function generate(request: GenerateRequest) {
     else sampler.see([t], true)
     policy.drawn(t)
     history.push(t)
-    const text = decoder.push(t)
+    // The thinking's tokens, as the reply reader reads them, when no budget counts them.
+    if (!thinkingBudget) thought.observe(text, tokenizer.tokenBytes(t))
     // A "required" call is written once the answer has a call's opening
     // marker and then its closing one. What's answer and what's thinking is
     // read from the text as the reply reader reads it (tags split across
@@ -1938,6 +1938,7 @@ async function generate(request: GenerateRequest) {
   if (cacheEnabled) engine.snapshot()
   stats.decodeMs = performance.now() - firstTokenAt
   if (thinkingBudget) Object.assign(stats, thinkingBudget.stats)
+  else if (thought.tokens) stats.thinkingTokens = thought.tokens
   // Programs the warm-up missed compile mid-request: worth knowing.
   const compiled = engine.gpu.compiled.count - compiledBefore
   if (compiled > 0) {
