@@ -24,10 +24,13 @@
  * After a call, the reply ends, as llama.cpp's grammar ends it: with
  * parallel calls, XML calls may follow (whitespace between them).
  *
- * As in llama.cpp's byte-level grammars, one token may close a JSON value
- * and start the text after it (LFM3 ends an array with `"}]\n`, LFM2 a call
- * with `"}])`): its head, as one token or several, must end the value, and
- * the rest must fit the text.
+ * As in llama.cpp's byte-level grammars, a token may cross between a JSON
+ * value and the call's text. One may close a value and start the text after
+ * it (LFM3 ends an array with `"}]\n`, LFM2 a call with `"}])`): its head,
+ * as one token or several, must end the value, and the rest must fit the
+ * text. One may also go from the text into a value (LFM3's tokenizer writes
+ * `edits=[` as `edits` `=[`): the rest must start the value, checked on a
+ * fresh constraint readied for each value one token could reach.
  *
  * Built by hand, from the JSON constraint and a byte-level matcher over the
  * vocabulary, because llguidance-js 0.2.1's grammar entry can't embed a JSON
@@ -152,14 +155,27 @@ function run(s: State, bytes: Uint8Array): State | null {
   return at
 }
 
+/** Where `bytes` run from `s` into a JSON value: that value's state, and the offset of the bytes in it. */
+function runInto(s: State, bytes: Uint8Array): { json: JsonState; at: number } | null {
+  let at: State | null = s
+  for (let i = 0; i < bytes.length && at; i++) {
+    if (!byteLevel(at)) return at.k === "json" && i > 0 ? { json: at, at: i } : null
+    at = step(at, bytes[i])
+  }
+  return null
+}
+
 const setBit = (bits: Uint32Array, id: number) => { bits[id >>> 5] |= 1 << (id & 31) }
+
+type JsonState = Extract<State, { k: "json" }>
 
 /**
  * Sets the bit of every text token whose bytes keep `start` alive, walking
  * the sorted vocabulary as a trie. A token may end where a JSON value or a
- * special token begins, never go into one.
+ * special token begins; it goes into a JSON value only where `into` takes
+ * the rest of its bytes as the value's start.
  */
-function allow(vocab: CallVocab, start: State, bits: Uint32Array, order = vocab.order) {
+function allow(vocab: CallVocab, start: State, bits: Uint32Array, order = vocab.order, into?: (s: JsonState, rest: Uint8Array) => boolean) {
   const { bytes } = vocab
   const visit = (lo: number, hi: number, depth: number, s: State) => {
     let i = lo
@@ -167,6 +183,7 @@ function allow(vocab: CallVocab, start: State, bits: Uint32Array, order = vocab.
       if (depth > 0) setBit(bits, order[i])
       i++
     }
+    if (s.k === "json" && into) for (; i < hi; i++) if (into(s, bytes[order[i]].subarray(depth))) setBit(bits, order[i])
     if (!byteLevel(s)) return
     while (i < hi) {
       const b = bytes[order[i]][depth]
@@ -262,8 +279,96 @@ function straddling(vocab: CallVocab, first: number): Int32Array {
   return found
 }
 
-/** Tokens one head may try before it's taken not to end the value. */
+/** Tokens one search in writeTokens may try before it gives up. */
 const HEAD_TRIES = 16
+
+/**
+ * Writes `bytes` as tokens the constraint takes after `base` (whose mask is
+ * `mask`), and, with `ends`, a copy that took them all is complete; null
+ * where it can't. Longer tokens are tried first; another split is tried
+ * only where a mask refuses a token, since the same bytes split otherwise
+ * are taken or not alike. At most HEAD_TRIES tokens, the same way every
+ * time, so mask() and observe() agree. Copies that took tokens are kept in
+ * `copies` under `prefix` and the tokens, for searches that share them; a
+ * token the schema refuses there (a pattern checked off the mask) fails
+ * the search, nothing more.
+ */
+function writeTokens(ids: Map<string, number>, bytes: Uint8Array, base: Constraint, mask: Uint32Array, copies: Map<string, Constraint | "no">, prefix: string, ends: boolean): Array<number> | null {
+  let tries = HEAD_TRIES
+  // Writes bytes[from..] after the copy at `path`: the tokens, "no" to stop, null where no split was taken.
+  const write = (path: string, mask: Uint32Array, from: number): Array<number> | "no" | null => {
+    for (let end = bytes.length; end > from; end--) {
+      const id = ids.get(bytesKey(bytes.subarray(from, end)))
+      if (id === undefined || !tokenAllowed(mask, id)) continue
+      if (tries-- <= 0) return "no"
+      const at = `${path}${id},`
+      let copy = copies.get(at)
+      try {
+        if (copy === undefined) {
+          copy = (path === prefix ? base : copies.get(path) as Constraint).clone()
+          copies.set(at, copy)
+          copy.accept(id)
+        }
+        if (copy === "no") return "no"
+        if (end === bytes.length) return !ends || copy.complete ? [id] : "no"
+        const rest = write(at, copy.computeMask(), end)
+        if (rest) return rest === "no" ? rest : [id, ...rest]
+      } catch (error) {
+        if (!(error instanceof StructuredOutputError)) throw error
+        if (copy && copy !== "no") copy.dispose()
+        copies.set(at, "no")
+        return "no"
+      }
+    }
+    return null
+  }
+  const written = write(prefix, mask, 0)
+  return Array.isArray(written) ? written : null
+}
+
+/** The first bytes of the tokens a mask allows. */
+function firstBytes(vocab: CallVocab, mask: Uint32Array) {
+  const starts = new Uint8Array(256)
+  for (let w = 0; w < mask.length; w++) {
+    for (let word = mask[w]; word !== 0; word &= word - 1) {
+      const id = w * 32 + (31 - Math.clz32(word & -word))
+      if (vocab.bytes[id]?.length) starts[vocab.bytes[id][0]] = 1
+    }
+  }
+  return starts
+}
+
+/** A schema's JSON, read once per schema object. */
+const schemaKeys = new WeakMap<object, string>()
+function schemaKey(schema: object) {
+  let key = schemaKeys.get(schema)
+  if (key === undefined) schemaKeys.set(schema, (key = JSON.stringify(schema)))
+  return key
+}
+
+/** The longest text token's length, per vocabulary. */
+const longest = new WeakMap<CallVocab, number>()
+function maxTokenLength(vocab: CallVocab) {
+  let n = longest.get(vocab)
+  if (n === undefined) {
+    n = 0
+    for (const id of vocab.order) n = Math.max(n, vocab.bytes[id].length)
+    longest.set(vocab, n)
+  }
+  return n
+}
+
+/** The schemas of the JSON values one token from `s` could go into: past less than `budget` bytes of fixed text. */
+function reachableJson(s: State, budget: number, out: Array<object>) {
+  if (s.k !== "pick") return
+  for (const o of s.options) {
+    const rest = o.s.length - s.i
+    if (rest >= budget) continue
+    const next = o.next()
+    if (next.k === "json") out.push(next.schema)
+    else reachableJson(next, budget - rest, out)
+  }
+}
 
 type Tool = ToolSchema
 
@@ -352,6 +457,15 @@ export class ToolCallGrammar {
   private starts: Uint8Array | undefined
   /** Copies of the value's constraint that took a few tokens more, by those tokens ("no": refused), shared by the heads. */
   private copies = new Map<string, Constraint | "no">()
+  /**
+   * A fresh constraint for each schema a value the call reaches has, by the
+   * schema's JSON: each value starts as a copy, and a token from the call's
+   * text into a value is checked on one before the value starts.
+   */
+  private fresh = new Map<string, { n: number; constraint: Constraint; starts?: Uint8Array }>()
+  /** The tokens that write a value's first bytes (null: none), by schema and bytes, and the copies that took them. */
+  private opens = new Map<string, Array<number> | null>()
+  private openCopies = new Map<string, Constraint | "no">()
   private readonly tools: Array<Tool>
 
   constructor(private readonly o: ToolCallGrammarOptions) {
@@ -368,14 +482,50 @@ export class ToolCallGrammar {
     return this.o.format === "lfm2" ? pythonCalls(this.tools, this.o.end, this.o.parallel) : xmlCall(this.tools, this.o.end)
   }
 
-  /** Readies the JSON constraint of the value about to be written, before the next mask. */
+  /**
+   * Readies the JSON constraint of the value about to be written, and of
+   * the values a token could go into from here, before the next mask.
+   */
   async ready() {
-    if (this.state?.k === "json" && !this.sub) {
-      this.sub = await this.o.json(this.state.schema)
-      this.after = this.state.next()
+    const s = this.state
+    if (s?.k === "json" && !this.sub) {
+      this.sub = (await this.freshFor(s.schema)).constraint.clone()
+      this.after = s.next()
       this.scanned = scanStart
       this.forget()
+    } else if (s?.k === "pick") {
+      const schemas: Array<object> = []
+      reachableJson(s, maxTokenLength(this.o.vocab), schemas)
+      for (const schema of schemas) await this.freshFor(schema)
     }
+  }
+
+  private async freshFor(schema: object) {
+    const key = schemaKey(schema)
+    let found = this.fresh.get(key)
+    if (!found) {
+      const constraint = await this.o.json(schema)
+      found = this.fresh.get(key)
+      if (found) constraint.dispose()
+      else this.fresh.set(key, (found = { n: this.fresh.size, constraint }))
+    }
+    return found
+  }
+
+  /** The tokens that write `rest` as the start of the value `s`, or null (its constraint not readied, or no such tokens). */
+  private openWith(s: JsonState, rest: Uint8Array): Array<number> | null {
+    const fresh = this.fresh.get(schemaKey(s.schema))
+    if (!fresh) return null
+    const mask = fresh.constraint.computeMask()
+    fresh.starts ??= firstBytes(this.o.vocab, mask)
+    if (!fresh.starts[rest[0]]) return null
+    const key = `${fresh.n}:${bytesKey(rest)}`
+    let found = this.opens.get(key)
+    if (found === undefined) {
+      found = writeTokens(straddleIndex(this.o.vocab).ids, rest, fresh.constraint, mask, this.openCopies, `${fresh.n}:`, false)
+      this.opens.set(key, found)
+    }
+    return found
   }
 
   /** The tokens that may come next, or null where the call doesn't decide (outside a call). */
@@ -421,14 +571,14 @@ export class ToolCallGrammar {
         if (open) {
           const { safe, rest } = split(this.o.vocab, s.k === "until" ? [s.suffix[0]] : [s.q, 0x5c])
           bits.set(safe)
-          allow(this.o.vocab, s, bits, rest)
+          allow(this.o.vocab, s, bits, rest, this.into)
           return bits
         }
-        allow(this.o.vocab, s, bits)
+        allow(this.o.vocab, s, bits, undefined, this.into)
         return bits
       }
       default:
-        allow(this.o.vocab, s, bits)
+        allow(this.o.vocab, s, bits, undefined, this.into)
         return bits
     }
   }
@@ -480,20 +630,32 @@ export class ToolCallGrammar {
       return
     }
     const out = bytes.length ? run(s, bytes) : null
-    if (!out) throw new Error("The tool call's grammar didn't allow that token.")
-    this.state = out
+    if (out) {
+      this.state = out
+      return
+    }
+    // Or into a JSON value, as mask() allowed it: the value starts with the rest.
+    const into = bytes.length ? runInto(s, bytes) : null
+    const rest = into && bytes.subarray(into.at)
+    const tokens = into && this.openWith(into.json, rest!)
+    if (!into || !tokens) throw new Error("The tool call's grammar didn't allow that token.")
+    const sub = this.fresh.get(schemaKey(into.json.schema))!.constraint.clone()
+    for (const t of tokens) sub.accept(t)
+    this.sub?.dispose()
+    this.sub = sub
+    this.after = into.json.next()
+    this.state = into.json
+    this.scanned = scan(scanStart, rest!)
+    this.forget()
   }
 
+  private readonly into = (s: JsonState, rest: Uint8Array) => this.openWith(s, rest) !== null
+
   /**
-   * The tokens that write `head` and end the JSON value with it, or null:
-   * the constraint takes them, and a copy of it that took them is complete.
-   * The scan rules out most heads without a copy. Longer tokens are tried
-   * first; another split is tried only where the constraint's mask refuses
-   * a token, since the same bytes split otherwise end the value or don't
-   * alike. Copies are shared by heads that start with the same tokens. At
-   * most HEAD_TRIES tokens a head, the same way every time, so mask() and
-   * observe() agree. A head the schema refuses (a pattern checked off
-   * the mask) only rules out that head.
+   * The tokens that write `head` and end the JSON value with it, or null
+   * (see writeTokens). The scan rules out most heads without a copy of the
+   * constraint, and copies are shared by heads that start with the same
+   * tokens, for the value as it stands.
    */
   private endsValue(value: Uint32Array, head: Uint8Array): Array<number> | null {
     // A JSON value never ends in whitespace.
@@ -501,54 +663,13 @@ export class ToolCallGrammar {
     if (last === 0x20 || last === 0x0a || last === 0x09 || last === 0x0d) return null
     const at = scan(this.scanned, head)
     if (at.depth !== 0 || at.str) return null
-    if (!this.starts) {
-      // Most heads start with a byte no token the value takes starts with: no copy, no lookup.
-      this.starts = new Uint8Array(256)
-      const { bytes } = this.o.vocab
-      for (let w = 0; w < value.length; w++) {
-        for (let word = value[w]; word !== 0; word &= word - 1) {
-          const id = w * 32 + (31 - Math.clz32(word & -word))
-          if (bytes[id]?.length) this.starts[bytes[id][0]] = 1
-        }
-      }
-    }
+    // Most heads start with a byte no token the value takes starts with: no copy, no lookup.
+    this.starts ??= firstBytes(this.o.vocab, value)
     if (!this.starts[head[0]]) return null
     const key = bytesKey(head)
     let found = this.ends.get(key)
     if (found === undefined) {
-      const { ids } = straddleIndex(this.o.vocab)
-      let tries = HEAD_TRIES
-      // Writes head[from..] after `path` (tokens taken on a copy; "" for the value itself), whose
-      // mask is `mask`: the tokens, "no" where the bytes don't end the value, null where no split was taken.
-      const write = (path: string, mask: Uint32Array, from: number): Array<number> | "no" | null => {
-        for (let end = head.length; end > from; end--) {
-          const id = ids.get(bytesKey(head.subarray(from, end)))
-          if (id === undefined || !tokenAllowed(mask, id)) continue
-          if (tries-- <= 0) return "no"
-          const at = `${path}${id},`
-          let copy = this.copies.get(at)
-          try {
-            if (copy === undefined) {
-              const base = path ? this.copies.get(path) as Constraint : this.sub!
-              copy = base.clone()
-              this.copies.set(at, copy)
-              copy.accept(id)
-            }
-            if (copy === "no") return "no"
-            if (end === head.length) return copy.complete ? [id] : "no"
-            const rest = write(at, copy.computeMask(), end)
-            if (rest) return rest === "no" ? rest : [id, ...rest]
-          } catch (error) {
-            if (!(error instanceof StructuredOutputError)) throw error
-            if (copy && copy !== "no") copy.dispose()
-            this.copies.set(at, "no")
-            return "no"
-          }
-        }
-        return null
-      }
-      const written = write("", value, 0)
-      found = Array.isArray(written) ? written : null
+      found = writeTokens(straddleIndex(this.o.vocab).ids, head, this.sub!, value, this.copies, "", true)
       this.ends.set(key, found)
     }
     return found
@@ -580,5 +701,10 @@ export class ToolCallGrammar {
     this.forget()
     this.sub?.dispose()
     this.sub = undefined
+    for (const { constraint } of this.fresh.values()) constraint.dispose()
+    this.fresh.clear()
+    for (const copy of this.openCopies.values()) if (copy !== "no") copy.dispose()
+    this.openCopies.clear()
+    this.opens.clear()
   }
 }

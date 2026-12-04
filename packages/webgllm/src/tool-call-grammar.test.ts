@@ -241,10 +241,11 @@ const realPieces = [
   "[{\"", "{\"", " {\"", "action", "card", "board", "\":", "\":\"", " \"", "\",", "\",\"", ",\"", "add", "remove", "Thoughtseize", "main", "side", "board",
   "\"}]\n", "\"}]", "\"},", "\"},\n", "\"}", "\"}\n", "}]\n", "}]", "},", "}", "1", "1)", "1\n", "\"}])", "}])", "\"}]\n</parameter>", "\"}\n</",
   "[", "(", ")", "=", "]", ", ", "edit_cards(",
-  "reply", "data", "patterned", "{\"", "message", "\":\"", "Done", ".\"}\n", ".\"", "[\"", "ab", "\"]\n", "\"]"
+  "reply", "data", "patterned", "{\"", "message", "\":\"", "Done", ".\"}\n", ".\"", "[\"", "ab", "\"]\n", "\"]",
+  "=[{\"", "=[", "={\"", "=1", ">\n[{\"", ">\n[", "reply("
 ]
-/** Pieces tokenize() writes only when asked: one runs past the value into the next tag, as a BPE may have learned. */
-const longPieces = new Set(["\"}]\n</parameter>", "\"}\n</"])
+/** Pieces tokenize() writes only when asked (`extra`): one runs past the value into the next tag, as a BPE may have learned. */
+const longPieces = new Set(["\"}]\n</parameter>", "\"}\n</", "=[{\"", "=[", "={\"", "=1", ">\n[{\"", ">\n["])
 const R_START = 400, R_END = 401, R_EOS = 402
 const realBytes: Array<Uint8Array> = []
 for (let b = 0; b < 256; b++) realBytes.push(Uint8Array.of(b))
@@ -264,14 +265,14 @@ const realTokenizer = {
 const realText = (id: number) => new TextDecoder().decode(realBytes[id])
 
 /** Longest-match tokenization over the vocabulary, as a BPE that learned these pieces writes them. */
-function tokenize(text: string, long = false) {
+function tokenize(text: string, extra: Array<string> = []) {
   const bytes = new TextEncoder().encode(text)
   const ids: Array<number> = []
   for (let i = 0; i < bytes.length;) {
     let best = bytes[i], len = 1
     for (let id = 256; id < R_PIECES; id++) {
       const p = realBytes[id]
-      if (!long && longPieces.has(realText(id))) continue
+      if (longPieces.has(realText(id)) && !extra.includes(realText(id))) continue
       if (p.length > len && p.every((b, j) => bytes[i + j] === b)) { best = id; len = p.length }
     }
     ids.push(best)
@@ -312,10 +313,10 @@ function realGrammar(format: "lfm3" | "lfm2", tools = [editCards]) {
 }
 
 /** Writes `text` as tokenize() splits it, each token checked against the mask, then the closing marker. */
-async function writeCall(g: ToolCallGrammar, text: string, long = false) {
+async function writeCall(g: ToolCallGrammar, text: string, extra: Array<string> = []) {
   g.observe(R_START)
   let written = ""
-  for (const id of tokenize(text, long)) {
+  for (const id of tokenize(text, extra)) {
     await g.ready()
     assert.ok(allowed(g.mask(), id), `${JSON.stringify(realText(id))} should be allowed after ${JSON.stringify(written)}`)
     g.observe(id)
@@ -337,8 +338,9 @@ test("XML: a token that closes a JSON value and starts the text after it is allo
   await writeCall(realGrammar("lfm3"), xml(`[{"action": "remove", "card": "Thoughtseize", "board": "mainboard"}, {"action": "add", "card": "Thoughtseize", "board": "sideboard"}]`))
   // A token that runs further into the text after the value.
   const further = xml(`[{"action": "add", "card": "Thoughtseize", "board": "mainboard"}]`)
-  assert.ok(tokenize(further, true).map(realText).includes("\"}]\n</parameter>"))
-  await writeCall(realGrammar("lfm3"), further, true)
+  const long = ["\"}]\n</parameter>"]
+  assert.ok(tokenize(further, long).map(realText).includes(long[0]))
+  await writeCall(realGrammar("lfm3"), further, long)
 })
 
 test("XML: the token is refused where its head doesn't end the value, and another item may still follow", async () => {
@@ -354,7 +356,7 @@ test("XML: the token is refused where its head doesn't end the value, and anothe
   await g.ready()
   const mask = g.mask()
   for (const piece of ["\"}]\n", "\"}]", "\"},", "\"},\n"]) assert.ok(allowed(mask, tokenize(piece)[0]!), `${JSON.stringify(piece)} after a complete item`)
-  assert.ok(!allowed(mask, tokenize("\"}\n</", true)[0]!), "the object closes but the array doesn't: no closing tag yet")
+  assert.ok(!allowed(mask, tokenize("\"}\n</", ["\"}\n</"])[0]!), "the object closes but the array doesn't: no closing tag yet")
   g.dispose()
   // Before the required card, nothing closes.
   const early = realGrammar("lfm3")
@@ -384,7 +386,8 @@ const reply: ChatTool = {
       type: "object", additionalProperties: false, required: ["data"],
       properties: {
         data: { type: "object", additionalProperties: false, required: ["message"], properties: { message: { type: "string" } } },
-        patterned: { type: "array", items: { type: "string", pattern: "^ab$" } }
+        patterned: { type: "array", items: { type: "string", pattern: "^ab$" } },
+        n: { type: "integer" }
       }
     }
   }
@@ -400,4 +403,32 @@ test("XML: the part of the token that ends the value may take several tokens (LF
 
 test("XML: a head the schema refuses only rules that token out (a pattern checked off the mask)", async () => {
   await writeCall(realGrammar("lfm3", [reply]), replyCall(`<parameter=data>\n{"message":"Done"}\n</parameter>\n<parameter=patterned>\n["ab"]\n</parameter>\n`))
+})
+
+test("a token may run from the call's text into a JSON value (`=[{\"`, `={\"`, `=1`, `>\\n[{\"`)", async () => {
+  const lfm2 = `[edit_cards(edits=[{"action": "add", "card": "Thoughtseize", "board": "mainboard"}])]`
+  const into = ["=[{\"", "={\"", "=1", ">\n[{\""]
+  assert.ok(tokenize(lfm2, into).map(realText).includes("=[{\""))
+  await writeCall(realGrammar("lfm2"), lfm2, into)
+  const both = `[reply(data={"message": "Hi"}, n=12)]`
+  assert.ok(["={\"", "=1"].every((piece) => tokenize(both, into).map(realText).includes(piece)))
+  await writeCall(realGrammar("lfm2", [reply]), both, into)
+  const xmlCall = xml(`[{"action": "add", "card": "Thoughtseize", "board": "mainboard"}]`)
+  assert.ok(tokenize(xmlCall, into).map(realText).includes(">\n[{\""))
+  await writeCall(realGrammar("lfm3"), xmlCall, into)
+})
+
+test("a token runs into a JSON value only where the value may start with the rest of it", async () => {
+  const g = realGrammar("lfm2", [reply])
+  g.observe(R_START)
+  for (const id of tokenize("[reply(data")) {
+    await g.ready()
+    g.observe(id)
+  }
+  await g.ready()
+  const mask = g.mask()
+  assert.ok(allowed(mask, tokenize("={\"", ["={\""])[0]!), "data is an object")
+  assert.ok(!allowed(mask, tokenize("=[", ["=["])[0]!), "data is no array")
+  assert.ok(!allowed(mask, tokenize("=1", ["=1"])[0]!), "data is no number")
+  g.dispose()
 })
