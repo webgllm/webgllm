@@ -1,3 +1,22 @@
+## 0.3.14 (2026-12-04)
+
+### 🩹 Fixes
+
+- the budget's wrap-up only where the answer still fits; ready only schemas a token reaches ([d3bb04d](https://github.com/webgllm/webgllm/commit/d3bb04d))
+- **thinking:** a run that hits its thinking budget is told to act, not to answer ([f4ab8e3](https://github.com/webgllm/webgllm/commit/f4ab8e3))
+- **tool-calls:** a schema readied ahead fails only if its value is written; a token may hold a whole value ([90d1708](https://github.com/webgllm/webgllm/commit/90d1708))
+- **tool-calls:** a token may run from the call's text into a JSON value ([14d18ba](https://github.com/webgllm/webgllm/commit/14d18ba))
+- **tool-calls:** a value's ending head may take several tokens; a refused head only rules out its token ([fb12e7d](https://github.com/webgllm/webgllm/commit/fb12e7d))
+- **tool-calls:** a token may close a JSON value and start the text after it ([4378c5c](https://github.com/webgllm/webgllm/commit/4378c5c))
+
+### 🔥 Performance
+
+- **tool-calls:** the mask reuses the vocabulary walk ready() made ([041f4f5](https://github.com/webgllm/webgllm/commit/041f4f5))
+
+### ❤️ Thank You
+
+- daveycodez
+
 ## 0.3.13 (2026-11-27)
 
 ### 🩹 Fixes
