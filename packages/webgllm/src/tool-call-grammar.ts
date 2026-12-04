@@ -26,7 +26,8 @@
  *
  * As in llama.cpp's byte-level grammars, one token may close a JSON value
  * and start the text after it (LFM3 ends an array with `"}]\n`, LFM2 a call
- * with `"}])`): its head must end the value, and the rest must fit the text.
+ * with `"}])`): its head, as one token or several, must end the value, and
+ * the rest must fit the text.
  *
  * Built by hand, from the JSON constraint and a byte-level matcher over the
  * vocabulary, because llguidance-js 0.2.1's grammar entry can't embed a JSON
@@ -35,7 +36,7 @@
  * for one Lark grammar per format with `%json` for each value, as llama.cpp
  * writes them: see https://github.com/webgllm/webgllm/issues/17.
  */
-import { tokenAllowed } from "./constraint/index.js"
+import { StructuredOutputError, tokenAllowed } from "./constraint/index.js"
 import type { Constraint } from "./constraint/index.js"
 import type { ChatTool } from "./tokenizer.js"
 import { closeObjects } from "./tool-choice.js"
@@ -228,15 +229,16 @@ function scan(at: Scan, bytes: Uint8Array): Scan {
 
 /**
  * Tokens that could close a JSON value and start the text after it: for
- * byte `first`, each text token with `first` past its first byte, where the
- * bytes before it are a token themselves (the head). As (token, head length,
- * head id) triples, built once per vocabulary and byte.
+ * byte `first`, each text token with `first` past its first byte, as
+ * (token, offset) pairs; the bytes before the offset are the head, which
+ * must end the value. Built once per vocabulary and byte.
  */
 const straddles = new WeakMap<CallVocab, { ids: Map<string, number>; byByte: Map<number, Int32Array> }>()
 const bytesKey = (b: Uint8Array) => String.fromCharCode(...b)
 function straddleIndex(vocab: CallVocab) {
   let index = straddles.get(vocab)
   if (!index) {
+    // Each text token by its bytes, for writing a head as tokens.
     const ids = new Map<string, number>()
     for (const id of vocab.order) {
       const key = bytesKey(vocab.bytes[id])
@@ -250,19 +252,18 @@ function straddling(vocab: CallVocab, first: number): Int32Array {
   const index = straddleIndex(vocab)
   let found = index.byByte.get(first)
   if (!found) {
-    const triples: Array<number> = []
+    const pairs: Array<number> = []
     for (const id of vocab.order) {
       const b = vocab.bytes[id]
-      for (let k = 1; k < b.length; k++) {
-        if (b[k] !== first) continue
-        const head = index.ids.get(bytesKey(b.subarray(0, k)))
-        if (head !== undefined) triples.push(id, k, head)
-      }
+      for (let k = 1; k < b.length; k++) if (b[k] === first) pairs.push(id, k)
     }
-    index.byByte.set(first, (found = Int32Array.from(triples)))
+    index.byByte.set(first, (found = Int32Array.from(pairs)))
   }
   return found
 }
+
+/** Tokens one head may try before it's taken not to end the value. */
+const HEAD_TRIES = 16
 
 type Tool = ToolSchema
 
@@ -345,8 +346,12 @@ export class ToolCallGrammar {
   private after: State | undefined
   /** The value's bytes so far, scanned (see Scan). */
   private scanned = scanStart
-  /** Whether a head token ends the value, by head id, for the value as it stands. */
-  private ends = new Map<number, boolean>()
+  /** The tokens that write a head and end the value (null: none), by the head's bytes, for the value as it stands. */
+  private ends = new Map<string, Array<number> | null>()
+  /** The first bytes of the tokens the value takes next, read from its mask when first needed. */
+  private starts: Uint8Array | undefined
+  /** Copies of the value's constraint that took a few tokens more, by those tokens ("no": refused), shared by the heads. */
+  private copies = new Map<string, Constraint | "no">()
   private readonly tools: Array<Tool>
 
   constructor(private readonly o: ToolCallGrammarOptions) {
@@ -369,7 +374,7 @@ export class ToolCallGrammar {
       this.sub = await this.o.json(this.state.schema)
       this.after = this.state.next()
       this.scanned = scanStart
-      this.ends.clear()
+      this.forget()
     }
   }
 
@@ -401,11 +406,11 @@ export class ToolCallGrammar {
         const { bytes } = this.o.vocab
         for (let first = 0; first < 256; first++) {
           if (!step(after, first)) continue
-          const triples = straddling(this.o.vocab, first)
-          for (let i = 0; i < triples.length; i += 3) {
-            const token = triples[i], k = triples[i + 1], head = triples[i + 2]
+          const pairs = straddling(this.o.vocab, first)
+          for (let i = 0; i < pairs.length; i += 2) {
+            const token = pairs[i], k = pairs[i + 1]
             if ((bits[token >>> 5] & (1 << (token & 31))) !== 0) continue
-            if (this.endsValue(value, head) && run(after, bytes[token].subarray(k))) setBit(bits, token)
+            if (run(after, bytes[token].subarray(k)) && this.endsValue(value, bytes[token].subarray(0, k))) setBit(bits, token)
           }
         }
         return bits
@@ -459,18 +464,18 @@ export class ToolCallGrammar {
         if (tokenAllowed(sub.computeMask(), token)) {
           sub.accept(token)
           this.scanned = scan(this.scanned, bytes)
-          this.ends.clear()
+          this.forget()
           return
         }
         // Or within the token: its head ends the value, as mask() allowed it.
         const at = this.straddle(sub.computeMask(), token)
         if (!at) throw new Error("The tool call's grammar didn't allow that token.")
-        sub.accept(at.head)
+        for (const head of at.heads) sub.accept(head)
         out = at.out
       }
       sub.dispose()
       this.sub = this.after = undefined
-      this.ends.clear()
+      this.forget()
       this.state = out
       return
     }
@@ -480,45 +485,99 @@ export class ToolCallGrammar {
   }
 
   /**
-   * Whether `head` ends the JSON value: the constraint takes it, and a copy
-   * of the constraint that took it is complete. The scan rules out most
-   * heads without the copy.
+   * The tokens that write `head` and end the JSON value with it, or null:
+   * the constraint takes them, and a copy of it that took them is complete.
+   * The scan rules out most heads without a copy. Longer tokens are tried
+   * first; another split is tried only where the constraint's mask refuses
+   * a token, since the same bytes split otherwise end the value or don't
+   * alike. Copies are shared by heads that start with the same tokens. At
+   * most HEAD_TRIES tokens a head, the same way every time, so mask() and
+   * observe() agree. A head the schema refuses (a pattern checked off
+   * the mask) only rules out that head.
    */
-  private endsValue(value: Uint32Array, head: number) {
-    let ends = this.ends.get(head)
-    if (ends === undefined) {
-      ends = false
-      const at = scan(this.scanned, this.o.vocab.bytes[head])
-      if (tokenAllowed(value, head) && at.depth === 0 && !at.str) {
-        const copy = this.sub!.clone()
-        try {
-          copy.accept(head)
-          ends = copy.complete
-        } finally {
-          copy.dispose()
+  private endsValue(value: Uint32Array, head: Uint8Array): Array<number> | null {
+    // A JSON value never ends in whitespace.
+    const last = head[head.length - 1]
+    if (last === 0x20 || last === 0x0a || last === 0x09 || last === 0x0d) return null
+    const at = scan(this.scanned, head)
+    if (at.depth !== 0 || at.str) return null
+    if (!this.starts) {
+      // Most heads start with a byte no token the value takes starts with: no copy, no lookup.
+      this.starts = new Uint8Array(256)
+      const { bytes } = this.o.vocab
+      for (let w = 0; w < value.length; w++) {
+        for (let word = value[w]; word !== 0; word &= word - 1) {
+          const id = w * 32 + (31 - Math.clz32(word & -word))
+          if (bytes[id]?.length) this.starts[bytes[id][0]] = 1
         }
       }
-      this.ends.set(head, ends)
     }
-    return ends
+    if (!this.starts[head[0]]) return null
+    const key = bytesKey(head)
+    let found = this.ends.get(key)
+    if (found === undefined) {
+      const { ids } = straddleIndex(this.o.vocab)
+      let tries = HEAD_TRIES
+      // Writes head[from..] after `path` (tokens taken on a copy; "" for the value itself), whose
+      // mask is `mask`: the tokens, "no" where the bytes don't end the value, null where no split was taken.
+      const write = (path: string, mask: Uint32Array, from: number): Array<number> | "no" | null => {
+        for (let end = head.length; end > from; end--) {
+          const id = ids.get(bytesKey(head.subarray(from, end)))
+          if (id === undefined || !tokenAllowed(mask, id)) continue
+          if (tries-- <= 0) return "no"
+          const at = `${path}${id},`
+          let copy = this.copies.get(at)
+          try {
+            if (copy === undefined) {
+              const base = path ? this.copies.get(path) as Constraint : this.sub!
+              copy = base.clone()
+              this.copies.set(at, copy)
+              copy.accept(id)
+            }
+            if (copy === "no") return "no"
+            if (end === head.length) return copy.complete ? [id] : "no"
+            const rest = write(at, copy.computeMask(), end)
+            if (rest) return rest === "no" ? rest : [id, ...rest]
+          } catch (error) {
+            if (!(error instanceof StructuredOutputError)) throw error
+            if (copy && copy !== "no") copy.dispose()
+            this.copies.set(at, "no")
+            return "no"
+          }
+        }
+        return null
+      }
+      const written = write("", value, 0)
+      found = Array.isArray(written) ? written : null
+      this.ends.set(key, found)
+    }
+    return found
   }
 
-  /** Where `token` runs past the value's end, as mask() allows it: the head that ends it, and the state after the rest. */
-  private straddle(value: Uint32Array, token: number): { head: number; out: State } | null {
+  /** Drops what was read from the value as it stood. */
+  private forget() {
+    this.ends.clear()
+    this.starts = undefined
+    for (const copy of this.copies.values()) if (copy !== "no") copy.dispose()
+    this.copies.clear()
+  }
+
+  /** Where `token` runs past the value's end, as mask() allows it: the tokens that write the head, and the state after the rest. */
+  private straddle(value: Uint32Array, token: number): { heads: Array<number>; out: State } | null {
     const after = this.after!
     if (!byteLevel(after)) return null
     const bytes = this.o.vocab.bytes[token] ?? new Uint8Array(0)
-    const { ids } = straddleIndex(this.o.vocab)
     for (let k = 1; k < bytes.length; k++) {
-      const head = ids.get(bytesKey(bytes.subarray(0, k)))
-      if (head === undefined || !this.endsValue(value, head)) continue
       const out = run(after, bytes.subarray(k))
-      if (out) return { head, out }
+      if (!out) continue
+      const heads = this.endsValue(value, bytes.subarray(0, k))
+      if (heads) return { heads, out }
     }
     return null
   }
 
   dispose() {
+    this.forget()
     this.sub?.dispose()
     this.sub = undefined
   }

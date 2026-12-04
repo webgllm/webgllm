@@ -240,7 +240,8 @@ const realPieces = [
   "\n", "<function=", "edit_cards", ">\n", "<parameter=", "edits", "count", "\n</parameter>\n", "</parameter>", "</function>", "</function>\n",
   "[{\"", "{\"", " {\"", "action", "card", "board", "\":", "\":\"", " \"", "\",", "\",\"", ",\"", "add", "remove", "Thoughtseize", "main", "side", "board",
   "\"}]\n", "\"}]", "\"},", "\"},\n", "\"}", "\"}\n", "}]\n", "}]", "},", "}", "1", "1)", "1\n", "\"}])", "}])", "\"}]\n</parameter>", "\"}\n</",
-  "[", "(", ")", "=", "]", ", ", "edit_cards("
+  "[", "(", ")", "=", "]", ", ", "edit_cards(",
+  "reply", "data", "patterned", "{\"", "message", "\":\"", "Done", ".\"}\n", ".\"", "[\"", "ab", "\"]\n", "\"]"
 ]
 /** Pieces tokenize() writes only when asked: one runs past the value into the next tag, as a BPE may have learned. */
 const longPieces = new Set(["\"}]\n</parameter>", "\"}\n</"])
@@ -303,9 +304,9 @@ const editCards: ChatTool = {
   }
 }
 
-function realGrammar(format: "lfm3" | "lfm2") {
+function realGrammar(format: "lfm3" | "lfm2", tools = [editCards]) {
   return new ToolCallGrammar({
-    format, tools: [editCards], parallel: false, vocab: callVocab(realTokenizer), start: R_START, end: R_END, eos: R_EOS, think: null, thinkEnd: null,
+    format, tools, parallel: false, vocab: callVocab(realTokenizer), start: R_START, end: R_END, eos: R_EOS, think: null, thinkEnd: null,
     startsInThinking: false, json: async (schema) => (await import("./constraint/index.js")).createConstraint({ schema, tokenizer: realTokenizer })
   })
 }
@@ -372,4 +373,31 @@ test("Python style: a token that closes a JSON value and the call (`}])`, `1)`) 
   await writeCall(realGrammar("lfm2"), `[edit_cards(edits=[{"action": "add", "card": "Thoughtseize", "board": "mainboard"}])]`)
   await writeCall(realGrammar("lfm2"), `[edit_cards(edits=[{"action": "add", "card": "Thoughtseize", "count": 1}])]`)
   await writeCall(realGrammar("lfm2"), `[edit_cards(edits=[{"action": "add", "card": "Thoughtseize"}], count=1)]`)
+})
+
+const reply: ChatTool = {
+  type: "function",
+  function: {
+    name: "reply",
+    description: "",
+    parameters: {
+      type: "object", additionalProperties: false, required: ["data"],
+      properties: {
+        data: { type: "object", additionalProperties: false, required: ["message"], properties: { message: { type: "string" } } },
+        patterned: { type: "array", items: { type: "string", pattern: "^ab$" } }
+      }
+    }
+  }
+}
+const replyCall = (params: string) => `\n<function=reply>\n${params}</function>\n`
+
+test("XML: the part of the token that ends the value may take several tokens (LFM3's `.\"}\n` after a string)", async () => {
+  const text = replyCall(`<parameter=data>\n{"message":"Done."}\n</parameter>\n`)
+  assert.ok(tokenize(text).map(realText).includes(".\"}\n"))
+  assert.ok(!realPieces.includes(".\"}"), "the JSON part alone is no one token")
+  await writeCall(realGrammar("lfm3", [reply]), text)
+})
+
+test("XML: a head the schema refuses only rules that token out (a pattern checked off the mask)", async () => {
+  await writeCall(realGrammar("lfm3", [reply]), replyCall(`<parameter=data>\n{"message":"Done"}\n</parameter>\n<parameter=patterned>\n["ab"]\n</parameter>\n`))
 })
