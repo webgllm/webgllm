@@ -1288,6 +1288,7 @@ async function generate(request: GenerateRequest) {
   }
 
   const maxTokens = outputTokenLimit(room, request.maxTokens)
+  thinkingBudget?.setOutputLimit(maxTokens)
 
   // Reuse the cache for the longest prefix this prompt shares with it. The
   // whole prompt only if its end was saved with its last hidden row (the

@@ -252,6 +252,20 @@ describe("wrapping up before the close", () => {
     assert.ok(b.closedControlMask(64))
   })
 
+  test("the wrap-up is left out where the output limit wouldn't hold it, the close and as long an answer", () => {
+    // 2 thinking tokens written; the wrapped close is 5 tokens, the wrap-up 2: it needs 7 left.
+    const tight = createThinkingBudget(2, markers, true, closing, wrapUp)!
+    tight.setOutputLimit(8)
+    tight.observe(10)
+    tight.observe(11)
+    assert.deepEqual(drain(tight), closing, "6 left: the close alone")
+    const roomy = createThinkingBudget(2, markers, true, closing, wrapUp)!
+    roomy.setOutputLimit(9)
+    roomy.observe(10)
+    roomy.observe(11)
+    assert.deepEqual(drain(roomy), [7, 8, 5, 32, 6], "7 left: the wrap-up fits")
+  })
+
   test("a zero budget closes with no wrap-up: there's nothing to wrap up", () => {
     const b = createThinkingBudget(0, markers, true, closing, wrapUp)!
     assert.deepEqual(drain(b), closing)
@@ -269,4 +283,11 @@ test("budgetWrapUp encodes the wrap-up once per tokenizer", () => {
   assert.deepEqual(budgetWrapUp(tokenizer), [BUDGET_WRAP_UP.length])
   budgetWrapUp(tokenizer)
   assert.equal(calls, 1)
+})
+
+test("the wrap-up says to act, a tool call included, not to answer: told to answer now, LFM3 asked instead of calling the tool it had settled on", () => {
+  assert.match(BUDGET_WRAP_UP, /^\n\nI'm out of thinking time/)
+  assert.match(BUDGET_WRAP_UP, /act now/)
+  assert.match(BUDGET_WRAP_UP, /tool call/)
+  assert.doesNotMatch(BUDGET_WRAP_UP, /answer now/)
 })
