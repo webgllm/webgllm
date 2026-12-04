@@ -71,3 +71,15 @@ test("the thinking tracker reads thinking from the text alone, as the splitter d
   assert.equal(inside.thinking, false)
   assert.equal(inside.tokens, 4)
 })
+
+test("the thinking tracker counts a token whose text the stream decoder held back, not the close it came out with", () => {
+  // LFM3's "<think>\uFFFD</think>": the decoder emits nothing for the middle token, then "\uFFFD</think>" with the close.
+  const t = createThinkingTracker({ startsInThinking: false })
+  for (const text of ["<think>", "", "\uFFFD</think>", "Hi"]) t.observe(text)
+  assert.equal(t.thinking, false)
+  assert.equal(t.tokens, 1)
+  // After some thinking too, and with the held text emitted beside more of the thought.
+  const u = createThinkingTracker({ startsInThinking: true })
+  for (const text of ["plan", "", "\uFFFD more", "</think>"]) u.observe(text)
+  assert.equal(u.tokens, 3)
+})

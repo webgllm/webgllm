@@ -46,6 +46,13 @@ export function createThinkingTracker(o: { startsInThinking: boolean }) {
     // each token with any of it is counted. Held tokens end the tail; this one ends `all`.
     const known = close >= 0 ? close : all.length - partialTag(all, THINK_CLOSE)
     const tokens = [...heldTokens, text.length]
+    // A token the stream decoder had no text for yet (bytes of an unfinished
+    // character) comes out with a later one's: that character is its, the rest the later token's.
+    if (text && tokens.length > 1 && tokens[tokens.length - 2] === 0) {
+      const first = String.fromCodePoint(text.codePointAt(0)!).length
+      tokens[tokens.length - 2] = first
+      tokens[tokens.length - 1] -= first
+    }
     let at = tail.length - heldTokens.reduce((sum, n) => sum + n, 0)
     let i = 0
     for (; i < tokens.length && at < known; i++) {
