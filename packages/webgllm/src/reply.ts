@@ -18,14 +18,14 @@ function partialTag(text: string, tag: string) {
 export type ReplyPiece = { kind: "thinking" | "answer"; text: string }
 
 /**
- * Whether a reply is inside a thought, token by token, as the splitter below
- * reads it, and how many of its tokens are the thought's text. A `<think>`
- * (the marker token, or the tag written as text) opens one only as the
- * reply's first text, after nothing but whitespace; once there's other text,
- * a call or a closed thought, it's answer text. A `</think>` closes one.
- * The markers, and a tag written as text, aren't the thought's tokens.
+ * Whether a reply is inside a thought, token by token, and how many of its
+ * tokens are the thought's text, read from the reply's text alone, as the
+ * splitter below reads it (a marker token's text is its tag). A `<think>`
+ * opens a thought only as the reply's first text, after nothing but
+ * whitespace; anywhere else it's text, the answer's or the thought's. A
+ * `</think>` closes one. A token is the thought's when any of its text is.
  */
-export function createThinkingTracker(o: { think: number | null; thinkEnd: number | null; startsInThinking: boolean }) {
+export function createThinkingTracker(o: { startsInThinking: boolean }) {
   let thinking = o.startsInThinking
   let canThink = !o.startsInThinking
   // The reply's text while a `<think>` still opens a thought.
@@ -70,28 +70,14 @@ export function createThinkingTracker(o: { think: number | null; thinkEnd: numbe
     get tokens() {
       return counted + (thinking ? heldTokens.length : 0)
     },
-    /** Takes in a token of the reply and its text. */
-    observe(token: number, text: string) {
-      if (token === o.think) {
-        // (After text like "<thi", the marker is answer text too, as the splitter reads "<thi<think>".)
-        if (canThink && !lead) thinking = true
-        canThink = false
-        return
-      }
-      if (token === o.thinkEnd) {
-        // What looked like the start of a close was the thought's.
-        if (thinking) counted += heldTokens.length
-        tail = ""
-        heldTokens = []
-        thinking = false
-        canThink = false
-        return
-      }
+    /** Takes in a token of the reply, by its text as the reply reader gets it. */
+    observe(text: string) {
       if (canThink) {
         lead = (lead + text).trimStart()
         if (lead.startsWith(THINK_OPEN)) {
           thinking = true
           canThink = false
+          // (Text after the tag in the same token is the thought's.)
           const rest = lead.slice(THINK_OPEN.length)
           if (rest) thoughtText(rest)
         } else if (!THINK_OPEN.startsWith(lead)) canThink = false

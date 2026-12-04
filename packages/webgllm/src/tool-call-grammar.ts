@@ -451,7 +451,7 @@ export class ToolCallGrammar {
   private readonly tools: Array<Tool>
 
   constructor(private readonly o: ToolCallGrammarOptions) {
-    this.thinking = createThinkingTracker(o)
+    this.thinking = createThinkingTracker({ startsInThinking: o.startsInThinking })
     this.tools = o.tools.map(toolSchema)
   }
 
@@ -617,6 +617,13 @@ export class ToolCallGrammar {
     }
   }
 
+  /** A token's text without the reader's: its bytes, or a thinking marker's tag (a special token has no bytes). */
+  private textOf(token: number) {
+    if (token === this.o.think) return "<think>"
+    if (token === this.o.thinkEnd) return "</think>"
+    return decoder.decode(this.o.vocab.bytes[token] ?? new Uint8Array(0))
+  }
+
   /**
    * Takes in a token of the reply, with its text as the reply reader gets it
    * (a special token's too, like `<|im_start|>`): what's thinking and what's
@@ -626,7 +633,7 @@ export class ToolCallGrammar {
     const s = this.state
     if (s === null || s.k === "end") {
       if (!this.thinking.thinking && token === this.o.start && (s === null || this.o.parallel)) this.state = this.begin()
-      this.thinking.observe(token, text ?? decoder.decode(this.o.vocab.bytes[token] ?? new Uint8Array(0)))
+      this.thinking.observe(text ?? this.textOf(token))
       return
     }
     if (s.k === "special") {

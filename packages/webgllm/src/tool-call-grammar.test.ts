@@ -123,6 +123,13 @@ test("a <think> opens a thought only where the reply reader opens one: at the st
     g.observe(START)
     assert.equal(g.calling, true)
   }
+  // A marker whose decoded text has something before it ("\uFFFD<think>"): answer text, as the reader reads it.
+  {
+    const g = grammar("lfm3")
+    g.observe(THINK, "\uFFFD<think>")
+    g.observe(START)
+    assert.equal(g.calling, true)
+  }
   // After a thought has closed, another <think> is text too (the reader keeps it in the answer).
   const g = grammar("lfm3")
   say(g, [THINK, "plan", THINK_END, THINK, "x"])

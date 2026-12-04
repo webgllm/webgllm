@@ -1761,7 +1761,7 @@ async function generate(request: GenerateRequest) {
   const decoder = tokenizer.createStreamDecoder({ skipSpecialTokens: false })
   const eos = tokenizer.specialTokens.eos
   // (Counts the thinking's tokens where there's no budget to: see thinkingBudget.stats.)
-  const thought = createThinkingTracker({ ...tokenizer.specialTokens, startsInThinking })
+  const thought = createThinkingTracker({ startsInThinking })
   // Prompt and reply so far, where drafts are looked up.
   const history = prompt.slice()
   // Writes out a token of the reply; false once the reply is over.
@@ -1787,7 +1787,7 @@ async function generate(request: GenerateRequest) {
     policy.drawn(t)
     history.push(t)
     // The thinking's tokens, as the reply reader reads them, when no budget counts them.
-    if (!thinkingBudget) thought.observe(t, text)
+    if (!thinkingBudget) thought.observe(text)
     // A "required" call is written once the answer has a call's opening
     // marker and then its closing one. What's answer and what's thinking is
     // read from the text as the reply reader reads it (tags split across

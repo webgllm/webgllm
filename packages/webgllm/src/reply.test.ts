@@ -49,13 +49,25 @@ test("literal JSON retains Paris closing markers, nonempty thought tags and UTF-
 
 test("the thinking tracker finds a close that starts inside a token of the thought's text", () => {
   // LFM3 has a token " </": its space is the thought's, its "</" the start of the close.
-  const t = createThinkingTracker({ think: 3, thinkEnd: 4, startsInThinking: true })
-  for (const text of ["plan", " </", "think", ">", "Hello"]) t.observe(100, text)
+  const t = createThinkingTracker({ startsInThinking: true })
+  for (const text of ["plan", " </", "think", ">", "Hello"]) t.observe(text)
   assert.equal(t.thinking, false)
   assert.equal(t.tokens, 2)
   // The same, with the rest of the close in one token.
-  const u = createThinkingTracker({ think: 3, thinkEnd: 4, startsInThinking: true })
-  for (const text of ["plan </", "think>", "Hi"]) u.observe(100, text)
+  const u = createThinkingTracker({ startsInThinking: true })
+  for (const text of ["plan </", "think>", "Hi"]) u.observe(text)
   assert.equal(u.thinking, false)
   assert.equal(u.tokens, 1)
+})
+
+test("the thinking tracker reads thinking from the text alone, as the splitter does", () => {
+  // A marker token decoded with text before it ("\uFFFD<think>" in one chunk) is answer text.
+  const lead = createThinkingTracker({ startsInThinking: false })
+  lead.observe("\uFFFD<think>")
+  assert.equal(lead.thinking, false)
+  // A literal <think> inside a thought, the marker token included, is the thought's text.
+  const inside = createThinkingTracker({ startsInThinking: true })
+  for (const text of ["Use ", "<think>", " liter", "ally", "</think>", "Hi"]) inside.observe(text)
+  assert.equal(inside.thinking, false)
+  assert.equal(inside.tokens, 4)
 })
