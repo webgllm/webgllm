@@ -177,7 +177,7 @@ type JsonState = Extract<State, { k: "json" }>
  * special token begins; it goes into a JSON value only where `into` takes
  * the rest of its bytes as the value's start.
  */
-function allow(vocab: CallVocab, start: State, bits: Uint32Array, order = vocab.order, into?: (s: JsonState, rest: Uint8Array) => boolean) {
+function allow(vocab: CallVocab, start: State, bits: Uint32Array, order = vocab.order, into?: (s: JsonState, rest: Uint8Array, token: number) => boolean) {
   const { bytes } = vocab
   const visit = (lo: number, hi: number, depth: number, s: State) => {
     let i = lo
@@ -185,7 +185,7 @@ function allow(vocab: CallVocab, start: State, bits: Uint32Array, order = vocab.
       if (depth > 0) setBit(bits, order[i])
       i++
     }
-    if (s.k === "json" && into) for (; i < hi; i++) if (into(s, bytes[order[i]].subarray(depth))) setBit(bits, order[i])
+    if (s.k === "json" && into) for (; i < hi; i++) if (into(s, bytes[order[i]].subarray(depth), order[i])) setBit(bits, order[i])
     if (!byteLevel(s)) return
     while (i < hi) {
       const b = bytes[order[i]][depth]
@@ -446,6 +446,8 @@ export class ToolCallGrammar {
   /** The tokens that write a value's first bytes, or all of it (null: none), by schema and bytes, and the copies that took them. */
   private opens = new Map<string, Array<number> | null>()
   private openCopies = new Map<string, Constraint | "no">()
+  /** A byte-level state's mask, as ready() walked it. */
+  private prepared: { state: State; bits: Uint32Array } | undefined
   private readonly tools: Array<Tool>
 
   constructor(private readonly o: ToolCallGrammarOptions) {
@@ -474,19 +476,24 @@ export class ToolCallGrammar {
       this.after = this.afterOf(s)
       this.scanned = scanStart
       this.forget()
-    } else if (s && byteLevel(s)) {
-      // The values a token of the vocabulary goes into from here, found as the mask finds them.
+    } else if (s && byteLevel(s) && this.prepared?.state !== s) {
+      // The mask, walked once: the tokens that go into a value are noted, and allowed once its schema is readied.
+      const bits = new Uint32Array(Math.ceil(this.o.vocab.size / 32))
+      const crossing: Array<{ json: JsonState; rest: Uint8Array; token: number }> = []
       const reached = new Map<string, object>()
-      this.walk(s, new Uint32Array(Math.ceil(this.o.vocab.size / 32)), (json) => {
+      this.walk(s, bits, (json, rest, token) => {
         reached.set(schemaKey(json.schema), json.schema)
+        crossing.push({ json, rest, token })
         return false
       })
       for (const schema of reached.values()) await this.freshFor(schema, true)
+      for (const { json, rest, token } of crossing) if (this.openWith(json, rest)) setBit(bits, token)
+      this.prepared = { state: s, bits }
     }
   }
 
   /** Sets the bits of the tokens that may come next in a byte-level state (see allow). */
-  private walk(s: State, bits: Uint32Array, into?: (s: JsonState, rest: Uint8Array) => boolean) {
+  private walk(s: State, bits: Uint32Array, into?: (s: JsonState, rest: Uint8Array, token: number) => boolean) {
     const open = s.k === "until" ? s.m === 0 : s.k === "quoted" && s.q !== 0 && !s.esc
     if (open) {
       const { safe, rest } = split(this.o.vocab, s.k === "until" ? [s.suffix[0]] : [(s as { q: number }).q, 0x5c])
@@ -603,6 +610,8 @@ export class ToolCallGrammar {
         return bits
       }
       default:
+        // As ready() walked it for this state (states are never changed), or walked now.
+        if (this.prepared?.state === s) return this.prepared.bits.slice()
         this.walk(s, bits, this.into)
         return bits
     }
