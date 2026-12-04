@@ -29,8 +29,9 @@
  * it (LFM3 ends an array with `"}]\n`, LFM2 a call with `"}])`): its head,
  * as one token or several, must end the value, and the rest must fit the
  * text. One may also go from the text into a value (LFM3's tokenizer writes
- * `edits=[` as `edits` `=[`): the rest must start the value, checked on a
- * fresh constraint readied for each value one token could reach.
+ * `edits=[` as `edits` `=[`): the rest must start the value, or hold all of
+ * it and go on in the text (`=[],`), checked on a fresh constraint readied
+ * for each value one token could reach.
  *
  * Built by hand, from the JSON constraint and a byte-level matcher over the
  * vocabulary, because llguidance-js 0.2.1's grammar entry can't embed a JSON
@@ -165,6 +166,7 @@ function runInto(s: State, bytes: Uint8Array): { json: JsonState; at: number } |
   return null
 }
 
+const isSpace = (b: number) => b === 0x20 || b === 0x0a || b === 0x09 || b === 0x0d
 const setBit = (bits: Uint32Array, id: number) => { bits[id >>> 5] |= 1 << (id & 31) }
 
 type JsonState = Extract<State, { k: "json" }>
@@ -462,8 +464,10 @@ export class ToolCallGrammar {
    * schema's JSON: each value starts as a copy, and a token from the call's
    * text into a value is checked on one before the value starts.
    */
-  private fresh = new Map<string, { n: number; constraint: Constraint; starts?: Uint8Array }>()
-  /** The tokens that write a value's first bytes (null: none), by schema and bytes, and the copies that took them. */
+  private fresh = new Map<string, { n: number; constraint?: Constraint; failed?: boolean; starts?: Uint8Array }>()
+  /** The state after each value, made once per value. */
+  private afters = new WeakMap<JsonState, State>()
+  /** The tokens that write a value's first bytes, or all of it (null: none), by schema and bytes, and the copies that took them. */
   private opens = new Map<string, Array<number> | null>()
   private openCopies = new Map<string, Constraint | "no">()
   private readonly tools: Array<Tool>
@@ -489,40 +493,82 @@ export class ToolCallGrammar {
   async ready() {
     const s = this.state
     if (s?.k === "json" && !this.sub) {
-      this.sub = (await this.freshFor(s.schema)).constraint.clone()
-      this.after = s.next()
+      this.sub = (await this.freshFor(s.schema, false))!.constraint!.clone()
+      this.after = this.afterOf(s)
       this.scanned = scanStart
       this.forget()
     } else if (s?.k === "pick") {
       const schemas: Array<object> = []
       reachableJson(s, maxTokenLength(this.o.vocab), schemas)
-      for (const schema of schemas) await this.freshFor(schema)
+      for (const schema of schemas) await this.freshFor(schema, true)
     }
   }
 
-  private async freshFor(schema: object) {
+  /**
+   * The fresh constraint for `schema`, compiled once. `speculative`: only
+   * readied in case a token goes into its value, so a schema that doesn't
+   * compile is left out (no token goes into it) and its error is the
+   * value's, raised if the value is written.
+   */
+  private async freshFor(schema: object, speculative: boolean) {
     const key = schemaKey(schema)
     let found = this.fresh.get(key)
-    if (!found) {
-      const constraint = await this.o.json(schema)
-      found = this.fresh.get(key)
-      if (found) constraint.dispose()
-      else this.fresh.set(key, (found = { n: this.fresh.size, constraint }))
+    if (found?.constraint) return found
+    if (found?.failed && speculative) return undefined
+    let constraint: Constraint
+    try {
+      constraint = await this.o.json(schema)
+    } catch (error) {
+      if (!speculative) throw error
+      if (!this.fresh.has(key)) this.fresh.set(key, { n: this.fresh.size, failed: true })
+      return undefined
     }
+    found = this.fresh.get(key)
+    if (found?.constraint) constraint.dispose()
+    else if (found) found.constraint = constraint
+    else this.fresh.set(key, (found = { n: this.fresh.size, constraint }))
     return found
   }
 
-  /** The tokens that write `rest` as the start of the value `s`, or null (its constraint not readied, or no such tokens). */
-  private openWith(s: JsonState, rest: Uint8Array): Array<number> | null {
+  private afterOf(s: JsonState) {
+    let after = this.afters.get(s)
+    if (!after) this.afters.set(s, (after = s.next()))
+    return after
+  }
+
+  /**
+   * How `rest` goes into the value `s`, or null (its constraint not readied,
+   * or no way): the tokens that write the value's first bytes, all of
+   * `rest` (`end` its length); or the tokens that write the whole value,
+   * its first `end` bytes, where the call's text after it takes the rest.
+   */
+  private openWith(s: JsonState, rest: Uint8Array): { tokens: Array<number>; end: number } | null {
     const fresh = this.fresh.get(schemaKey(s.schema))
-    if (!fresh) return null
+    if (!fresh?.constraint) return null
     const mask = fresh.constraint.computeMask()
     fresh.starts ??= firstBytes(this.o.vocab, mask)
     if (!fresh.starts[rest[0]]) return null
-    const key = `${fresh.n}:${bytesKey(rest)}`
+    const start = this.opened(fresh, mask, rest, false)
+    if (start) return { tokens: start, end: rest.length }
+    const after = this.afterOf(s)
+    if (!byteLevel(after)) return null
+    for (let end = 1; end < rest.length; end++) {
+      if (!run(after, rest.subarray(end))) continue
+      const value = rest.subarray(0, end)
+      const at = scan(scanStart, value)
+      if (isSpace(value[end - 1]) || at.depth !== 0 || at.str) continue
+      const whole = this.opened(fresh, mask, value, true)
+      if (whole) return { tokens: whole, end }
+    }
+    return null
+  }
+
+  /** writeTokens for a value's first bytes (`ends`: all of it) on its fresh constraint, remembered. */
+  private opened(fresh: { n: number; constraint?: Constraint }, mask: Uint32Array, bytes: Uint8Array, ends: boolean) {
+    const key = `${fresh.n}${ends ? "!" : ":"}${bytesKey(bytes)}`
     let found = this.opens.get(key)
     if (found === undefined) {
-      found = writeTokens(straddleIndex(this.o.vocab).ids, rest, fresh.constraint, mask, this.openCopies, `${fresh.n}:`, false)
+      found = writeTokens(straddleIndex(this.o.vocab).ids, bytes, fresh.constraint!, mask, this.openCopies, `${fresh.n}:`, ends)
       this.opens.set(key, found)
     }
     return found
@@ -634,16 +680,20 @@ export class ToolCallGrammar {
       this.state = out
       return
     }
-    // Or into a JSON value, as mask() allowed it: the value starts with the rest.
+    // Or into a JSON value, as mask() allowed it: the value starts with the rest, or is all in it.
     const into = bytes.length ? runInto(s, bytes) : null
     const rest = into && bytes.subarray(into.at)
-    const tokens = into && this.openWith(into.json, rest!)
-    if (!into || !tokens) throw new Error("The tool call's grammar didn't allow that token.")
-    const sub = this.fresh.get(schemaKey(into.json.schema))!.constraint.clone()
-    for (const t of tokens) sub.accept(t)
+    const opened = into && this.openWith(into.json, rest!)
+    if (!into || !opened) throw new Error("The tool call's grammar didn't allow that token.")
+    if (opened.end < rest!.length) {
+      this.state = run(this.afterOf(into.json), rest!.subarray(opened.end))!
+      return
+    }
+    const sub = this.fresh.get(schemaKey(into.json.schema))!.constraint!.clone()
+    for (const t of opened.tokens) sub.accept(t)
     this.sub?.dispose()
     this.sub = sub
-    this.after = into.json.next()
+    this.after = this.afterOf(into.json)
     this.state = into.json
     this.scanned = scan(scanStart, rest!)
     this.forget()
@@ -659,8 +709,7 @@ export class ToolCallGrammar {
    */
   private endsValue(value: Uint32Array, head: Uint8Array): Array<number> | null {
     // A JSON value never ends in whitespace.
-    const last = head[head.length - 1]
-    if (last === 0x20 || last === 0x0a || last === 0x09 || last === 0x0d) return null
+    if (isSpace(head[head.length - 1])) return null
     const at = scan(this.scanned, head)
     if (at.depth !== 0 || at.str) return null
     // Most heads start with a byte no token the value takes starts with: no copy, no lookup.
@@ -701,7 +750,7 @@ export class ToolCallGrammar {
     this.forget()
     this.sub?.dispose()
     this.sub = undefined
-    for (const { constraint } of this.fresh.values()) constraint.dispose()
+    for (const { constraint } of this.fresh.values()) constraint?.dispose()
     this.fresh.clear()
     for (const copy of this.openCopies.values()) if (copy !== "no") copy.dispose()
     this.openCopies.clear()

@@ -242,10 +242,10 @@ const realPieces = [
   "\"}]\n", "\"}]", "\"},", "\"},\n", "\"}", "\"}\n", "}]\n", "}]", "},", "}", "1", "1)", "1\n", "\"}])", "}])", "\"}]\n</parameter>", "\"}\n</",
   "[", "(", ")", "=", "]", ", ", "edit_cards(",
   "reply", "data", "patterned", "{\"", "message", "\":\"", "Done", ".\"}\n", ".\"", "[\"", "ab", "\"]\n", "\"]",
-  "=[{\"", "=[", "={\"", "=1", ">\n[{\"", ">\n[", "reply("
+  "=[{\"", "=[", "={\"", "=1", ">\n[{\"", ">\n[", "reply(", "=[],", "=1)", "other(", "f(", "f"
 ]
 /** Pieces tokenize() writes only when asked (`extra`): one runs past the value into the next tag, as a BPE may have learned. */
-const longPieces = new Set(["\"}]\n</parameter>", "\"}\n</", "=[{\"", "=[", "={\"", "=1", ">\n[{\"", ">\n["])
+const longPieces = new Set(["\"}]\n</parameter>", "\"}\n</", "=[{\"", "=[", "={\"", "=1", ">\n[{\"", ">\n[", "=[],", "=1)"])
 const R_START = 400, R_END = 401, R_EOS = 402
 const realBytes: Array<Uint8Array> = []
 for (let b = 0; b < 256; b++) realBytes.push(Uint8Array.of(b))
@@ -430,5 +430,29 @@ test("a token runs into a JSON value only where the value may start with the res
   assert.ok(allowed(mask, tokenize("={\"", ["={\""])[0]!), "data is an object")
   assert.ok(!allowed(mask, tokenize("=[", ["=["])[0]!), "data is no array")
   assert.ok(!allowed(mask, tokenize("=1", ["=1"])[0]!), "data is no number")
+  g.dispose()
+})
+
+test("a token may go into a JSON value, end it, and go on in the call's text (`=[],`, `=1)`)", async () => {
+  const both = ["=[],", "=1)"]
+  const lfm2 = `[edit_cards(edits=[], count=1)]`
+  assert.deepEqual(tokenize(lfm2, both).map(realText).filter((t) => both.includes(t)), both)
+  await writeCall(realGrammar("lfm2"), lfm2, both)
+})
+
+test("a schema the constraint can't compile only fails once its value is written, not while another tool is called", async () => {
+  const f: ChatTool = { type: "function", function: { name: "f", description: "", parameters: { type: "object", properties: {} } } }
+  const other: ChatTool = {
+    type: "function",
+    function: { name: "other", description: "", parameters: { type: "object", required: ["data"], properties: { data: { type: "object", properties: { a: { type: "string" } }, unevaluatedProperties: false } } } }
+  }
+  await writeCall(realGrammar("lfm2", [f, other]), `[f()]`)
+  const g = realGrammar("lfm2", [f, other])
+  g.observe(R_START)
+  for (const id of tokenize("[other(data=")) {
+    await g.ready()
+    g.observe(id)
+  }
+  await assert.rejects(g.ready(), /unsupported|Unsupported/)
   g.dispose()
 })
