@@ -31,7 +31,7 @@
  * text. One may also go from the text into a value (LFM3's tokenizer writes
  * `edits=[` as `edits` `=[`): the rest must start the value, or hold all of
  * it and go on in the text (`=[],`), checked on a fresh constraint readied
- * for each value one token could reach.
+ * for each value a token of the vocabulary goes into from where the call is.
  *
  * Built by hand, from the JSON constraint and a byte-level matcher over the
  * vocabulary, because llguidance-js 0.2.1's grammar entry can't embed a JSON
@@ -348,30 +348,6 @@ function schemaKey(schema: object) {
   return key
 }
 
-/** The longest text token's length, per vocabulary. */
-const longest = new WeakMap<CallVocab, number>()
-function maxTokenLength(vocab: CallVocab) {
-  let n = longest.get(vocab)
-  if (n === undefined) {
-    n = 0
-    for (const id of vocab.order) n = Math.max(n, vocab.bytes[id].length)
-    longest.set(vocab, n)
-  }
-  return n
-}
-
-/** The schemas of the JSON values one token from `s` could go into: past less than `budget` bytes of fixed text. */
-function reachableJson(s: State, budget: number, out: Array<object>) {
-  if (s.k !== "pick") return
-  for (const o of s.options) {
-    const rest = o.s.length - s.i
-    if (rest >= budget) continue
-    const next = o.next()
-    if (next.k === "json") out.push(next.schema)
-    else reachableJson(next, budget - rest, out)
-  }
-}
-
 type Tool = ToolSchema
 
 /** A value's JSON Schema for the constraint: the parameter's own, references resolved, objects closed as llama.cpp reads them. */
@@ -488,7 +464,8 @@ export class ToolCallGrammar {
 
   /**
    * Readies the JSON constraint of the value about to be written, and of
-   * the values a token could go into from here, before the next mask.
+   * the values a token of the vocabulary goes into from here, before the
+   * next mask.
    */
   async ready() {
     const s = this.state
@@ -497,11 +474,25 @@ export class ToolCallGrammar {
       this.after = this.afterOf(s)
       this.scanned = scanStart
       this.forget()
-    } else if (s?.k === "pick") {
-      const schemas: Array<object> = []
-      reachableJson(s, maxTokenLength(this.o.vocab), schemas)
-      for (const schema of schemas) await this.freshFor(schema, true)
+    } else if (s && byteLevel(s)) {
+      // The values a token of the vocabulary goes into from here, found as the mask finds them.
+      const reached = new Map<string, object>()
+      this.walk(s, new Uint32Array(Math.ceil(this.o.vocab.size / 32)), (json) => {
+        reached.set(schemaKey(json.schema), json.schema)
+        return false
+      })
+      for (const schema of reached.values()) await this.freshFor(schema, true)
     }
+  }
+
+  /** Sets the bits of the tokens that may come next in a byte-level state (see allow). */
+  private walk(s: State, bits: Uint32Array, into?: (s: JsonState, rest: Uint8Array) => boolean) {
+    const open = s.k === "until" ? s.m === 0 : s.k === "quoted" && s.q !== 0 && !s.esc
+    if (open) {
+      const { safe, rest } = split(this.o.vocab, s.k === "until" ? [s.suffix[0]] : [(s as { q: number }).q, 0x5c])
+      bits.set(safe)
+      allow(this.o.vocab, s, bits, rest, into)
+    } else allow(this.o.vocab, s, bits, undefined, into)
   }
 
   /**
@@ -611,20 +602,8 @@ export class ToolCallGrammar {
         }
         return bits
       }
-      case "until":
-      case "quoted": {
-        const open = s.k === "until" ? s.m === 0 : s.q !== 0 && !s.esc
-        if (open) {
-          const { safe, rest } = split(this.o.vocab, s.k === "until" ? [s.suffix[0]] : [s.q, 0x5c])
-          bits.set(safe)
-          allow(this.o.vocab, s, bits, rest, this.into)
-          return bits
-        }
-        allow(this.o.vocab, s, bits, undefined, this.into)
-        return bits
-      }
       default:
-        allow(this.o.vocab, s, bits, undefined, this.into)
+        this.walk(s, bits, this.into)
         return bits
     }
   }

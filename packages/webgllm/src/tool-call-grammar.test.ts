@@ -456,3 +456,32 @@ test("a schema the constraint can't compile only fails once its value is written
   await assert.rejects(g.ready(), /unsupported|Unsupported/)
   g.dispose()
 })
+
+test("a value's schema is readied only where a token of the vocabulary goes into it, not for every tool offered", async () => {
+  const { createConstraint } = await import("./constraint/index.js")
+  const noop: ChatTool = { type: "function", function: { name: "noop", description: "", parameters: { type: "object", properties: {} } } }
+  const others: Array<ChatTool> = Array.from({ length: 32 }, (_, i) => ({
+    type: "function",
+    function: { name: `t${i}`, description: "", parameters: { type: "object", required: ["data"], properties: { data: { type: "object", properties: { [`k${i}`]: { type: "integer" } } } } } }
+  }))
+  const compiled: Array<string> = []
+  const grammar = (format: "lfm3" | "lfm2", tools: Array<ChatTool>) => new ToolCallGrammar({
+    format, tools, parallel: false, vocab: callVocab(realTokenizer), start: R_START, end: R_END, eos: R_EOS, think: null, thinkEnd: null, startsInThinking: false,
+    json: (schema) => { compiled.push(JSON.stringify(schema)); return createConstraint({ schema, tokenizer: realTokenizer }) }
+  })
+  await writeCall(grammar("lfm3", [noop, ...others]), `\n<function=noop>\n</function>\n`)
+  await writeCall(grammar("lfm2", [noop, ...others]), `[noop()]`)
+  assert.deepEqual(compiled, [], "no token spans the call's text into another tool's parameter")
+  // Where one does (`={"` after `reply(data`), that value's schema alone is readied, before its value starts.
+  const g = grammar("lfm2", [reply, ...others])
+  g.observe(R_START)
+  for (const id of tokenize("[reply(data")) {
+    await g.ready()
+    g.observe(id)
+  }
+  await g.ready()
+  assert.equal(compiled.length, 1)
+  assert.match(compiled[0]!, /message/)
+  assert.ok(allowed(g.mask(), tokenize("={\"", ["={\""])[0]!))
+  g.dispose()
+})

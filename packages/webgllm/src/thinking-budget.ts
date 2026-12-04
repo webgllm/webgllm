@@ -10,6 +10,10 @@ export class ThinkingBudget {
   /** The close being written: the wrap-up and `closing`, or `closing` alone after no thinking. */
   private active: readonly number[]
   private readonly wrappedClosing: readonly number[]
+  private readonly wrapUpLength: number
+  /** Tokens the reply has written, forced ones included, against `outputLimit`. */
+  private written = 0
+  private outputLimit = Infinity
 
   constructor(
     readonly limit: number,
@@ -34,12 +38,24 @@ export class ThinkingBudget {
     this.inThinking = startsInThinking
     this.exhausted = startsInThinking && limit === 0
     this.wrappedClosing = [...wrapUp, ...closing]
+    this.wrapUpLength = wrapUp.length
     this.active = closing
   }
 
-  /** The close a budget running out now would write. */
+  /** The reply's output limit in tokens, thinking and close included (the wrap-up is written only where it fits). */
+  setOutputLimit(limit: number) {
+    this.outputLimit = limit
+  }
+
+  /**
+   * The close a budget running out now would write. The wrap-up only after
+   * some thinking, and only where the output limit still holds it, the
+   * close, and an answer at least as long as the wrap-up: else the close
+   * alone, so the answer isn't spent on the wrap-up.
+   */
   private get nextClose() {
-    return this.tokens > 0 ? this.wrappedClosing : this.closing
+    if (this.tokens === 0) return this.closing
+    return this.outputLimit - this.written >= this.wrappedClosing.length + this.wrapUpLength ? this.wrappedClosing : this.closing
   }
 
   /** Consult before sampling or accepting a speculative token. */
@@ -66,6 +82,7 @@ export class ThinkingBudget {
     // The close's own text isn't thinking.
     else if (this.inThinking && !closingStep) this.tokens++
     if (this.inThinking && this.tokens >= this.limit) this.exhausted = true
+    this.written++
   }
 
   /** After the explicitly budgeted span closes, reserve its control markers. */
