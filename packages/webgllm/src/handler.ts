@@ -1588,14 +1588,10 @@ async function generate(request: GenerateRequest) {
   // forward meanwhile.
   let appliedMask: Uint32Array | null | undefined
   // Thinking switched off: the template closed it (LFM3's `<think></think>`)
-  // or left it out, and the reply can't open it again. A repetition penalty
-  // on the prompt's markers used to hide LFM3 reopening it.
-  const markers = [tokenizer.specialTokens.think, tokenizer.specialTokens.thinkEnd].filter((t): t is number => t !== null && t >= 0 && t < vocab)
-  let thinkingOff: Uint32Array | null = null
-  if (request.thinking === false && markers.length) {
-    thinkingOff = new Uint32Array(Math.ceil(vocab / 32)).fill(0xffffffff)
-    for (const t of markers) thinkingOff[t >>> 5] &= ~(1 << (t & 31))
-  }
+  // or left it out. The reply may still write either marker, as llama.cpp's
+  // may: LFM3 sometimes reasons in its answer anyway and ends that with
+  // `</think>` before the answer proper. Masking the marker took that way
+  // out from it, and it looped until max_tokens instead.
   // "required" before its call: every token but the end of the reply.
   let noEnd: Uint32Array | null = null
   const eosToken = tokenizer.specialTokens.eos
@@ -1612,11 +1608,10 @@ async function generate(request: GenerateRequest) {
   }
   const updateAllowed = () => {
     // JSON literals are governed by their grammar. Only unconstrained replies
-    // reserve control markers: with thinking off, or after an explicit
-    // budgeted reasoning span closes.
+    // reserve control markers: after an explicit budgeted reasoning span closes.
     // A tool call's mask, where one is being written, decides alone.
     const call = grammar?.mask() ?? null
-    const open = call ?? (structured ? structured.mask() : thinkingOff ?? thinkingBudget?.closedControlMask(vocab) ?? null)
+    const open = call ?? (structured ? structured.mask() : thinkingBudget?.closedControlMask(vocab) ?? null)
     const mask = !called && noEnd && !structured && !call ? withoutEnd(open) : open
     if (structured?.answering || call || appliedMask !== mask) engine.setAllowedTokens(mask)
     appliedMask = mask
