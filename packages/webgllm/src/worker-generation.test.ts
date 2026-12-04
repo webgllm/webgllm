@@ -378,6 +378,17 @@ test("the thinking's tokens are counted without a budget too, as the reply reade
   const on = scripted([THINK, id(" hm"), id(" hm"), THINK_END, id("Hello")])
   await on.generate(request({ thinking: true }))
   assert.equal(done(on.messages).stats.thinkingTokens, 2)
+  // A closing tag written as ordinary tokens isn't thinking: none in an empty thought, one beside " hm".
+  const split = scripted([THINK, id("</thi"), id("nk>"), id("Hello")])
+  await split.generate(request({ thinking: false }))
+  assert.equal(done(split.messages).stats.thinkingTokens, undefined)
+  const splitOne = scripted([THINK, id(" hm"), id("</thi"), id("nk>"), id("Hello")])
+  await splitOne.generate(request({ thinking: false }))
+  assert.equal(done(splitOne.messages).stats.thinkingTokens, 1)
+  // Text that only looked like the start of a close is thinking.
+  const notClose = scripted([THINK, id("</thi"), id(" hm"), THINK_END, id("Hello")])
+  await notClose.generate(request({ thinking: false }))
+  assert.equal(done(notClose.messages).stats.thinkingTokens, 2)
   // A <think> after answer text is answer text: no thinking.
   const late = scripted([id("Hello"), THINK, id(" hm"), THINK_END])
   await late.generate(request({ thinking: false }))

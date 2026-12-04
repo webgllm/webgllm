@@ -19,28 +19,67 @@ export type ReplyPiece = { kind: "thinking" | "answer"; text: string }
 
 /**
  * Whether a reply is inside a thought, token by token, as the splitter below
- * reads it: a `<think>` (the marker token, or the tag written as text)
- * opens one only as the reply's first text; once there's answer text, a
- * call or a closed thought, it's answer text. A `</think>` closes one.
+ * reads it, and how many of its tokens are the thought's text. A `<think>`
+ * (the marker token, or the tag written as text) opens one only as the
+ * reply's first text, after nothing but whitespace; once there's other text,
+ * a call or a closed thought, it's answer text. A `</think>` closes one.
+ * The markers, and a tag written as text, aren't the thought's tokens.
  */
 export function createThinkingTracker(o: { think: number | null; thinkEnd: number | null; startsInThinking: boolean }) {
   let thinking = o.startsInThinking
   let canThink = !o.startsInThinking
-  // The reply's text while a `<think>` still opens a thought; its last characters, for a `</think>` written as text.
+  // The reply's text while a `<think>` still opens a thought.
   let lead = ""
-  let tail = ""
+  let counted = 0
+  // Inside a thought, the last tokens' text while it may be the start of a
+  // `</think>` written as text, and those tokens' lengths: counted once known.
+  let held = ""
+  let heldTokens: Array<number> = []
+
+  /** Takes in a thought's text, one token's (or the text after a tag written as text, as part of its token). */
+  const thoughtText = (text: string) => {
+    const all = held + text
+    const tokens = [...heldTokens, text.length]
+    const close = all.indexOf(THINK_CLOSE)
+    // Each token with any text before the close (or, with none, before what may begin one) is the thought's.
+    const known = close >= 0 ? close : all.length - partialTag(all, THINK_CLOSE)
+    let at = 0
+    let i = 0
+    for (; i < tokens.length && at < known; i++) {
+      counted++
+      at += tokens[i]
+    }
+    if (close >= 0) {
+      thinking = false
+      held = ""
+      heldTokens = []
+      return
+    }
+    held = all.slice(at)
+    heldTokens = tokens.slice(i)
+  }
+
   return {
     get thinking() {
       return thinking
     },
+    /** The thought's tokens so far (a reply that ends in a thought: all its text is). */
+    get tokens() {
+      return counted + (thinking ? heldTokens.length : 0)
+    },
     /** Takes in a token of the reply and its text. */
     observe(token: number, text: string) {
       if (token === o.think) {
-        if (canThink) thinking = true
+        // (After text like "<thi", the marker is answer text too, as the splitter reads "<thi<think>".)
+        if (canThink && !lead) thinking = true
         canThink = false
         return
       }
       if (token === o.thinkEnd) {
+        // What looked like the start of a close was the thought's.
+        if (thinking) counted += heldTokens.length
+        held = ""
+        heldTokens = []
         thinking = false
         canThink = false
         return
@@ -50,16 +89,12 @@ export function createThinkingTracker(o: { think: number | null; thinkEnd: numbe
         if (lead.startsWith(THINK_OPEN)) {
           thinking = true
           canThink = false
-          tail = lead.slice(THINK_OPEN.length)
+          const rest = lead.slice(THINK_OPEN.length)
+          if (rest) thoughtText(rest)
         } else if (!THINK_OPEN.startsWith(lead)) canThink = false
         return
       }
-      if (!thinking) return
-      tail = (tail + text).slice(-16)
-      if (tail.includes(THINK_CLOSE)) {
-        thinking = false
-        tail = ""
-      }
+      if (thinking) thoughtText(text)
     }
   }
 }
