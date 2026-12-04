@@ -1,3 +1,20 @@
+## 0.3.15 (2026-12-04)
+
+### 🩹 Fixes
+
+- **thinking:** count the thought's tokens by their own bytes ([7c1041d](https://github.com/webgllm/webgllm/commit/7c1041d))
+- **thinking:** a token whose text the stream decoder held back is counted as itself, not the token it came out with ([4421386](https://github.com/webgllm/webgllm/commit/4421386))
+- **thinking:** the thinking tracker reads the text alone, as the reply reader does ([1f6a1bc](https://github.com/webgllm/webgllm/commit/1f6a1bc))
+- **thinking:** the grammar reads thinking from the reader's text; a close that starts inside a counted token is still found ([f94dfc7](https://github.com/webgllm/webgllm/commit/f94dfc7))
+- **thinking:** a <think> marker after text like "<thi" opens nothing; a close written as text isn't thinking tokens ([da6b09c](https://github.com/webgllm/webgllm/commit/da6b09c))
+- **thinking:** a <think> opens a thought only at the reply's start, as the reader reads it; thinking tokens counted without a budget ([e8cc602](https://github.com/webgllm/webgllm/commit/e8cc602))
+- **thinking:** with thinking off, text before the reply's own </think> is reasoning ([b9190ce](https://github.com/webgllm/webgllm/commit/b9190ce))
+- **thinking:** with thinking off, the reply may still write the thinking markers, as llama.cpp's may ([68e115f](https://github.com/webgllm/webgllm/commit/68e115f))
+
+### ❤️ Thank You
+
+- daveycodez
+
 ## 0.3.14 (2026-12-04)
 
 ### 🩹 Fixes
