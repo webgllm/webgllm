@@ -232,3 +232,144 @@ test("references keep what's beside them, resolve inside definitions, and a repe
   const stringy = tool({ type: "object", properties: { s: { $ref: "#/$defs/code", minLength: 2 } }, $defs: { code: { type: "string" } } })
   assert.equal(mayBeString(stringy, stringy.properties[0]![1]), true)
 })
+
+// The real JSON constraint, over a vocabulary with the tokens LFM3's BPE
+// writes around a value's end: every byte, and pieces like `"}]\n` that close
+// a value and start the text after it in one token.
+const realPieces = [
+  "\n", "<function=", "edit_cards", ">\n", "<parameter=", "edits", "count", "\n</parameter>\n", "</parameter>", "</function>", "</function>\n",
+  "[{\"", "{\"", " {\"", "action", "card", "board", "\":", "\":\"", " \"", "\",", "\",\"", ",\"", "add", "remove", "Thoughtseize", "main", "side", "board",
+  "\"}]\n", "\"}]", "\"},", "\"},\n", "\"}", "\"}\n", "}]\n", "}]", "},", "}", "1", "1)", "1\n", "\"}])", "}])", "\"}]\n</parameter>", "\"}\n</",
+  "[", "(", ")", "=", "]", ", ", "edit_cards("
+]
+/** Pieces tokenize() writes only when asked: one runs past the value into the next tag, as a BPE may have learned. */
+const longPieces = new Set(["\"}]\n</parameter>", "\"}\n</"])
+const R_START = 400, R_END = 401, R_EOS = 402
+const realBytes: Array<Uint8Array> = []
+for (let b = 0; b < 256; b++) realBytes.push(Uint8Array.of(b))
+for (const p of realPieces) realBytes.push(new TextEncoder().encode(p))
+const R_PIECES = realBytes.length
+while (realBytes.length < R_START) realBytes.push(Uint8Array.of(0))
+realBytes.push(new Uint8Array(0), new Uint8Array(0), new Uint8Array(0))
+const realTokenizer = {
+  vocabSize: realBytes.length,
+  tokenBytes: (id: number) => realBytes[id],
+  isSpecial: (id: number) => id >= R_START,
+  // llguidance's own view of the same vocabulary.
+  tokens: realBytes.map((b) => [...b]),
+  eos_token_id: R_EOS,
+  special_token_ids: [R_START, R_END, R_EOS]
+}
+const realText = (id: number) => new TextDecoder().decode(realBytes[id])
+
+/** Longest-match tokenization over the vocabulary, as a BPE that learned these pieces writes them. */
+function tokenize(text: string, long = false) {
+  const bytes = new TextEncoder().encode(text)
+  const ids: Array<number> = []
+  for (let i = 0; i < bytes.length;) {
+    let best = bytes[i], len = 1
+    for (let id = 256; id < R_PIECES; id++) {
+      const p = realBytes[id]
+      if (!long && longPieces.has(realText(id))) continue
+      if (p.length > len && p.every((b, j) => bytes[i + j] === b)) { best = id; len = p.length }
+    }
+    ids.push(best)
+    i += len
+  }
+  return ids
+}
+
+const editCards: ChatTool = {
+  type: "function",
+  function: {
+    name: "edit_cards",
+    description: "",
+    parameters: {
+      type: "object", additionalProperties: false, required: ["edits"],
+      properties: {
+        edits: {
+          type: "array",
+          items: {
+            type: "object", additionalProperties: false, required: ["action", "card"],
+            properties: {
+              action: { type: "string", enum: ["add", "remove", "move"] }, card: { type: "string" }, count: { type: "integer" },
+              board: { type: "string", enum: ["mainboard", "sideboard", "maybeboard", "commanders"] }
+            }
+          }
+        },
+        count: { type: "integer" }
+      }
+    }
+  }
+}
+
+function realGrammar(format: "lfm3" | "lfm2") {
+  return new ToolCallGrammar({
+    format, tools: [editCards], parallel: false, vocab: callVocab(realTokenizer), start: R_START, end: R_END, eos: R_EOS, think: null, thinkEnd: null,
+    startsInThinking: false, json: async (schema) => (await import("./constraint/index.js")).createConstraint({ schema, tokenizer: realTokenizer })
+  })
+}
+
+/** Writes `text` as tokenize() splits it, each token checked against the mask, then the closing marker. */
+async function writeCall(g: ToolCallGrammar, text: string, long = false) {
+  g.observe(R_START)
+  let written = ""
+  for (const id of tokenize(text, long)) {
+    await g.ready()
+    assert.ok(allowed(g.mask(), id), `${JSON.stringify(realText(id))} should be allowed after ${JSON.stringify(written)}`)
+    g.observe(id)
+    written += realText(id)
+  }
+  await g.ready()
+  assert.ok(allowed(g.mask(), R_END), `the call may close after ${JSON.stringify(written)}`)
+  g.observe(R_END)
+  g.dispose()
+}
+
+const xml = (edits: string) => `\n<function=edit_cards>\n<parameter=edits>\n${edits}\n</parameter>\n</function>\n`
+
+test("XML: a token that closes a JSON value and starts the text after it is allowed (LFM3's `\"}]\\n`)", async () => {
+  assert.deepEqual(tokenize(xml(`[{"action": "add", "card": "Thoughtseize", "board": "mainboard"}]`)).slice(-6).map(realText), ["main", "board", "\"}]\n", "</parameter>", "\n", "</function>\n"])
+  await writeCall(realGrammar("lfm3"), xml(`[{"action": "add", "card": "Thoughtseize", "count": 1, "board": "mainboard"}]`))
+  await writeCall(realGrammar("lfm3"), xml(`[{"action": "add", "card": "Thoughtseize", "count": 1}]`))
+  await writeCall(realGrammar("lfm3"), xml(`[{"action":"add","card":"Thoughtseize","count":1,"board":"mainboard"}]`))
+  await writeCall(realGrammar("lfm3"), xml(`[{"action": "remove", "card": "Thoughtseize", "board": "mainboard"}, {"action": "add", "card": "Thoughtseize", "board": "sideboard"}]`))
+  // A token that runs further into the text after the value.
+  const further = xml(`[{"action": "add", "card": "Thoughtseize", "board": "mainboard"}]`)
+  assert.ok(tokenize(further, true).map(realText).includes("\"}]\n</parameter>"))
+  await writeCall(realGrammar("lfm3"), further, true)
+})
+
+test("XML: the token is refused where its head doesn't end the value, and another item may still follow", async () => {
+  const g = realGrammar("lfm3")
+  g.observe(R_START)
+  for (const id of tokenize(`\n<function=edit_cards>\n<parameter=edits>\n[{"action": "add", "card": "Thoughtseize", "board": "main`)) {
+    await g.ready()
+    g.observe(id)
+  }
+  const board = tokenize("board")[0]!
+  await g.ready()
+  g.observe(board)
+  await g.ready()
+  const mask = g.mask()
+  for (const piece of ["\"}]\n", "\"}]", "\"},", "\"},\n"]) assert.ok(allowed(mask, tokenize(piece)[0]!), `${JSON.stringify(piece)} after a complete item`)
+  assert.ok(!allowed(mask, tokenize("\"}\n</", true)[0]!), "the object closes but the array doesn't: no closing tag yet")
+  g.dispose()
+  // Before the required card, nothing closes.
+  const early = realGrammar("lfm3")
+  early.observe(R_START)
+  for (const id of tokenize(`\n<function=edit_cards>\n<parameter=edits>\n[{"action": "add`)) {
+    await early.ready()
+    early.observe(id)
+  }
+  await early.ready()
+  assert.ok(!allowed(early.mask(), tokenize("\"}]\n")[0]!), "card is required")
+  assert.ok(!allowed(early.mask(), tokenize("\"}]")[0]!), "card is required")
+  early.dispose()
+})
+
+test("Python style: a token that closes a JSON value and the call (`}])`, `1)`) is allowed", async () => {
+  await writeCall(realGrammar("lfm2"), `[edit_cards(edits=[{"action": "add", "card": "Thoughtseize", "board": "mainboard"}])]`)
+  await writeCall(realGrammar("lfm2"), `[edit_cards(edits=[{"action": "add", "card": "Thoughtseize", "count": 1}])]`)
+  await writeCall(realGrammar("lfm2"), `[edit_cards(edits=[{"action": "add", "card": "Thoughtseize"}], count=1)]`)
+})

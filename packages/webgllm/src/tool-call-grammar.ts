@@ -24,6 +24,10 @@
  * After a call, the reply ends, as llama.cpp's grammar ends it: with
  * parallel calls, XML calls may follow (whitespace between them).
  *
+ * As in llama.cpp's byte-level grammars, one token may close a JSON value
+ * and start the text after it (LFM3 ends an array with `"}]\n`, LFM2 a call
+ * with `"}])`): its head must end the value, and the rest must fit the text.
+ *
  * Built by hand, from the JSON constraint and a byte-level matcher over the
  * vocabulary, because llguidance-js 0.2.1's grammar entry can't embed a JSON
  * Schema (`%json` is refused). When it can
@@ -31,6 +35,7 @@
  * for one Lark grammar per format with `%json` for each value, as llama.cpp
  * writes them: see https://github.com/webgllm/webgllm/issues/17.
  */
+import { tokenAllowed } from "./constraint/index.js"
 import type { Constraint } from "./constraint/index.js"
 import type { ChatTool } from "./tokenizer.js"
 import { closeObjects } from "./tool-choice.js"
@@ -199,6 +204,66 @@ function split(vocab: CallVocab, triggers: Array<number>) {
   return found
 }
 
+/**
+ * Where a JSON value's bytes so far leave it: bracket depth, and whether
+ * they end in a string (and after a backslash in one). A value can only end
+ * at depth 0 outside a string, so this rules out most tokens before the
+ * constraint is asked whether one ends the value.
+ */
+type Scan = { depth: number; str: boolean; esc: boolean }
+const scanStart: Scan = { depth: 0, str: false, esc: false }
+function scan(at: Scan, bytes: Uint8Array): Scan {
+  let { depth, str, esc } = at
+  for (const b of bytes) {
+    if (str) {
+      if (esc) esc = false
+      else if (b === 0x5c) esc = true
+      else if (b === 0x22) str = false
+    } else if (b === 0x22) str = true
+    else if (b === 0x7b || b === 0x5b) depth++
+    else if (b === 0x7d || b === 0x5d) depth--
+  }
+  return { depth, str, esc }
+}
+
+/**
+ * Tokens that could close a JSON value and start the text after it: for
+ * byte `first`, each text token with `first` past its first byte, where the
+ * bytes before it are a token themselves (the head). As (token, head length,
+ * head id) triples, built once per vocabulary and byte.
+ */
+const straddles = new WeakMap<CallVocab, { ids: Map<string, number>; byByte: Map<number, Int32Array> }>()
+const bytesKey = (b: Uint8Array) => String.fromCharCode(...b)
+function straddleIndex(vocab: CallVocab) {
+  let index = straddles.get(vocab)
+  if (!index) {
+    const ids = new Map<string, number>()
+    for (const id of vocab.order) {
+      const key = bytesKey(vocab.bytes[id])
+      if (!ids.has(key)) ids.set(key, id)
+    }
+    straddles.set(vocab, (index = { ids, byByte: new Map() }))
+  }
+  return index
+}
+function straddling(vocab: CallVocab, first: number): Int32Array {
+  const index = straddleIndex(vocab)
+  let found = index.byByte.get(first)
+  if (!found) {
+    const triples: Array<number> = []
+    for (const id of vocab.order) {
+      const b = vocab.bytes[id]
+      for (let k = 1; k < b.length; k++) {
+        if (b[k] !== first) continue
+        const head = index.ids.get(bytesKey(b.subarray(0, k)))
+        if (head !== undefined) triples.push(id, k, head)
+      }
+    }
+    index.byByte.set(first, (found = Int32Array.from(triples)))
+  }
+  return found
+}
+
 type Tool = ToolSchema
 
 /** A value's JSON Schema for the constraint: the parameter's own, references resolved, objects closed as llama.cpp reads them. */
@@ -278,6 +343,10 @@ export class ToolCallGrammar {
   /** The JSON value being written, and the state after it. */
   private sub: Constraint | undefined
   private after: State | undefined
+  /** The value's bytes so far, scanned (see Scan). */
+  private scanned = scanStart
+  /** Whether a head token ends the value, by head id, for the value as it stands. */
+  private ends = new Map<number, boolean>()
   private readonly tools: Array<Tool>
 
   constructor(private readonly o: ToolCallGrammarOptions) {
@@ -299,6 +368,8 @@ export class ToolCallGrammar {
     if (this.state?.k === "json" && !this.sub) {
       this.sub = await this.o.json(this.state.schema)
       this.after = this.state.next()
+      this.scanned = scanStart
+      this.ends.clear()
     }
   }
 
@@ -324,6 +395,19 @@ export class ToolCallGrammar {
         bits.set(value.subarray(0, bits.length))
         bits[this.o.eos >>> 5] &= ~(1 << (this.o.eos & 31))
         if (this.sub.complete) allow(this.o.vocab, this.after!, bits)
+        // A token may also run past the value's end: a head that ends it, then the text after it.
+        const after = this.after!
+        if (!byteLevel(after)) return bits
+        const { bytes } = this.o.vocab
+        for (let first = 0; first < 256; first++) {
+          if (!step(after, first)) continue
+          const triples = straddling(this.o.vocab, first)
+          for (let i = 0; i < triples.length; i += 3) {
+            const token = triples[i], k = triples[i + 1], head = triples[i + 2]
+            if ((bits[token >>> 5] & (1 << (token & 31))) !== 0) continue
+            if (this.endsValue(value, head) && run(after, bytes[token].subarray(k))) setBit(bits, token)
+          }
+        }
         return bits
       }
       case "until":
@@ -368,18 +452,70 @@ export class ToolCallGrammar {
     }
     const bytes = this.o.vocab.bytes[token] ?? new Uint8Array(0)
     if (s.k === "json") {
+      const sub = this.sub!
       // The value ends where the text after it begins.
-      const out = this.sub!.complete && bytes.length ? run(this.after!, bytes) : null
-      if (out) {
-        this.sub!.dispose()
-        this.sub = this.after = undefined
-        this.state = out
-      } else this.sub!.accept(token)
+      let out = sub.complete && bytes.length ? run(this.after!, bytes) : null
+      if (!out) {
+        if (tokenAllowed(sub.computeMask(), token)) {
+          sub.accept(token)
+          this.scanned = scan(this.scanned, bytes)
+          this.ends.clear()
+          return
+        }
+        // Or within the token: its head ends the value, as mask() allowed it.
+        const at = this.straddle(sub.computeMask(), token)
+        if (!at) throw new Error("The tool call's grammar didn't allow that token.")
+        sub.accept(at.head)
+        out = at.out
+      }
+      sub.dispose()
+      this.sub = this.after = undefined
+      this.ends.clear()
+      this.state = out
       return
     }
     const out = bytes.length ? run(s, bytes) : null
     if (!out) throw new Error("The tool call's grammar didn't allow that token.")
     this.state = out
+  }
+
+  /**
+   * Whether `head` ends the JSON value: the constraint takes it, and a copy
+   * of the constraint that took it is complete. The scan rules out most
+   * heads without the copy.
+   */
+  private endsValue(value: Uint32Array, head: number) {
+    let ends = this.ends.get(head)
+    if (ends === undefined) {
+      ends = false
+      const at = scan(this.scanned, this.o.vocab.bytes[head])
+      if (tokenAllowed(value, head) && at.depth === 0 && !at.str) {
+        const copy = this.sub!.clone()
+        try {
+          copy.accept(head)
+          ends = copy.complete
+        } finally {
+          copy.dispose()
+        }
+      }
+      this.ends.set(head, ends)
+    }
+    return ends
+  }
+
+  /** Where `token` runs past the value's end, as mask() allows it: the head that ends it, and the state after the rest. */
+  private straddle(value: Uint32Array, token: number): { head: number; out: State } | null {
+    const after = this.after!
+    if (!byteLevel(after)) return null
+    const bytes = this.o.vocab.bytes[token] ?? new Uint8Array(0)
+    const { ids } = straddleIndex(this.o.vocab)
+    for (let k = 1; k < bytes.length; k++) {
+      const head = ids.get(bytesKey(bytes.subarray(0, k)))
+      if (head === undefined || !this.endsValue(value, head)) continue
+      const out = run(after, bytes.subarray(k))
+      if (out) return { head, out }
+    }
+    return null
   }
 
   dispose() {
