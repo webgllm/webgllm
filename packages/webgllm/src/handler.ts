@@ -1769,8 +1769,10 @@ async function generate(request: GenerateRequest) {
     stats.outputTokens++
     // (Whether this token is the answer's, before it may close the thinking.)
     const constrained = !!structured?.answering
+    // (The token's text as the reply reader gets it, special tokens' included: the grammar reads thinking from it.)
+    const text = t === eos ? "" : decoder.push(t)
     structured?.observe(t)
-    grammar?.observe(t)
+    grammar?.observe(t, text)
     processor?.processSampledToken(t)
     // (A token the model didn't choose, like a forced close of its thinking, has no distribution: probability 1.)
     if (scoring && t !== eos) waiting.push(scored?.token === t ? scored.of(t) : { ...logprobEntry(t, 0), top_logprobs: [] })
@@ -1784,7 +1786,6 @@ async function generate(request: GenerateRequest) {
     else sampler.see([t], true)
     policy.drawn(t)
     history.push(t)
-    const text = decoder.push(t)
     // The thinking's tokens, as the reply reader reads them, when no budget counts them.
     if (!thinkingBudget) thought.observe(t, text)
     // A "required" call is written once the answer has a call's opening

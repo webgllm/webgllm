@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { createThinkingSplitter, splitThinking } from "./reply.js"
+import { createThinkingSplitter, createThinkingTracker, splitThinking } from "./reply.js"
 
 function streamed(chunks: string[]) {
   const splitter = createThinkingSplitter()
@@ -45,4 +45,17 @@ test("literal JSON retains Paris closing markers, nonempty thought tags and UTF-
     assert.equal(JSON.parse(answer).value,value)
     assert.equal(pieces.filter(piece=>piece.kind==="thinking").length,0)
   }
+})
+
+test("the thinking tracker finds a close that starts inside a token of the thought's text", () => {
+  // LFM3 has a token " </": its space is the thought's, its "</" the start of the close.
+  const t = createThinkingTracker({ think: 3, thinkEnd: 4, startsInThinking: true })
+  for (const text of ["plan", " </", "think", ">", "Hello"]) t.observe(100, text)
+  assert.equal(t.thinking, false)
+  assert.equal(t.tokens, 2)
+  // The same, with the rest of the close in one token.
+  const u = createThinkingTracker({ think: 3, thinkEnd: 4, startsInThinking: true })
+  for (const text of ["plan </", "think>", "Hi"]) u.observe(100, text)
+  assert.equal(u.thinking, false)
+  assert.equal(u.tokens, 1)
 })

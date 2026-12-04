@@ -617,12 +617,16 @@ export class ToolCallGrammar {
     }
   }
 
-  /** Takes in a token of the reply. */
-  observe(token: number) {
+  /**
+   * Takes in a token of the reply, with its text as the reply reader gets it
+   * (a special token's too, like `<|im_start|>`): what's thinking and what's
+   * answer is read from that. Without it, the token's bytes (none for a special token).
+   */
+  observe(token: number, text?: string) {
     const s = this.state
     if (s === null || s.k === "end") {
       if (!this.thinking.thinking && token === this.o.start && (s === null || this.o.parallel)) this.state = this.begin()
-      this.thinking.observe(token, decoder.decode(this.o.vocab.bytes[token] ?? new Uint8Array(0)))
+      this.thinking.observe(token, text ?? decoder.decode(this.o.vocab.bytes[token] ?? new Uint8Array(0)))
       return
     }
     if (s.k === "special") {

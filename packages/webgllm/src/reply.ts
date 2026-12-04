@@ -31,19 +31,22 @@ export function createThinkingTracker(o: { think: number | null; thinkEnd: numbe
   // The reply's text while a `<think>` still opens a thought.
   let lead = ""
   let counted = 0
-  // Inside a thought, the last tokens' text while it may be the start of a
-  // `</think>` written as text, and those tokens' lengths: counted once known.
-  let held = ""
+  // Inside a thought: the end of its text that may be the start of a `</think>`
+  // written as text, and the tokens that lie wholly in it, not yet counted.
+  // (A token may be counted for its first characters and still hold the
+  // start of the close, like LFM3's " </".)
+  let tail = ""
   let heldTokens: Array<number> = []
 
   /** Takes in a thought's text, one token's (or the text after a tag written as text, as part of its token). */
   const thoughtText = (text: string) => {
-    const all = held + text
-    const tokens = [...heldTokens, text.length]
+    const all = tail + text
     const close = all.indexOf(THINK_CLOSE)
-    // Each token with any text before the close (or, with none, before what may begin one) is the thought's.
+    // Text before the close (or before what may begin one) is the thought's;
+    // each token with any of it is counted. Held tokens end the tail; this one ends `all`.
     const known = close >= 0 ? close : all.length - partialTag(all, THINK_CLOSE)
-    let at = 0
+    const tokens = [...heldTokens, text.length]
+    let at = tail.length - heldTokens.reduce((sum, n) => sum + n, 0)
     let i = 0
     for (; i < tokens.length && at < known; i++) {
       counted++
@@ -51,11 +54,11 @@ export function createThinkingTracker(o: { think: number | null; thinkEnd: numbe
     }
     if (close >= 0) {
       thinking = false
-      held = ""
+      tail = ""
       heldTokens = []
       return
     }
-    held = all.slice(at)
+    tail = all.slice(known)
     heldTokens = tokens.slice(i)
   }
 
@@ -78,7 +81,7 @@ export function createThinkingTracker(o: { think: number | null; thinkEnd: numbe
       if (token === o.thinkEnd) {
         // What looked like the start of a close was the thought's.
         if (thinking) counted += heldTokens.length
-        held = ""
+        tail = ""
         heldTokens = []
         thinking = false
         canThink = false

@@ -115,6 +115,14 @@ test("a <think> opens a thought only where the reply reader opens one: at the st
     g.observe(START)
     assert.equal(g.calling, true)
   }
+  // A special token the reader sees as text ("<|im_start|>") before the marker: the marker is answer text.
+  {
+    const g = grammar("lfm3")
+    g.observe(999, "<|im_start|>")
+    g.observe(THINK)
+    g.observe(START)
+    assert.equal(g.calling, true)
+  }
   // After a thought has closed, another <think> is text too (the reader keeps it in the answer).
   const g = grammar("lfm3")
   say(g, [THINK, "plan", THINK_END, THINK, "x"])
