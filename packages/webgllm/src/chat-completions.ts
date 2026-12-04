@@ -478,8 +478,10 @@ export function createReplyReader(options: {
   tools?: ReadonlyArray<ChatTool>
   parallelToolCalls?: boolean
   newId?: () => string
+  /** Thinking switched off: a reply's own `</think>` ends reasoning it wrote anyway (see createThinkingSplitter). */
+  thinkingOff?: boolean
 }) {
-  const thinking = createThinkingSplitter()
+  const thinking = createThinkingSplitter({ thinkingOff: options.thinkingOff })
   const tools = options.parseTools ? createToolCallSplitter() : null
   const newId = options.newId ?? (() => randomId("call_"))
 
