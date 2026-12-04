@@ -157,10 +157,12 @@ export function templateClosing(tokenizer: ClosingTokenizer): readonly number[] 
 
 /**
  * What a budget writes into the thinking before closing it, so the model
- * knows to answer from what it has rather than go on reasoning (Qwen's
- * guidance for thinking budgets does the same).
+ * knows to act on what it has rather than go on reasoning (Qwen's guidance
+ * for thinking budgets does the same). It says to act, not to answer: told
+ * to "answer now", LFM3 often turned a tool call it had settled on into a
+ * question to the user.
  */
-export const BUDGET_WRAP_UP = "\n\nI'm out of thinking time, so I'll answer now from what I've worked out."
+export const BUDGET_WRAP_UP = "\n\nI'm out of thinking time, so I'll act now on my best reading of the request: a tool call if one is needed, otherwise a reply."
 
 const wrapUps = new WeakMap<object, readonly number[]>()
 

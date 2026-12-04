@@ -270,3 +270,10 @@ test("budgetWrapUp encodes the wrap-up once per tokenizer", () => {
   budgetWrapUp(tokenizer)
   assert.equal(calls, 1)
 })
+
+test("the wrap-up says to act, a tool call included, not to answer: told to answer now, LFM3 asked instead of calling the tool it had settled on", () => {
+  assert.match(BUDGET_WRAP_UP, /^\n\nI'm out of thinking time/)
+  assert.match(BUDGET_WRAP_UP, /act now/)
+  assert.match(BUDGET_WRAP_UP, /tool call/)
+  assert.doesNotMatch(BUDGET_WRAP_UP, /answer now/)
+})
