@@ -22,18 +22,10 @@ export type ReplyPiece = { kind: "thinking" | "answer"; text: string }
  * starts with `<think>` is thinking until `</think>`; the rest is the
  * answer, with any stray close left out. Tags split across tokens are held
  * back until they're complete.
- *
- * `thinkingOff`: the template closed the thinking (thinking switched off),
- * but the model may reason in its reply anyway and end that with a
- * `</think>` of its own, as LFM3 does. Such a reply is held until it's
- * known: at a `</think>`, the text before it is thinking and the text after
- * it the answer; a reply that ends without one is all answer.
  */
-export function createThinkingSplitter(options: { thinkingOff?: boolean } = {}) {
-  let state: "start" | "thinking" | "held" | "answer" = "start"
+export function createThinkingSplitter() {
+  let state: "start" | "thinking" | "answer" = "start"
   let buffer = ""
-  // (How far the held text has been searched for `</think>`.)
-  let searched = 0
   let thought = false
   let answered = false
 
@@ -56,21 +48,8 @@ export function createThinkingSplitter(options: { thinkingOff?: boolean } = {}) 
         } else if (THINK_OPEN.startsWith(lead)) {
           return pieces
         } else {
-          state = options.thinkingOff ? "held" : "answer"
+          state = "answer"
         }
-      } else if (state === "held") {
-        const end = buffer.indexOf(THINK_CLOSE, searched)
-        if (end === -1) {
-          searched = Math.max(0, buffer.length - (THINK_CLOSE.length - 1))
-          return pieces
-        }
-        const text = buffer.slice(0, end).trim()
-        if (text) {
-          thought = true
-          pieces.push({ kind: "thinking", text })
-        }
-        buffer = buffer.slice(end + THINK_CLOSE.length)
-        state = "answer"
       } else if (state === "thinking") {
         const end = buffer.indexOf(THINK_CLOSE)
         if (end === -1) {
@@ -124,7 +103,6 @@ export function createThinkingSplitter(options: { thinkingOff?: boolean } = {}) 
     const rest = buffer
     buffer = ""
     if (!rest) return []
-    // (Held to the end without a `</think>`: all of it is the answer.)
     return state === "thinking"
       ? [{ kind: "thinking", text: rest }]
       : answer(rest)

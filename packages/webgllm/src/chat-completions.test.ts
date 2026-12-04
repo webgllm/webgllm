@@ -335,44 +335,6 @@ test("the reader splits thinking from the answer, tags split across pieces", () 
   assert.ok(r.streamed.some((d) => "content" in d && d.content === "Hello"))
 })
 
-test("thinking off: text before a stray </think> is reasoning, the text after it the answer", () => {
-  const raw = "Moved it. Let me parse the result again.\n\nFinal answer.</think>Thoughtseize is now on the sideboard."
-  for (const pieces of [[raw], [...raw]]) {
-    const r = readAll(pieces, { parseTools: true, thinkingOff: true })
-    assert.equal(r.reasoning, "Moved it. Let me parse the result again.\n\nFinal answer.")
-    assert.equal(r.content, "Thoughtseize is now on the sideboard.")
-    assert.equal(r.finishReason, "stop")
-    // Nothing of it was sent as the answer before the tag.
-    assert.ok(!r.streamed.some((d) => "content" in d && d.content.includes("parse")))
-  }
-})
-
-test("thinking off: a stray </think> right at the start is left out", () => {
-  const r = readAll(["</think>", "Hello", " there"], { parseTools: false, thinkingOff: true })
-  assert.equal(r.reasoning, "")
-  assert.equal(r.content, "Hello there")
-})
-
-test("thinking off: a reply with no </think> is all answer, sent when it ends", () => {
-  const r = readAll(["Thoughtseize ", "is now on ", "the sideboard."], { parseTools: false, thinkingOff: true })
-  assert.equal(r.reasoning, "")
-  assert.equal(r.content, "Thoughtseize is now on the sideboard.")
-  assert.deepEqual(r.streamed, [])
-  // Thinking left on or to the template: the answer streams as it comes, a stray tag in it is text.
-  const on = readAll(["Hello", " there</think>!"], { parseTools: false })
-  assert.ok(on.streamed.some((d) => "content" in d && d.content === "Hello"))
-  assert.equal(on.content, "Hello there</think>!")
-})
-
-test("thinking off: a tool call after a stray </think> is a call, and the reasoning before it isn't text", () => {
-  const raw = "That went wrong. Let me call edit_cards again.</think><tool_call>\n<function=edit_cards>\n<parameter=q>\nx\n</parameter>\n</function>\n</tool_call>"
-  const r = readAll([...raw], { parseTools: true, thinkingOff: true })
-  assert.equal(r.reasoning, "That went wrong. Let me call edit_cards again.")
-  assert.equal(r.content, "")
-  assert.deepEqual(r.toolCalls.map((c) => [c.function.name, c.function.arguments]), [["edit_cards", '{"q":"x"}']])
-  assert.equal(r.finishReason, "tool_calls")
-})
-
 test("the reader parses LFM3/Qwen XML tool calls and streams the text before them", () => {
   const raw = "Checking.<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"
   const r = readAll([...raw], { parseTools: true })

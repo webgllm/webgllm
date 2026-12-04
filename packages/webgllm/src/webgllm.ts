@@ -704,9 +704,7 @@ const readerFor = (plan: CompletionPlan) =>
     format: modelMeta(plan.model).toolFormat ?? "lfm3",
     parseTools: plan.parseTools,
     parallelToolCalls: plan.parallelToolCalls,
-    tools: plan.generate.tools,
-    // (Not for a JSON answer: its grammar keeps it JSON, where `</think>` is only text.)
-    thinkingOff: plan.generate.thinking === false && !plan.generate.outputSchema
+    tools: plan.generate.tools
   })
 
 class Models {

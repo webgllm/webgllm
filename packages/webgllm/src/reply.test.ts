@@ -46,16 +46,3 @@ test("literal JSON retains Paris closing markers, nonempty thought tags and UTF-
     assert.equal(pieces.filter(piece=>piece.kind==="thinking").length,0)
   }
 })
-
-test("thinking off: the reply is held until a </think> or its end, then split there", () => {
-  const off = (chunks: string[]) => {
-    const splitter = createThinkingSplitter({ thinkingOff: true })
-    return chunks.map((chunk) => splitter.push(chunk)).concat([splitter.flush()])
-  }
-  // Held while it's unknown; at the tag, the text before it is thinking and the answer streams on.
-  assert.deepEqual(off(["Let me ", "parse.</th", "ink>Done", ".", ""]), [[], [], [{ kind: "thinking", text: "Let me parse." }, { kind: "answer", text: "Done" }], [{ kind: "answer", text: "." }], [], []])
-  // No tag: all of it, at the end, as the answer.
-  assert.deepEqual(off(["Done", " now"]), [[], [], [{ kind: "answer", text: "Done now" }]])
-  // A reply that opens its own thinking is read as before.
-  assert.deepEqual(splitThinking("<think>plan</think>ok"), { thinking: "plan", answer: "ok" })
-})
