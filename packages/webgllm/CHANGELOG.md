@@ -1,3 +1,16 @@
+## 0.3.17 (2026-12-07)
+
+### 🩹 Fixes
+
+- **thinking:** a zero budget's wrap-up never takes the context's last free token ([fc41bae](https://github.com/webgllm/webgllm/commit/fc41bae))
+- **thinking:** a zero budget's wrap-up never takes from a requested output limit ([78d9b18](https://github.com/webgllm/webgllm/commit/78d9b18))
+- **thinking:** a zero budget puts only its wrap-up in the prompt, where an answer still fits ([1c39b0e](https://github.com/webgllm/webgllm/commit/1c39b0e))
+- **thinking:** a zero budget closes the thought in the prompt; </think> stays open after a budget close ([e0ecabf](https://github.com/webgllm/webgllm/commit/e0ecabf))
+
+### ❤️ Thank You
+
+- daveycodez
+
 ## 0.3.16 (2026-12-07)
 
 ### 🩹 Fixes
