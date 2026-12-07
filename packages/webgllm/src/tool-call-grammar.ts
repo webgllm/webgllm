@@ -30,7 +30,9 @@
  * call; OpenAI's API, DeepSeek's and Apple's Foundation Models write none,
  * and an agent loop that must think, call, think and call again read that
  * text as an answer (LFM3 thinking with a budget of 0 wrote its whole answer
- * before each call).
+ * before each call). So in a thought, a token that would close it as text
+ * and go on with answer text (LFM3's `>.` after `</think`) is refused too:
+ * the close may come in one token, but nothing but whitespace after it.
  *
  * As in llama.cpp's byte-level grammars, a token may cross between a JSON
  * value and the call's text. One may close a value and start the text after
@@ -81,6 +83,36 @@ function compareBytes(a: Uint8Array, b: Uint8Array) {
 }
 
 const vocabs = new WeakMap<object, CallVocab>()
+
+const CLOSE = new TextEncoder().encode("</think>")
+const blank = (b: number) => b === 0x20 || b === 0x0a || b === 0x09 || b === 0x0d
+/** By vocabulary, then by how much of a `</think>` the thought's end holds: the tokens that close it and write more than whitespace after. */
+const closingRefused = new WeakMap<CallVocab, Array<Array<number>>>()
+
+function closesWithText(vocab: CallVocab, held: number): Array<number> {
+  let known = closingRefused.get(vocab)
+  if (!known) closingRefused.set(vocab, (known = []))
+  const found = known[held]
+  if (found) return found
+  const refused: Array<number> = []
+  for (let id = 0; id < vocab.size; id++) {
+    const b = vocab.bytes[id]
+    // (The close ends inside the token, at its `>`: a token without one can't.)
+    if (!b?.includes(0x3e)) continue
+    // The held start of the close, then the token: where the close ends, if it does.
+    const all = new Uint8Array(held + b.length)
+    all.set(CLOSE.subarray(0, held))
+    all.set(b, held)
+    let end = -1
+    for (let at = 0; at + CLOSE.length <= all.length && end < 0; at++) {
+      let n = 0
+      while (n < CLOSE.length && all[at + n] === CLOSE[n]) n++
+      if (n === CLOSE.length) end = at + n
+    }
+    if (end >= 0 && !all.subarray(end).every(blank)) refused.push(id)
+  }
+  return (known[held] = refused)
+}
 
 /** The vocabulary the matcher reads, built once per tokenizer. */
 export function callVocab(tokenizer: { vocabSize: number; tokenBytes(id: number): Uint8Array; isSpecial(id: number): boolean }): CallVocab {
@@ -472,10 +504,29 @@ export class ToolCallGrammar {
   /** Inside a call. */
   get calling() { return this.state !== null && this.state.k !== "end" }
   /** Inside a call or past one, or held to a required call's opening: each token has its own mask (no drafts). */
-  get holding() { return this.state !== null || this.opening }
+  get holding() { return this.state !== null || this.opening || this.closingHeld }
 
   /** Before a required call, outside thinking: only its opening marker may come (or a thought's, at the reply's start). */
   private get opening() { return !!this.o.required && this.state === null && !this.thinking.thinking }
+
+  /** Before a required call, in a thought whose end begins a `</think>` written as text: its close is checked token by token. */
+  private get closingHeld() { return !!this.o.required && this.state === null && this.thinking.closing > 0 }
+
+  /** Before a required call, in a thought: every token but the end and those that would close it with answer text after; null where none would. */
+  private closingMask(): Uint32Array | null {
+    const held = this.thinking.closing
+    const known = this.closingMasks.get(held)
+    if (known !== undefined) return known
+    const refused = closesWithText(this.o.vocab, held)
+    let bits: Uint32Array | null = null
+    if (refused.length) {
+      bits = new Uint32Array(Math.ceil(this.o.vocab.size / 32)).fill(0xffffffff)
+      for (const id of [...refused, this.o.eos]) bits[id >>> 5] &= ~(1 << (id & 31))
+    }
+    this.closingMasks.set(held, bits)
+    return bits
+  }
+  private closingMasks = new Map<number, Uint32Array | null>()
 
   private begin(): State {
     return this.o.format === "lfm2" ? pythonCalls(this.tools, this.o.end, this.o.parallel) : xmlCall(this.tools, this.o.end)
@@ -593,7 +644,7 @@ export class ToolCallGrammar {
   mask(): Uint32Array | null {
     const s = this.state
     if (s === null) {
-      if (!this.opening) return null
+      if (!this.opening) return this.o.required && this.thinking.thinking ? this.closingMask() : null
       const bits = new Uint32Array(Math.ceil(this.o.vocab.size / 32))
       setBit(bits, this.o.start)
       if (this.o.opensThinking && !this.started && this.o.think !== null) setBit(bits, this.o.think)

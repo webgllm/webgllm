@@ -92,6 +92,10 @@ export function createThinkingTracker(o: { startsInThinking: boolean }) {
     get thinking() {
       return thinking
     },
+    /** Inside a thought, how many bytes of a `</think>` written as text its end holds (0 outside one). */
+    get closing() {
+      return thinking ? tail.length : 0
+    },
     /** The thought's tokens so far (a reply that ends in a thought: all its text is). */
     get tokens() {
       return counted + (thinking ? heldTokens.length : 0)

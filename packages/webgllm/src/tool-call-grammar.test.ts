@@ -6,7 +6,7 @@ import type { ChatTool } from "./tokenizer.js"
 
 // A vocabulary of every printable ASCII byte and newline (ids = the byte),
 // some longer pieces, and special tokens from 1000.
-const pieces = ["\n<function=", "get_weather", "<parameter=", ">\n", "\n</parameter>\n", "</function>\n", "Oslo", "Oslo\n", "city", "units", "(", ")", "=", "[", "]", ", ", "12", "get_time"]
+const pieces = ["\n<function=", "get_weather", "<parameter=", ">\n", "\n</parameter>\n", "</function>\n", "Oslo", "Oslo\n", "city", "units", "(", ")", "=", "[", "]", ", ", "12", "get_time", "</think", ">.", "</think>.", "</think>\n", "</thi", "nk> ok"]
 const START = 1000, END = 1001, EOS = 1002, THINK = 1003, THINK_END = 1004
 const texts = new Map<number, string>()
 for (let b = 32; b < 127; b++) texts.set(b, String.fromCharCode(b))
@@ -160,7 +160,9 @@ test("a required call is the reply: after thinking, only the call's marker; neve
     const g = required(false, true)
     only(g.mask(), [START, THINK])
     g.observe(THINK)
-    assert.equal(g.mask(), null)
+    // (Thinking is free: only a close that goes on with answer text is refused; see the next test.)
+    assert.ok(allowed(g.mask(), "p".charCodeAt(0)) && allowed(g.mask(), THINK_END) && allowed(g.mask(), START))
+    assert.equal(g.holding, false)
     for (const c of "plan") g.observe(c.charCodeAt(0))
     g.observe(THINK_END)
     // After the thought, the call, and no second thought.
@@ -169,7 +171,7 @@ test("a required call is the reply: after thinking, only the call's marker; neve
   // A reply the template opens in a thought: thinking is free until it closes, then the call.
   {
     const g = required(true, false)
-    assert.equal(g.mask(), null)
+    assert.ok(allowed(g.mask(), "p".charCodeAt(0)) && allowed(g.mask(), THINK_END))
     assert.equal(g.holding, false)
     for (const c of "plan") g.observe(c.charCodeAt(0))
     g.observe(THINK_END)
@@ -179,6 +181,36 @@ test("a required call is the reply: after thinking, only the call's marker; neve
   // Not required ("auto"): nothing is constrained outside a call.
   assert.equal(grammar("lfm3").mask(), null)
   assert.equal(grammar("lfm3").holding, false)
+})
+
+test("a required call: a token that closes the thought written as text can't carry answer text with it (LFM3's `>.`)", async () => {
+  const g = new ToolCallGrammar({
+    format: "lfm3", tools: [weather, time], parallel: true, vocab: callVocab(tokenizer), start: START, end: END, eos: EOS, think: THINK, thinkEnd: THINK_END,
+    startsInThinking: true, required: true, json: async () => digits()
+  })
+  // Mid-thought, a token that closes it and goes on is refused at once; one that closes it with whitespace isn't.
+  for (const c of "plan") g.observe(c.charCodeAt(0))
+  let mask = g.mask()
+  assert.ok(!allowed(mask, idOf("</think>.")), "closes, then text")
+  assert.ok(allowed(mask, idOf("</think>\n")) && allowed(mask, THINK_END) && allowed(mask, idOf("</think")) && allowed(mask, idOf("</thi")))
+  assert.ok(!allowed(mask, EOS), "the reply can't end before the call")
+  // After "</think" (written as text), ">." would close it and leave "." as answer text: refused; ">" isn't.
+  g.observe(idOf("</think"))
+  assert.equal(g.holding, true, "a close begun in text: one token at a time")
+  mask = g.mask()
+  assert.ok(!allowed(mask, idOf(">.")))
+  assert.ok(allowed(mask, ">".charCodeAt(0)) && allowed(mask, "x".charCodeAt(0)))
+  // After "</thi", "nk> ok" is refused too.
+  const h = new ToolCallGrammar({
+    format: "lfm3", tools: [weather, time], parallel: true, vocab: callVocab(tokenizer), start: START, end: END, eos: EOS, think: THINK, thinkEnd: THINK_END,
+    startsInThinking: true, required: true, json: async () => digits()
+  })
+  h.observe(idOf("</thi"))
+  assert.ok(!allowed(h.mask(), idOf("nk> ok")))
+  // The close, then only the call.
+  g.observe(">".charCodeAt(0))
+  assert.equal(g.mask()?.filter((w) => w !== 0).length, 1)
+  assert.ok(allowed(g.mask(), START))
 })
 
 test("XML: a call to an offered tool, required parameters first, strings raw, other values held to their schema", async () => {

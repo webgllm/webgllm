@@ -1851,6 +1851,7 @@ async function generate(request: GenerateRequest) {
       )
     )
     const answeringAtBatchStart = !!structured?.answering
+    const holdingAtBatchStart = !!grammar?.holding
     const preview = structured?.answering ? structured.previewAnswerDrafts(proposed) : undefined
     const drafts = preview?.drafts ?? proposed
     const batch = [token, ...drafts]
@@ -1871,9 +1872,10 @@ async function generate(request: GenerateRequest) {
     let next = -1
     let constrainedRow = -1
     for (let i = 0; i < batch.length && going; i++) {
-      // A natural close accepted from a draft activates the answer grammar.
-      // Its precomputed thinking distributions cannot select answer tokens.
-      if (!answeringAtBatchStart && structured?.answering && drafts.length > 0) {
+      // A natural close accepted from a draft activates the answer grammar,
+      // or a required call's (only its opening marker may come next). The
+      // rows after it were computed with the thinking's mask: drawn again.
+      if (drafts.length > 0 && ((!answeringAtBatchStart && structured?.answering) || (!holdingAtBatchStart && grammar?.holding))) {
         constrainedRow = kept - 1
         break
       }
