@@ -1,3 +1,20 @@
+## 0.3.16 (2026-12-07)
+
+### 🩹 Fixes
+
+- **structured-output:** the answer's schema starts where a close written as text ends the reasoning ([83bb8cb](https://github.com/webgllm/webgllm/commit/83bb8cb))
+- **thinking:** a budget ends where a close written as text ends the thought; its close comes before a drafted token's redraw ([25731b4](https://github.com/webgllm/webgllm/commit/25731b4))
+- **tool-choice:** a drafted </think> or a close with text after it lets no text before a required call ([1e91a02](https://github.com/webgllm/webgllm/commit/1e91a02))
+- **tool-choice:** a required call comes right after thinking, with no text before it ([7a90839](https://github.com/webgllm/webgllm/commit/7a90839))
+
+### 🔥 Performance
+
+- **thinking:** index a vocabulary's tokens with a > once, so each closing-tag prefix checks only those ([8f6ad77](https://github.com/webgllm/webgllm/commit/8f6ad77))
+
+### ❤️ Thank You
+
+- daveycodez
+
 ## 0.3.15 (2026-12-04)
 
 ### 🩹 Fixes
