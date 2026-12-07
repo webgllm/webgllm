@@ -26,7 +26,7 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
   import { adaptivePrefixFor } from './checkpoint-policy.js';
   import { modelMeta } from './model-meta.js';
   import { anchorFor, readPrompt, systemPrefixFor, templateFramingFor } from './prompt.js';
-  import { createThinkingBudget } from './thinking-budget.js';
+  import { budgetWrapUp, createThinkingBudget, templateClosing } from './thinking-budget.js';
   import { outputTokenLimit } from './generation-limits.js';
   import { StructuredGeneration, maskLogits } from './structured-generation.js';
   import { withPromptCachePolicy } from './prompt-cache-policy.js';
@@ -347,6 +347,32 @@ test("required: a drafted </think> doesn't let the next token through on the thi
     await s.generate(request({ tools: [weather], toolChoice: "required", thinking: true, speculative }))
     assert.equal(text(s.messages), "<think>abcd</think>" + callText, `speculative: ${speculative}`)
   }
+})
+
+test("required with a thinking budget: a close written as text ends the budgeted thinking, so the call isn't cut into", async () => {
+  // "</thi"+"nk>" closes the thought; the call after it runs past an 8-token budget counted from the thought's start.
+  const script = [id("a"), id("</thi"), id("nk>"), ...CALL]
+  for (const speculative of [false, true]) {
+    const s = scripted(script, { prompt: [2, 20, THINK] })
+    await s.generate(request({ tools: [weather], toolChoice: "required", thinking: true, thinkingBudgetTokens: 8, speculative }))
+    assert.equal(text(s.messages), "<think>a</thi" + "nk>" + callText, `speculative: ${speculative}`)
+    assert.equal(done(s.messages).finishReason, "stop")
+  }
+})
+
+test("required with a thinking budget: a drafted token that spends the budget is followed by the budget's close, as without drafts", async () => {
+  // The prompt holds "a b c d </thi nk> Hello", so a thought of "a b c d" drafts "</thi nk> Hello …"; the budget runs out at "</thi".
+  const prompt = [2, 20, id("a"), id("b"), id("c"), id("d"), id("</thi"), id("nk>"), id("Hello"), 2, 20, THINK]
+  // The budget's close (the wrap-up, then </think>) takes positions 5 to 8; the call comes after it.
+  const ranked = [[id("a")], [id("b")], [id("c")], [id("d")], [id("</thi")], [id("nk>")], [id("Hello")], [id("Hello")], [id("Hello")], ...CALL.map((t) => [t])]
+  const texts: Array<string> = []
+  for (const speculative of [false, true]) {
+    const s = scripted([], { ranked, drafting: true, prompt })
+    await s.generate(request({ tools: [weather], toolChoice: "required", thinking: true, thinkingBudgetTokens: 5, speculative }))
+    texts.push(text(s.messages))
+  }
+  assert.equal(texts[0], "<think>abcd</thi hm\n\n</think>" + callText)
+  assert.equal(texts[1], texts[0], "the same reply with drafts")
 })
 
 test("an output schema with a required or named call is refused", async () => {

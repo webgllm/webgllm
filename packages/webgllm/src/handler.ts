@@ -1785,13 +1785,16 @@ async function generate(request: GenerateRequest) {
       sawEos = true
       return false
     }
-    thinkingBudget?.observe(t)
     if (onGpu) for (const [token, state] of seen.push([t], true)) engine.setSeenState(token, state)
     else sampler.see([t], true)
     policy.drawn(t)
     history.push(t)
-    // The thinking's tokens, as the reply reader reads them, when no budget counts them.
-    if (!thinkingBudget) thought.observe(text, tokenizer.tokenBytes(t))
+    // The thinking as the reply reader reads it: a budget counts its tokens, and
+    // ends with it where a close written in ordinary tokens ends it (as the
+    // tool call grammar does), else the tracker counts them.
+    const thinkingBefore = thought.thinking
+    thought.observe(text, tokenizer.tokenBytes(t))
+    thinkingBudget?.observe(t, thinkingBefore && !thought.thinking)
     // A "required" call is written once the answer has a call's opening
     // marker and then its closing one. What's answer and what's thinking is
     // read from the text as the reply reader reads it (tags split across
@@ -1872,18 +1875,19 @@ async function generate(request: GenerateRequest) {
     let next = -1
     let constrainedRow = -1
     for (let i = 0; i < batch.length && going; i++) {
+      // A drafted thinking token may have just used the remaining budget.
+      // Stop before accepting another; accept(kept) below rewinds its cache.
+      // (First: the budget's close comes next whatever a mask would allow.)
+      const forced = thinkingBudget?.forcedToken
+      if (forced !== undefined && forced !== null) {
+        next = forced
+        break
+      }
       // A natural close accepted from a draft activates the answer grammar,
       // or a required call's (only its opening marker may come next). The
       // rows after it were computed with the thinking's mask: drawn again.
       if (drafts.length > 0 && ((!answeringAtBatchStart && structured?.answering) || (!holdingAtBatchStart && grammar?.holding))) {
         constrainedRow = kept - 1
-        break
-      }
-      // A drafted thinking token may have just used the remaining budget.
-      // Stop before accepting another; accept(kept) below rewinds its cache.
-      const forced = thinkingBudget?.forcedToken
-      if (forced !== undefined && forced !== null) {
-        next = forced
         break
       }
       const last = i + 1 === batch.length
