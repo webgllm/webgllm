@@ -449,6 +449,10 @@ test("a zero budget's wrap-up never takes from a requested output limit the cont
   await roomy.generate(request({ thinking: true, thinkingBudgetTokens: 0, maxTokens: 9 }))
   assert.equal(done(roomy.messages).finishReason, "stop")
   assert.deepEqual(roomy.model.cached.slice(0, 7), [2, 20, THINK, ...WRAP_UP, THINK_END])
+  // Nothing asked for, and the wrap-up would fill the context: the empty reply the request gets without it.
+  const none = scripted([], { prompt: [2, 20, THINK], contextLength: 6 })
+  await none.generate(request({ thinking: true, thinkingBudgetTokens: 0, maxTokens: 0 }))
+  assert.equal(done(none.messages).finishReason, "length")
 })
 
 test("a zero budget's reply that spells <think> in ordinary tokens is answer text, not a thought", async () => {
