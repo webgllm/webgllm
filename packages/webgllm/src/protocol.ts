@@ -32,9 +32,9 @@ export type WorkerErrorCode =
  * "required" makes it call one of them, a name makes it call that one.
  */
 /**
- * "required": a call to one of the tools in the model's own format, as
- * llama.cpp has it (text may come first; the reply can't end before a
- * call). "any": a call to one of them as JSON held to their schemas (what
+ * "required": a call to one of the tools in the model's own format, after
+ * its thinking where it thinks, with no text before it (llama.cpp lets text
+ * come first); the reply can't end before a call. "any": a call to one of them as JSON held to their schemas (what
  * a repair asks for: see planRepairs). `{ name }`: that tool's call as JSON.
  */
 export type ToolChoice = "auto" | "none" | "required" | "any" | { name: string }

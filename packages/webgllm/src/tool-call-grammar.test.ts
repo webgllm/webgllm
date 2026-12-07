@@ -137,6 +137,50 @@ test("a <think> opens a thought only where the reply reader opens one: at the st
   assert.equal(g.calling, true)
 })
 
+test("a required call is the reply: after thinking, only the call's marker; never text before it", async () => {
+  const required = (startsInThinking: boolean, opensThinking: boolean) => new ToolCallGrammar({
+    format: "lfm3", tools: [weather, time], parallel: true, vocab: callVocab(tokenizer), start: START, end: END, eos: EOS, think: THINK, thinkEnd: THINK_END,
+    startsInThinking, required: true, opensThinking, json: async () => digits()
+  })
+  const only = (mask: Uint32Array | null, ids: Array<number>) => {
+    assert.ok(mask, "the reply is constrained")
+    for (let id = 0; id < 1005; id++) assert.equal(allowed(mask, id), ids.includes(id), `${id} ${JSON.stringify(texts.get(id))}`)
+  }
+  // A model that doesn't think: the reply opens with the call, and holds drafts until then.
+  {
+    const g = required(false, false)
+    only(g.mask(), [START])
+    assert.equal(g.holding, true)
+    await write(g, [START, "\n<function=", "get_time", ">\n", "</function>\n", END])
+    assert.equal(g.calling, false, "the call closed")
+    assert.notEqual(g.mask(), null, "past the call, the reply ends or another call opens")
+  }
+  // A model that writes its own <think>: it may open a thought at the reply's start, and think freely inside.
+  {
+    const g = required(false, true)
+    only(g.mask(), [START, THINK])
+    g.observe(THINK)
+    assert.equal(g.mask(), null)
+    for (const c of "plan") g.observe(c.charCodeAt(0))
+    g.observe(THINK_END)
+    // After the thought, the call, and no second thought.
+    only(g.mask(), [START])
+  }
+  // A reply the template opens in a thought: thinking is free until it closes, then the call.
+  {
+    const g = required(true, false)
+    assert.equal(g.mask(), null)
+    assert.equal(g.holding, false)
+    for (const c of "plan") g.observe(c.charCodeAt(0))
+    g.observe(THINK_END)
+    only(g.mask(), [START])
+    assert.equal(g.holding, true)
+  }
+  // Not required ("auto"): nothing is constrained outside a call.
+  assert.equal(grammar("lfm3").mask(), null)
+  assert.equal(grammar("lfm3").holding, false)
+})
+
 test("XML: a call to an offered tool, required parameters first, strings raw, other values held to their schema", async () => {
   const g = grammar("lfm3")
   g.observe(START)

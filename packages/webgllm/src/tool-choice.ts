@@ -237,10 +237,11 @@ export function planToolChoice(tools: Array<ChatTool>, choice: ToolChoice = "aut
   // "auto" (the prompt, and its cache, stay the same), and nothing about a
   // call is constrained or read: markup the model writes stays text.
   if (choice === "none") return { mode: "none", tools }
-  // "required" as llama.cpp has it: the model writes its call in its own
-  // template's format, as with "auto" (text may come first), held to the
-  // tools as it's written (see tool-call-grammar.ts), and the reply can't
-  // end before one (see the handler).
+  // "required": the model writes its call in its own template's format, as
+  // with "auto", but as the reply: after its thinking where it thinks, with
+  // no text before it (llama.cpp lets text come first), held to the tools as
+  // it's written (see tool-call-grammar.ts), and the reply can't end before
+  // one (see the handler).
   if (choice === "required") {
     if (!tools.length) throw new Error('toolChoice "required" needs at least one tool.')
     tools.forEach(checkParameters)

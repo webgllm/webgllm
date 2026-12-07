@@ -1169,9 +1169,10 @@ async function generate(request: GenerateRequest) {
   const compiledBefore = engine.gpu.compiled.count
   const toolPlan = planToolChoice(request.tools, request.toolChoice)
   const tools = toolPlan.tools.length ? toolPlan.tools : undefined
-  // "required", as llama.cpp has it: the model writes its call in its own
-  // format, text may come first, and the reply can't end before a call is
-  // written to its closing marker (LFM3's `</tool_call>`, LFM2's `<|tool_call_end|>`).
+  // "required": the model writes its call in its own format, after its
+  // thinking where it thinks and with no text before it (see
+  // tool-call-grammar.ts), and the reply can't end before a call is written
+  // to its closing marker (LFM3's `</tool_call>`, LFM2's `<|tool_call_end|>`).
   const callEnds = toolPlan.mode === "required"
     ? [tokenizer.specialTokens.toolCallEnd, tokenizer.tokenToId("<|tool_call_end|>")].filter((t): t is number => typeof t === "number" && t >= 0)
     : []
@@ -1269,6 +1270,9 @@ async function generate(request: GenerateRequest) {
       think: tokenizer.specialTokens.think,
       thinkEnd: tokenizer.specialTokens.thinkEnd,
       startsInThinking,
+      // A required call is the reply: thinking first where the model thinks, then the call, no text before it.
+      required: toolPlan.mode === "required",
+      opensThinking: !startsInThinking && think !== null && (request.thinking === true || (request.thinking === undefined && mandatoryThinking)),
       json: (schema) => createConstraint({ schema, tokenizer: tokenizer.constraintTokenizer })
     })
     : undefined
