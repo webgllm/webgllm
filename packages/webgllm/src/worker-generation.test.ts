@@ -26,7 +26,7 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
   import { adaptivePrefixFor } from './checkpoint-policy.js';
   import { modelMeta } from './model-meta.js';
   import { anchorFor, readPrompt, systemPrefixFor, templateFramingFor } from './prompt.js';
-  import { budgetWrapUp, createThinkingBudget, templateClosing } from './thinking-budget.js';
+  import { budgetWrapUp, createThinkingBudget, templateClosing, zeroBudgetClose } from './thinking-budget.js';
   import { outputTokenLimit } from './generation-limits.js';
   import { StructuredGeneration, maskLogits } from './structured-generation.js';
   import { withPromptCachePolicy } from './prompt-cache-policy.js';
@@ -388,6 +388,49 @@ test("a structured answer starts where a close written as text ends the thought,
       assert.deepEqual(j.accepted, [...json, EOS], label)
       assert.equal(done(s.messages).finishReason, "stop", label)
     }
+})
+
+// A zero budget's close in this tokenizer: the wrap-up (" hm\n\n", after an id with no text) and </think>.
+const ZERO_CLOSE = [2, id(" hm"), id("\n\n"), THINK_END]
+
+test("a zero budget closes the template's thought in the prompt: the reply shows no thinking and can't open one", async () => {
+  for (const speculative of [false, true]) {
+    const s = scripted([id("Hello"), id(" world")], { prompt: [2, 20, THINK] })
+    await s.generate(request({ thinking: true, thinkingBudgetTokens: 0, speculative }))
+    assert.equal(text(s.messages), "Hello world", `speculative: ${speculative}`)
+    assert.deepEqual(s.model.cached.slice(0, 7), [2, 20, THINK, ...ZERO_CLOSE], "the close is read as prompt")
+    const stats = done(s.messages).stats
+    assert.equal(stats.thinkingTokens, 0)
+    assert.equal(stats.thinkingBudgetExhausted, true)
+    assert.equal(stats.outputTokens, 3, "the reply's two words and its end: the close isn't the reply's")
+    // Closed at the budget: <think> is masked from the first token on; </think> isn't.
+    assert.ok(!allows(s.stepMasks[0]!, THINK) && allows(s.stepMasks[0]!, THINK_END))
+  }
+})
+
+test("a zero budget with a required call: the call is the reply's first token", async () => {
+  for (const speculative of [false, true]) {
+    const s = scripted(CALL, { prompt: [2, 20, THINK] })
+    await s.generate(request({ tools: [weather], toolChoice: "required", thinking: true, thinkingBudgetTokens: 0, speculative }))
+    assert.equal(text(s.messages), callText, `speculative: ${speculative}`)
+    assert.ok(!allows(s.stepMasks[0]!, THINK), "no thought opens after the prompt's")
+  }
+})
+
+test("a zero budget with a structured answer: the answer starts at once, with no thought opened", async () => {
+  const schema = { type: "object", properties: { city: { type: "string" } }, required: ["city"] }
+  const j = jsonConstraint(id("}"))
+  const s = scripted(json, { constraint: () => j.constraint, prompt: [2, 20, THINK] })
+  await s.generate(request({ outputSchema: schema, thinking: true, thinkingBudgetTokens: 0 }))
+  assert.equal(text(s.messages), "{\"city\":\"Oslo\"}")
+  assert.deepEqual(j.accepted, [...json, EOS])
+})
+
+test("a thinking budget above zero leaves the prompt as the template wrote it", async () => {
+  const s = scripted([THINK_END, id("Hello")], { prompt: [2, 20, THINK] })
+  await s.generate(request({ thinking: true, thinkingBudgetTokens: 4 }))
+  assert.deepEqual(s.model.cached.slice(0, 4), [2, 20, THINK, THINK_END], "the reply's </think> follows the prompt's <think>")
+  assert.equal(text(s.messages), "<think></think>Hello")
 })
 
 test("a structured answer's reasoning can't close as text with answer text in the same token, drafted or not", async () => {

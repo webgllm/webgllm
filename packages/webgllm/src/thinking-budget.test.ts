@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { describe, test } from "node:test"
-import { BUDGET_WRAP_UP, budgetWrapUp, createThinkingBudget, templateClosing } from "./thinking-budget.js"
+import { BUDGET_WRAP_UP, budgetWrapUp, createThinkingBudget, templateClosing, zeroBudgetClose } from "./thinking-budget.js"
 
 // Synthetic ids for LFM3's single-token thinking delimiters and generated text.
 const markers = { think: 64400, thinkEnd: 64401 }
@@ -136,7 +136,7 @@ describe("LFM3 thinking budget", () => {
 })
 
 
-test("an exhausted budget allows its closing marker once, then masks both control tokens", () => {
+test("an exhausted budget allows its closing marker once, then masks <think> and leaves </think>", () => {
   const b = createThinkingBudget(2, { think: 31, thinkEnd: 32 }, true)!
   b.observe(10)
   b.observe(11)
@@ -145,7 +145,7 @@ test("an exhausted budget allows its closing marker once, then masks both contro
   b.observe(32)
   const mask = b.closedControlMask(64)!
   assert.equal((mask[0] & (1 << 31)) >>> 0, 0)
-  assert.equal(mask[1] & 1, 0)
+  assert.equal(mask[1] & 1, 1, "a </think> can end reasoning carried into the answer")
   assert.equal(mask[0] & 1, 1, "ordinary answer tokens stay allowed")
   assert.equal(b.closedControlMask(64), mask, "the stable mask needs no per-token GPU upload")
 })
@@ -203,7 +203,7 @@ describe("closing the way the chat template does", () => {
     assert.equal(b.forcedToken, 6)
     b.observe(6)
     assert.equal(b.forcedToken, null)
-    assert.ok(b.closedControlMask(64), "both markers masked once it has closed")
+    assert.ok(b.closedControlMask(64), "<think> masked once it has closed")
   })
 
   test("a closing without exactly one end marker is refused", () => {
@@ -300,4 +300,26 @@ test("the wrap-up says to act, a tool call included, not to answer: told to answ
   assert.match(BUDGET_WRAP_UP, /act now/)
   assert.match(BUDGET_WRAP_UP, /tool call/)
   assert.doesNotMatch(BUDGET_WRAP_UP, /answer now/)
+})
+
+describe("a zero budget closed in the prompt", () => {
+  test("the reply starts after the thought: nothing forced or counted, <think> masked, </think> not", () => {
+    const b = createThinkingBudget(0, { think: 31, thinkEnd: 32 }, false)!
+    b.closedInPrompt()
+    assert.equal(b.forcedToken, null)
+    const mask = b.closedControlMask(64)!
+    assert.equal((mask[0] & (1 << 31)) >>> 0, 0)
+    assert.equal(mask[1] & 1, 1)
+    b.observe(10)
+    assert.deepEqual(b.stats, { thinkingTokens: 0, thinkingBudgetTokens: 0, thinkingBudgetExhausted: true })
+  })
+
+  test("the prompt's close is the wrap-up, then the template's close", () => {
+    const tokenizer = {
+      specialTokens: { think: 31, thinkEnd: 32 },
+      applyChatTemplate: () => "<|im_start|>assistant\n<think>⁣reasoning⁣\n</think>\n\n⁣answer⁣",
+      encode: (text: string) => text === "\n</think>\n\n" ? [5, 32, 6] : [7, 8]
+    }
+    assert.deepEqual(zeroBudgetClose(tokenizer), [7, 8, 5, 32, 6])
+  })
 })
