@@ -136,7 +136,7 @@ describe("LFM3 thinking budget", () => {
 })
 
 
-test("an exhausted budget allows its closing marker once, then masks both control tokens", () => {
+test("an exhausted budget allows its closing marker once, then masks <think> and leaves </think>", () => {
   const b = createThinkingBudget(2, { think: 31, thinkEnd: 32 }, true)!
   b.observe(10)
   b.observe(11)
@@ -145,7 +145,7 @@ test("an exhausted budget allows its closing marker once, then masks both contro
   b.observe(32)
   const mask = b.closedControlMask(64)!
   assert.equal((mask[0] & (1 << 31)) >>> 0, 0)
-  assert.equal(mask[1] & 1, 0)
+  assert.equal(mask[1] & 1, 1, "a </think> can end reasoning carried into the answer")
   assert.equal(mask[0] & 1, 1, "ordinary answer tokens stay allowed")
   assert.equal(b.closedControlMask(64), mask, "the stable mask needs no per-token GPU upload")
 })
@@ -203,7 +203,7 @@ describe("closing the way the chat template does", () => {
     assert.equal(b.forcedToken, 6)
     b.observe(6)
     assert.equal(b.forcedToken, null)
-    assert.ok(b.closedControlMask(64), "both markers masked once it has closed")
+    assert.ok(b.closedControlMask(64), "<think> masked once it has closed")
   })
 
   test("a closing without exactly one end marker is refused", () => {

@@ -90,13 +90,17 @@ export class ThinkingBudget {
     this.written++
   }
 
-  /** After the explicitly budgeted span closes, reserve its control markers. */
+  /**
+   * Once the budget has closed the thought, it stays closed: `<think>` is
+   * masked. `</think>` is not: after a budget close LFM3 sometimes goes on
+   * reasoning in its answer, and with the marker masked it couldn't end that
+   * reasoning and ran on to the output limit.
+   */
   closedControlMask(vocabSize: number): Uint32Array | undefined {
     if (!this.closedAtBudget) return undefined
     if (!this.closingMask) {
       this.closingMask = new Uint32Array(Math.ceil(vocabSize / 32)).fill(0xffffffff)
       this.closingMask[this.think >>> 5] &= ~(1 << (this.think & 31))
-      this.closingMask[this.thinkEnd >>> 5] &= ~(1 << (this.thinkEnd & 31))
     }
     return this.closingMask
   }

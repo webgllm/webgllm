@@ -1228,6 +1228,23 @@ async function generate(request: GenerateRequest) {
   // (A raw prompt is written back as it is: no thinking of the chat template's to announce.)
   const startsInThinking = !raw && think !== null &&
     prompt.lastIndexOf(think) > Math.max(prompt.lastIndexOf(tokenizer.specialTokens.thinkEnd ?? -1), prompt.lastIndexOf(tokenizer.specialTokens.imStart ?? -1))
+  // A zero budget's wrap-up goes into that thought in the prompt, so it
+  // isn't streamed; the budget then closes the thought at the reply's first
+  // token, as it would without it. Only where it takes nothing the reply
+  // needs: never from a requested output limit, never the context's last
+  // free token (the check below refuses a prompt that fills it, even with
+  // max_tokens 0); and with no limit, only where the close and an answer
+  // at least as long still fit after it (the rule the close at a spent
+  // budget keeps, ThinkingBudget.nextClose). (After the cache's prefix and
+  // anchor are found: they're where later prompts share this one.)
+  if (startsInThinking && request.thinkingBudgetTokens === 0) {
+    const wrapUp = budgetWrapUp(tokenizer)
+    const room = engine.contextLength - prompt.length - wrapUp.length
+    if (request.maxTokens === undefined ? room >= wrapUp.length + templateClosing(tokenizer).length : room >= Math.max(request.maxTokens, 1)) {
+      prompt.push(...wrapUp)
+      if (keys !== prompt) keys.push(...wrapUp)
+    }
+  }
   const thinkingBudget = createThinkingBudget(
     request.thinkingBudgetTokens,
     tokenizer.specialTokens,
