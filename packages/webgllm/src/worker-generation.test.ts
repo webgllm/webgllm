@@ -436,6 +436,21 @@ test("a zero budget near the end of the context still answers: the wrap-up goes 
   assert.deepEqual(s.model.cached.slice(0, 4), [2, 20, THINK, THINK_END], "no wrap-up")
 })
 
+test("a zero budget's wrap-up never takes from a requested output limit the context holds", async () => {
+  // 11 tokens left after the prompt: the wrap-up (3) would leave 8, short of the 9 asked for (the close, 7 words, the end).
+  const answer = [id("Hello"), id(" world"), id("."), id(" more"), id("a"), id("b"), id("c")]
+  const s = scripted(answer, { prompt: [2, 20, THINK], contextLength: 14 })
+  await s.generate(request({ thinking: true, thinkingBudgetTokens: 0, maxTokens: 9 }))
+  assert.equal(splitThinking(text(s.messages)).answer, "Hello world. moreabc")
+  assert.equal(done(s.messages).finishReason, "stop")
+  assert.deepEqual(s.model.cached.slice(0, 4), [2, 20, THINK, THINK_END], "no wrap-up")
+  // With room for both, the wrap-up goes in.
+  const roomy = scripted(answer, { prompt: [2, 20, THINK], contextLength: 15 })
+  await roomy.generate(request({ thinking: true, thinkingBudgetTokens: 0, maxTokens: 9 }))
+  assert.equal(done(roomy.messages).finishReason, "stop")
+  assert.deepEqual(roomy.model.cached.slice(0, 7), [2, 20, THINK, ...WRAP_UP, THINK_END])
+})
+
 test("a zero budget's reply that spells <think> in ordinary tokens is answer text, not a thought", async () => {
   const s = scripted([id("<thi"), id("nk>"), id(" hm")], { prompt: [2, 20, THINK] })
   await s.generate(request({ thinking: true, thinkingBudgetTokens: 0 }))

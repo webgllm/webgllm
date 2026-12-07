@@ -1230,13 +1230,16 @@ async function generate(request: GenerateRequest) {
     prompt.lastIndexOf(think) > Math.max(prompt.lastIndexOf(tokenizer.specialTokens.thinkEnd ?? -1), prompt.lastIndexOf(tokenizer.specialTokens.imStart ?? -1))
   // A zero budget's wrap-up goes into that thought in the prompt, so it
   // isn't streamed; the budget then closes the thought at the reply's first
-  // token, as it would without it. Only where an answer still fits after it,
-  // by the rule the close at a spent budget keeps (ThinkingBudget.nextClose).
-  // (After the cache's prefix and anchor are found: they're where later
-  // prompts share this one.)
+  // token, as it would without it. Only where it takes nothing the reply
+  // needs: never from a requested output limit, and with none, only where
+  // the close and an answer at least as long still fit after it (the rule
+  // the close at a spent budget keeps, ThinkingBudget.nextClose). (After the
+  // cache's prefix and anchor are found: they're where later prompts share
+  // this one.)
   if (startsInThinking && request.thinkingBudgetTokens === 0) {
     const wrapUp = budgetWrapUp(tokenizer)
-    if (engine.contextLength - prompt.length >= 2 * wrapUp.length + templateClosing(tokenizer).length) {
+    const room = engine.contextLength - prompt.length - wrapUp.length
+    if (request.maxTokens === undefined ? room >= wrapUp.length + templateClosing(tokenizer).length : room >= request.maxTokens) {
       prompt.push(...wrapUp)
       if (keys !== prompt) keys.push(...wrapUp)
     }
