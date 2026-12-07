@@ -91,17 +91,6 @@ export class ThinkingBudget {
   }
 
   /**
-   * A zero budget whose close the prompt already holds (`zeroBudgetClose`):
-   * the reply starts after the thought, closed at the budget, so nothing of
-   * it is written or streamed.
-   */
-  closedInPrompt() {
-    this.inThinking = false
-    this.closedAtBudget = true
-    this.exhausted = true
-  }
-
-  /**
    * Once the budget has closed the thought, it stays closed: `<think>` is
    * masked. `</think>` is not: after a budget close LFM3 sometimes goes on
    * reasoning in its answer, and with the marker masked it couldn't end that
@@ -208,16 +197,4 @@ export function budgetWrapUp(tokenizer: Pick<ClosingTokenizer, "encode">): reado
   let ids = wrapUps.get(tokenizer)
   if (!ids) wrapUps.set(tokenizer, ids = tokenizer.encode(BUDGET_WRAP_UP, { addSpecialTokens: false }))
   return ids
-}
-
-/**
- * What a zero budget adds to a prompt whose template opened the thought: the
- * wrap-up and the template's close, so the reply starts as an answer. Closed
- * there rather than at the reply's start, so a reply at a zero budget shows
- * no thinking at all. With the thought empty, LFM3 often starts its answer
- * with reasoning that it doesn't end; after the wrap-up it starts with the
- * call or reply.
- */
-export function zeroBudgetClose(tokenizer: ClosingTokenizer): readonly number[] {
-  return [...budgetWrapUp(tokenizer), ...templateClosing(tokenizer)]
 }

@@ -31,7 +31,7 @@ import type { Tokenizer } from "./tokenizer.js"
 import { closesWithText, createThinkingSplitter, createThinkingTracker, THINK_OPEN } from "./reply.js"
 import { withCallsInText } from "./tool-calls.js"
 import { callVocab, ToolCallGrammar } from "./tool-call-grammar.js"
-import { budgetWrapUp, createThinkingBudget, templateClosing, zeroBudgetClose } from "./thinking-budget.js"
+import { budgetWrapUp, createThinkingBudget, templateClosing } from "./thinking-budget.js"
 import { outputTokenLimit } from "./generation-limits.js"
 import { createConstraint } from "./constraint/index.js"
 import { StructuredGeneration, maskLogits } from "./structured-generation.js"
@@ -1226,18 +1226,21 @@ async function generate(request: GenerateRequest) {
   // and didn't close it: the template opened it (LFM3's `<think>`, Qwen3.5's
   // `<think>\n`), or a continued message's thinking has no text after it yet.
   // (A raw prompt is written back as it is: no thinking of the chat template's to announce.)
-  const thoughtOpen = !raw && think !== null &&
+  const startsInThinking = !raw && think !== null &&
     prompt.lastIndexOf(think) > Math.max(prompt.lastIndexOf(tokenizer.specialTokens.thinkEnd ?? -1), prompt.lastIndexOf(tokenizer.specialTokens.imStart ?? -1))
-  // A zero budget closes that thought in the prompt (see zeroBudgetClose):
-  // the reply starts as an answer and shows no thinking. (After the cache's
-  // prefix and anchor are found: they're where later prompts share this one.)
-  const closedInPrompt = thoughtOpen && request.thinkingBudgetTokens === 0
-  if (closedInPrompt) {
-    const close = zeroBudgetClose(tokenizer)
-    prompt.push(...close)
-    if (keys !== prompt) keys.push(...close)
+  // A zero budget's wrap-up goes into that thought in the prompt, so it
+  // isn't streamed; the budget then closes the thought at the reply's first
+  // token, as it would without it. Only where an answer still fits after it,
+  // by the rule the close at a spent budget keeps (ThinkingBudget.nextClose).
+  // (After the cache's prefix and anchor are found: they're where later
+  // prompts share this one.)
+  if (startsInThinking && request.thinkingBudgetTokens === 0) {
+    const wrapUp = budgetWrapUp(tokenizer)
+    if (engine.contextLength - prompt.length >= 2 * wrapUp.length + templateClosing(tokenizer).length) {
+      prompt.push(...wrapUp)
+      if (keys !== prompt) keys.push(...wrapUp)
+    }
   }
-  const startsInThinking = thoughtOpen && !closedInPrompt
   const thinkingBudget = createThinkingBudget(
     request.thinkingBudgetTokens,
     tokenizer.specialTokens,
@@ -1245,12 +1248,11 @@ async function generate(request: GenerateRequest) {
     request.thinkingBudgetTokens === undefined ? undefined : templateClosing(tokenizer),
     request.thinkingBudgetTokens === undefined ? undefined : budgetWrapUp(tokenizer)
   )
-  if (closedInPrompt) thinkingBudget?.closedInPrompt()
   // LFM2.5 Thinking writes its opening marker itself; its template ends at
   // assistant\n. Seed that expected marker so the answer grammar never suppresses reasoning.
   const reasoning = modelMeta(request.model).reasoning
   const mandatoryThinking = !!reasoning && "levels" in reasoning && !("off" in reasoning.levels)
-  const openThinking = answerSchema !== undefined && !thoughtOpen && think !== null &&
+  const openThinking = answerSchema !== undefined && !startsInThinking && think !== null &&
     (request.thinking === true || (request.thinking === undefined && mandatoryThinking))
   const schemaAt = performance.now()
   const structured = answerSchema === undefined ? undefined : new StructuredGeneration(
@@ -1283,7 +1285,7 @@ async function generate(request: GenerateRequest) {
       startsInThinking,
       // A required call is the reply: thinking first where the model thinks, then the call, no text before it.
       required: toolPlan.mode === "required",
-      opensThinking: !thoughtOpen && think !== null && (request.thinking === true || (request.thinking === undefined && mandatoryThinking)),
+      opensThinking: !startsInThinking && think !== null && (request.thinking === true || (request.thinking === undefined && mandatoryThinking)),
       json: (schema) => createConstraint({ schema, tokenizer: tokenizer.constraintTokenizer })
     })
     : undefined
@@ -1771,6 +1773,7 @@ async function generate(request: GenerateRequest) {
     callReader?.push(THINK_OPEN)
   }
 
+  // A zero budget may close a template-opened span before any sampling.
   let token = openThinking ? think as number : thinkingBudget?.forcedToken ?? pick(await distribution(row, guessing()))
   stats.promptMs = performance.now() - promptStart
   if (request.reportPhases && !stopped.has(id)) {
