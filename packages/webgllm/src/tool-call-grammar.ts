@@ -24,6 +24,16 @@
  * After a call, the reply ends, as llama.cpp's grammar ends it: with
  * parallel calls, XML calls may follow (whitespace between them).
  *
+ * A required call (tool_choice "required", or a named tool) is the reply:
+ * its thinking first, where it thinks, then the call's opening marker, with
+ * no text before it. llama.cpp's grammar lets text come before a required
+ * call; OpenAI's API, DeepSeek's and Apple's Foundation Models write none,
+ * and an agent loop that must think, call, think and call again read that
+ * text as an answer (LFM3 thinking with a budget of 0 wrote its whole answer
+ * before each call). So in a thought, a token that would close it as text
+ * and go on with answer text (LFM3's `>.` after `</think`) is refused too:
+ * the close may come in one token, but nothing but whitespace after it.
+ *
  * As in llama.cpp's byte-level grammars, a token may cross between a JSON
  * value and the call's text. One may close a value and start the text after
  * it (LFM3 ends an array with `"}]\n`, LFM2 a call with `"}])`): its head,
@@ -43,7 +53,7 @@
 import { StructuredOutputError, tokenAllowed } from "./constraint/index.js"
 import type { Constraint } from "./constraint/index.js"
 import type { ChatTool } from "./tokenizer.js"
-import { createThinkingTracker } from "./reply.js"
+import { closesWithText, createThinkingTracker } from "./reply.js"
 import { closeObjects } from "./tool-choice.js"
 import type { ToolFormat } from "./tool-calls.js"
 import { isString, mayBeString, toolSchema, valueSchema } from "./tool-schemas.js"
@@ -73,6 +83,7 @@ function compareBytes(a: Uint8Array, b: Uint8Array) {
 }
 
 const vocabs = new WeakMap<object, CallVocab>()
+
 
 /** The vocabulary the matcher reads, built once per tokenizer. */
 export function callVocab(tokenizer: { vocabSize: number; tokenBytes(id: number): Uint8Array; isSpecial(id: number): boolean }): CallVocab {
@@ -415,6 +426,10 @@ export type ToolCallGrammarOptions = {
   thinkEnd: number | null
   /** Whether the reply starts inside a thought (no call is read there). */
   startsInThinking: boolean
+  /** A call is required: outside thinking, the reply opens with it, no text first. */
+  required?: boolean
+  /** Whether the reply may open a thought itself first (a model that writes its own `<think>`), where it doesn't start in one. */
+  opensThinking?: boolean
   /** A JSON constraint for a value's schema (the worker's createConstraint). */
   json: (schema: object) => Promise<Constraint>
 }
@@ -449,6 +464,8 @@ export class ToolCallGrammar {
   /** A byte-level state's mask, as ready() walked it. */
   private prepared: { state: State; bits: Uint32Array } | undefined
   private readonly tools: Array<Tool>
+  /** Whether a token of the reply was taken in yet (before one, a model that opens its own thought may). */
+  private started = false
 
   constructor(private readonly o: ToolCallGrammarOptions) {
     this.thinking = createThinkingTracker({ startsInThinking: o.startsInThinking })
@@ -457,8 +474,30 @@ export class ToolCallGrammar {
 
   /** Inside a call. */
   get calling() { return this.state !== null && this.state.k !== "end" }
-  /** Inside a call or past one: each token has its own mask (no drafts). */
-  get holding() { return this.state !== null }
+  /** Inside a call or past one, or held to a required call's opening: each token has its own mask (no drafts). */
+  get holding() { return this.state !== null || this.opening || this.closingHeld }
+
+  /** Before a required call, outside thinking: only its opening marker may come (or a thought's, at the reply's start). */
+  private get opening() { return !!this.o.required && this.state === null && !this.thinking.thinking }
+
+  /** Before a required call, in a thought whose end begins a `</think>` written as text: its close is checked token by token. */
+  private get closingHeld() { return !!this.o.required && this.state === null && this.thinking.closing > 0 }
+
+  /** Before a required call, in a thought: every token but the end and those that would close it with answer text after; null where none would. */
+  private closingMask(): Uint32Array | null {
+    const held = this.thinking.closing
+    const known = this.closingMasks.get(held)
+    if (known !== undefined) return known
+    const refused = closesWithText(this.o.vocab, this.o.vocab.size, (id) => this.o.vocab.bytes[id], held)
+    let bits: Uint32Array | null = null
+    if (refused.length) {
+      bits = new Uint32Array(Math.ceil(this.o.vocab.size / 32)).fill(0xffffffff)
+      for (const id of [...refused, this.o.eos]) bits[id >>> 5] &= ~(1 << (id & 31))
+    }
+    this.closingMasks.set(held, bits)
+    return bits
+  }
+  private closingMasks = new Map<number, Uint32Array | null>()
 
   private begin(): State {
     return this.o.format === "lfm2" ? pythonCalls(this.tools, this.o.end, this.o.parallel) : xmlCall(this.tools, this.o.end)
@@ -575,7 +614,13 @@ export class ToolCallGrammar {
   /** The tokens that may come next, or null where the call doesn't decide (outside a call). */
   mask(): Uint32Array | null {
     const s = this.state
-    if (s === null) return null
+    if (s === null) {
+      if (!this.opening) return this.o.required && this.thinking.thinking ? this.closingMask() : null
+      const bits = new Uint32Array(Math.ceil(this.o.vocab.size / 32))
+      setBit(bits, this.o.start)
+      if (this.o.opensThinking && !this.started && this.o.think !== null) setBit(bits, this.o.think)
+      return bits
+    }
     const bits = new Uint32Array(Math.ceil(this.o.vocab.size / 32))
     switch (s.k) {
       case "end":
@@ -630,6 +675,7 @@ export class ToolCallGrammar {
    * answer is read from that. Without it, the token's bytes (none for a special token).
    */
   observe(token: number, text?: string) {
+    this.started = true
     const s = this.state
     if (s === null || s.k === "end") {
       if (!this.thinking.thinking && token === this.o.start && (s === null || this.o.parallel)) this.state = this.begin()

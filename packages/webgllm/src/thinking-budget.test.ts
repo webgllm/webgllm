@@ -23,6 +23,16 @@ describe("LFM3 thinking budget", () => {
     })
   })
 
+  test("a close written in ordinary tokens ends the thinking: nothing after it counts or is forced", () => {
+    const b = budget(3)
+    b.observe(10)
+    b.observe(11, true) // e.g. "nk>" after "</thi": the reader's thought ends here.
+    for (const t of [12, 13, 14, 15]) b.observe(t)
+    assert.equal(b.forcedToken, null)
+    // (The token that completes the close is the close's, as the marker is.)
+    assert.deepEqual(b.stats, { thinkingTokens: 1, thinkingBudgetTokens: 3, thinkingBudgetExhausted: false })
+  })
+
   test("the exact cap forces the next token, leaving answer generation available", () => {
     const b = budget(2)
     b.observe(10)

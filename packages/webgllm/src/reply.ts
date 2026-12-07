@@ -28,6 +28,42 @@ function indexOfBytes(bytes: Uint8Array, needle: Uint8Array) {
 }
 
 /** Length of the longest end of `bytes` that could be the start of `needle`. */
+const blank = (b: number) => b === 0x20 || b === 0x0a || b === 0x09 || b === 0x0d
+/** By vocabulary: the tokens with a `>` (the only ones that can end a close) and their bytes, and the answers by `held`. */
+const closingRefused = new WeakMap<object, { candidates: Array<[number, Uint8Array]>; refused: Array<Array<number>> }>()
+
+/**
+ * The tokens that, after a thought whose end holds the first `held` bytes of
+ * a `</think>` written as text, would close it and go on with more than
+ * whitespace: answer text in the token that ends the thought (LFM3's `>.`
+ * after `</think`). The vocabulary (`key`) is read once, for its tokens
+ * with a `>`; each `held` checks only those.
+ */
+export function closesWithText(key: object, size: number, bytesOf: (id: number) => Uint8Array | undefined, held: number): Array<number> {
+  let known = closingRefused.get(key)
+  if (!known) {
+    const candidates: Array<[number, Uint8Array]> = []
+    for (let id = 0; id < size; id++) {
+      const b = bytesOf(id)
+      // (The close ends inside the token, at its `>`: a token without one can't.)
+      if (b?.includes(0x3e)) candidates.push([id, b])
+    }
+    closingRefused.set(key, (known = { candidates, refused: [] }))
+  }
+  const found = known.refused[held]
+  if (found) return found
+  const refused: Array<number> = []
+  for (const [id, b] of known.candidates) {
+    // The held start of the close, then the token: where the close ends, if it does.
+    const all = new Uint8Array(held + b.length)
+    all.set(CLOSE_BYTES.subarray(0, held))
+    all.set(b, held)
+    const close = indexOfBytes(all, CLOSE_BYTES)
+    if (close >= 0 && !all.subarray(close + CLOSE_BYTES.length).every(blank)) refused.push(id)
+  }
+  return (known.refused[held] = refused)
+}
+
 function partialBytes(bytes: Uint8Array, needle: Uint8Array) {
   for (let n = Math.min(needle.length - 1, bytes.length); n > 0; n--) {
     let match = true
@@ -91,6 +127,10 @@ export function createThinkingTracker(o: { startsInThinking: boolean }) {
   return {
     get thinking() {
       return thinking
+    },
+    /** Inside a thought, how many bytes of a `</think>` written as text its end holds (0 outside one). */
+    get closing() {
+      return thinking ? tail.length : 0
     },
     /** The thought's tokens so far (a reply that ends in a thought: all its text is). */
     get tokens() {

@@ -21,13 +21,28 @@ export class StructuredGeneration {
   get answering() { return !this.reasoning }
   get complete() { return !this.reasoning && this.constraint.complete }
 
-  mask(): Uint32Array {
-    return this.reasoning ? this.thinkingMask : this.constraint.computeMask()
+  /** In the reasoning, `refused`: tokens that would close it with answer text after (see closesWithText). */
+  mask(refused?: readonly number[]): Uint32Array {
+    if (!this.reasoning) return this.constraint.computeMask()
+    if (!refused?.length) return this.thinkingMask
+    let mask = this.refusing.get(refused)
+    if (!mask) {
+      mask = this.thinkingMask.slice()
+      for (const id of refused) mask[id >>> 5] &= ~(1 << (id & 31))
+      this.refusing.set(refused, mask)
+    }
+    return mask
   }
+  private refusing = new Map<readonly number[], Uint32Array>()
 
-  observe(token: number) {
+  /**
+   * `closedAsText`: the token ended the reasoning as the reply reader reads
+   * it without being the marker (a `</think>` written in ordinary tokens):
+   * the answer, held to its schema, starts with the next token.
+   */
+  observe(token: number, closedAsText = false) {
     if (this.reasoning) {
-      if (token === this.thinkEnd) this.reasoning = false
+      if (token === this.thinkEnd || closedAsText) this.reasoning = false
     } else this.constraint.accept(token)
   }
 

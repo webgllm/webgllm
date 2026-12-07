@@ -64,8 +64,13 @@ export class ThinkingBudget {
     return this.inThinking && this.tokens >= this.limit ? this.nextClose[0] : null
   }
 
-  /** Only emitted tokens count; rejected drafts and pipeline guesses never do. */
-  observe(token: number) {
+  /**
+   * Only emitted tokens count; rejected drafts and pipeline guesses never do.
+   * `closedAsText`: the token ended the thought as the reply reader reads it
+   * without being the marker (a `</think>` written in ordinary tokens), so
+   * what follows is the answer's, as the tool call grammar has it.
+   */
+  observe(token: number, closedAsText = false) {
     const forced = this.forcedToken
     const closingStep = forced !== null && token === forced
     if (closingStep) {
@@ -75,7 +80,7 @@ export class ThinkingBudget {
     if (token === this.think) {
       this.inThinking = true
       this.step = -1
-    } else if (token === this.thinkEnd) {
+    } else if (token === this.thinkEnd || (closedAsText && this.inThinking)) {
       if (this.inThinking && this.tokens >= this.limit) this.closedAtBudget = true
       this.inThinking = false
     }

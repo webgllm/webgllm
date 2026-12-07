@@ -26,7 +26,7 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
   import { adaptivePrefixFor } from './checkpoint-policy.js';
   import { modelMeta } from './model-meta.js';
   import { anchorFor, readPrompt, systemPrefixFor, templateFramingFor } from './prompt.js';
-  import { createThinkingBudget } from './thinking-budget.js';
+  import { budgetWrapUp, createThinkingBudget, templateClosing } from './thinking-budget.js';
   import { outputTokenLimit } from './generation-limits.js';
   import { StructuredGeneration, maskLogits } from './structured-generation.js';
   import { withPromptCachePolicy } from './prompt-cache-policy.js';
@@ -41,9 +41,9 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
   import { CodedError } from './worker-errors.js';
   import { createSampler, draw, drawAt, logprobsOf, verify, verifyAt } from './sampler.js';
   import { DraftPolicy, draftTimes, lookupDraft } from './draft.js';
-  import { createThinkingSplitter, createThinkingTracker, THINK_OPEN } from './reply.js';
+  import { closesWithText, createThinkingSplitter, createThinkingTracker, THINK_OPEN } from './reply.js';
   const MAX_CHUNKS = 64, TUNING = { draftMatch: 2, draftStart: 4, guessDrafts: 0 };
-  const DRAFTS = 7, GUESS_MIN_HITS = 0.6, GUESS_WINDOW = 16, draftCosts = new WeakMap();
+  const DRAFTS = 7, GUESS_MIN_HITS = 0.6, GUESS_WINDOW = 16;
   // (Text prompts: the image steps pass the prompt through; image-input.test.ts covers them.)
   const promptImages = async (_model, prompt) => ({ prompt, keys: prompt, images: [] }), encodeImages = async () => 0;
   const abortFor = () => new AbortController().signal;
@@ -53,6 +53,7 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
     const claimMemory = (model, bytes) => void state.claims?.push(bytes);
     const RECLAIM_BYTES = state.reclaimBytes ?? Infinity;
     let current = state.model;
+    const draftCosts = state.draftCosts ?? new WeakMap();
     const startLoad = async () => state.model, createConstraint = async () => state.constraint();
     const requestedContext = (request) => request.contextLength;
     ${source.slice(start, end)}
@@ -67,7 +68,7 @@ const { makeGenerate } = await import(pathToFileURL(outfile).href)
 const EOS = 1, THINK = 3, THINK_END = 4, TOOL_CALL = 5, TOOL_CALL_END = 6
 const TEXT: Record<number, string> = { [THINK]: "<think>", [THINK_END]: "</think>", [TOOL_CALL]: "<tool_call>", [TOOL_CALL_END]: "</tool_call>" }
 const words = ["Hello", " world", ".", " STOP", " more", "{", "\"city\"", ":", "\"Oslo\"", "}", " hm", "\n\n", "a", "b", "c", "d", "<thi", "nk>", "</thi",
-  "\n<function=get_weather>\n", "<parameter=city>\n", "Oslo", "\n</parameter>\n", "</function>\n"]
+  "\n<function=get_weather>\n", "<parameter=city>\n", "Oslo", "\n</parameter>\n", "</function>\n", "nk>{"]
 words.forEach((w, i) => { TEXT[10 + i] = w })
 const id = (w: string) => 10 + words.indexOf(w)
 
@@ -75,7 +76,7 @@ const id = (w: string) => 10 + words.indexOf(w)
  * A model whose greedy picks follow `script` (then EOS), and whose sampled
  * candidates are `candidates` (ids and logits) at every step.
  */
-function scripted(script: number[], options: { candidates?: [number[], number[]]; constraint?: () => Constraint; contextLength?: number; forwardLogits?: () => Float32Array; growBy?: number; processors?: Map<string, { processLogits: (logits: Float32Array) => Float32Array; processSampledToken: (token: number) => void; resetState: () => void }> } = {}) {
+function scripted(script: number[], options: { ranked?: Array<number[]>; drafting?: boolean; prompt?: number[]; candidates?: [number[], number[]]; constraint?: () => Constraint; contextLength?: number; forwardLogits?: () => Float32Array; growBy?: number; processors?: Map<string, { processLogits: (logits: Float32Array) => Float32Array; processSampledToken: (token: number) => void; resetState: () => void }> } = {}) {
   const queue = script.slice()
   const stopped = new Set<string>(), messages: WorkerResponse[] = []
   const masks: Array<Uint32Array | null> = []
@@ -88,8 +89,17 @@ function scripted(script: number[], options: { candidates?: [number[], number[]]
   // Whole-logit readbacks, and raw prompts tokenized.
   const reads = { logits: 0, raw: [] as string[], forwards: [] as number[] }
   const claims: number[] = []
+  // With `ranked`, the model's picks by the reply's position, each the first its mask allows (what argmax over
+  // masked logits does): row r of a batch starting at reply token i picks for position i + r + 1.
+  let promptEnd = -1
+  let batchStart = -1
+  const rankedPick = (index: number) => {
+    const ranking = options.ranked![index] ?? [EOS]
+    return ranking.find((t) => allows(current, t)) ?? ranking[0]!
+  }
   const engine = {
-    contextLength: options.contextLength ?? 8192, snapshotLimit: 2, canSaveInside: false, canDraft: false, guessing: false, guessedToken: -1,
+    contextLength: options.contextLength ?? 8192, snapshotLimit: 2, canSaveInside: false, canDraft: !!options.drafting, draftsReady: true, draftsCompiling: false,
+    prepareDraftBatches: async () => undefined, guessing: false, guessedToken: -1,
     get position() { return position },
     // Token forwards (forwardTokensAndSample): the cache grows by `growBy` bytes each.
     async forward(ids: number[]) {
@@ -102,17 +112,32 @@ function scripted(script: number[], options: { candidates?: [number[], number[]]
       calibratePromptPacing: () => undefined },
     tuned: { submissionOverlap: 0 },
     setAllowedTokens(mask: Uint32Array | null) { masks.push(mask); current = mask }, setAllowedTokenRows() {},
-    dropGuess() {}, keepGuess() {}, accept() {}, reset() {}, canResume() { return false },
+    dropGuess() {}, keepGuess() {}, accept(kept: number) { if (batchStart >= 0) position = batchStart + kept }, reset() {}, canResume() { return false },
     rewind() { position = 0; return 0 }, rewindPosition() { return 0 }, snapshotPosition() { return undefined }, snapshot() { return undefined },
     batchSizes(count: number) { return [count] },
     preparePrompt: async () => undefined,
     setImages() {},
-    async forwardHidden(batch: number[]) { position += batch.length; return batch.length - 1 },
+    // The first forward is the prompt's (in one batch: see batchSizes); the ones after it the reply's.
+    async forwardHidden(batch: number[]) {
+      if (promptEnd >= 0) batchStart = position
+      position += batch.length
+      if (promptEnd < 0) promptEnd = position
+      return batch.length - 1
+    },
     setSeen(tokens: Iterable<number>) { seen.push([...tokens]) }, markSeen() {}, setSeenState() {},
     async argmax(_row: number, _rows: number, penalty: number, _seenRows: unknown[], _guess: boolean, presence = 0) {
       penalties.push([penalty, presence])
       stepMasks.push(current)
-      return Int32Array.of(queue.shift() ?? EOS)
+      if (options.ranked) {
+        const first = batchStart < 0 ? 0 : batchStart - promptEnd + _row + 1
+        return Int32Array.from({ length: _rows }, (_, r) => rankedPick(first + r))
+      }
+      const scriptedToken = queue.shift()
+      const token = scriptedToken ?? EOS
+      // A model draws only what its mask allows: a script that goes past it is a wrong test. (Past its end, the
+      // end of the reply is only what's left to draw.)
+      if (scriptedToken !== undefined) assert.ok(allows(current, token), `the mask refuses the scripted ${JSON.stringify(TEXT[token] ?? token)}`)
+      return Int32Array.of(token)
     },
     // Every logit read back: the scripted token at 4, the one after it in the script at 2, the rest at 0.
     async logits() {
@@ -131,7 +156,7 @@ function scripted(script: number[], options: { candidates?: [number[], number[]]
     }
   }
   const tokenizer = {
-    encodeChat: () => [2, 20, 21, 22, 23, 24],
+    encodeChat: () => options.prompt ?? [2, 20, 21, 22, 23, 24],
     encode: (prompt: string) => {
       reads.raw.push(prompt)
       return prompt === "" ? [] : prompt.endsWith("<think>") ? [2, 20, THINK] : [2, 20, 21]
@@ -148,7 +173,9 @@ function scripted(script: number[], options: { candidates?: [number[], number[]]
     createStreamDecoder: () => ({ push: (t: number) => TEXT[t] ?? "", flush: () => "" })
   }
   const model = { model: "LiquidAI/LFM3-1.7B-GGUF", engine, tokenizer, cached: [] as number[], claimed: 0, prefixes: new PrefixStore(() => {}) }
-  const state = { stopped, messages, model, constraint: options.constraint, processors: options.processors, claims, reclaimBytes: options.growBy === undefined ? undefined : 32 * 2 ** 20 }
+  // Batches priced as cheap beside a token alone, so drafts are checked as soon as they're found.
+  const draftCosts = new WeakMap([[engine, { single: 1000, batch: [null, ...Array(7).fill(1)], samples: 5 }]])
+  const state = { draftCosts, stopped, messages, model, constraint: options.constraint, processors: options.processors, claims, reclaimBytes: options.growBy === undefined ? undefined : 32 * 2 ** 20 }
   const generate = makeGenerate(state) as ((r: Request) => Promise<void>) & { forward: (r: Forward) => Promise<void>; reset: (r: Extract<WorkerRequest, { type: "reset" }>) => void }
   return { generate, messages, masks, stepMasks, seen, penalties, reads, claims, model }
 }
@@ -270,43 +297,116 @@ test("an automatic call is held to its tools once its opening marker is written,
   assert.ok(allows(s.stepMasks[2]!, id("\n<function=get_weather>\n")))
 })
 
-test("required, as llama.cpp has it: the call in the model's own format, text before it allowed, and no end before the call is closed", async () => {
-  const s = scripted([id("Hello"), ...CALL])
+test("required: the call comes first, no text or stray closing marker before it, and no end before it's closed", async () => {
+  const s = scripted([...CALL])
   await s.generate(request({ tools: [weather], toolChoice: "required" }))
-  assert.equal(text(s.messages), "Hello" + callText)
+  assert.equal(text(s.messages), callText)
+  // The first pick: only the call's opening marker.
+  assert.ok(allows(s.stepMasks[0]!, TOOL_CALL))
+  for (const token of [id("Hello"), id("<thi"), TOOL_CALL_END, THINK, EOS]) assert.ok(!allows(s.stepMasks[0]!, token), TEXT[token] ?? String(token))
   // Every pick before the closing marker refused the end; the one after it allows it.
-  assert.deepEqual(s.stepMasks.map(blocksEnd), [...Array(CALL.length + 1).fill(true), false])
+  assert.deepEqual(s.stepMasks.map(blocksEnd), [...Array(CALL.length).fill(true), false])
 })
 
-test("required: a closing marker with no call opened, or a call written in the thinking, doesn't let the reply end", async () => {
-  // "Hello</tool_call>": every mask after it still refuses the end.
-  const unmatched = scripted([id("Hello"), TOOL_CALL_END, id("a")])
-  await unmatched.generate(request({ tools: [weather], toolChoice: "required" }))
-  assert.ok(unmatched.masks.filter((m) => m !== null).every(blocksEnd))
+test("required: a model that opens its own thought thinks first; a call written in the thinking doesn't let the reply end", async () => {
   // A whole call inside the thinking: still refused after it, until one in the answer.
   const script = [THINK, TOOL_CALL, id("a"), TOOL_CALL_END, THINK_END, ...CALL]
   const thought = scripted(script)
   await thought.generate(request({ tools: [weather], toolChoice: "required", thinking: true }))
+  assert.equal(text(thought.messages), "<think><tool_call>a</tool_call></think>" + callText)
+  // The first pick: the thought's opening marker or the call's, nothing else.
+  assert.ok(allows(thought.stepMasks[0]!, THINK) && allows(thought.stepMasks[0]!, TOOL_CALL) && !allows(thought.stepMasks[0]!, id("Hello")))
+  // After the thought's close, only the call's opening marker.
+  assert.ok(!allows(thought.stepMasks[5]!, id("Hello")) && allows(thought.stepMasks[5]!, TOOL_CALL))
   // Pick i draws token i+1 (pick 0 drew the first). The end is refused through the answer's call, then open.
   const refused = thought.stepMasks.map(blocksEnd)
   assert.deepEqual(refused.slice(0, script.length), Array(script.length).fill(true))
   assert.equal(refused[script.length], false, "open once the answer's call is closed")
 })
 
-test("required: thinking tags split across ordinary tokens are read as the reply reader reads them", async () => {
-  // A call inside "<thi"+"nk>" … "</thi"+"nk>" is thinking: the end stays refused after it.
-  const inside = [id("<thi"), id("nk>"), TOOL_CALL, id("a"), TOOL_CALL_END, id("</thi"), id("nk>"), id("Hello")]
-  const thought = scripted(inside)
-  await thought.generate(request({ tools: [weather], toolChoice: "required" }))
-  assert.equal(thought.stepMasks.length, inside.length + 1)
-  assert.ok(thought.stepMasks.every(blocksEnd), "no pick could end the reply")
-  // The same call after the split close is the answer's: the end opens after it.
-  const after = [id("<thi"), id("nk>"), id(" hm"), id("</thi"), id("nk>"), ...CALL]
-  const answered = scripted(after)
-  await answered.generate(request({ tools: [weather], toolChoice: "required" }))
-  const refused = answered.stepMasks.map(blocksEnd)
-  assert.deepEqual(refused.slice(0, after.length), Array(after.length).fill(true))
-  assert.equal(refused[after.length], false)
+test("required: a close split across ordinary tokens is read as the reply reader reads it", async () => {
+  // A reply the template opens in a thought: a call inside it isn't the call, "</thi"+"nk>" closes it, then the call.
+  const script = [TOOL_CALL, id("a"), TOOL_CALL_END, id("</thi"), id("nk>"), ...CALL]
+  const s = scripted(script, { prompt: [2, 20, THINK] })
+  await s.generate(request({ tools: [weather], toolChoice: "required", thinking: true }))
+  assert.equal(text(s.messages), "<think><tool_call>a</tool_call></thi" + "nk>" + callText)
+  // After the split close, only the call's opening marker.
+  assert.ok(!allows(s.stepMasks[5]!, id("Hello")) && allows(s.stepMasks[5]!, TOOL_CALL))
+  const refused = s.stepMasks.map(blocksEnd)
+  assert.deepEqual(refused.slice(0, script.length), Array(script.length).fill(true))
+  assert.equal(refused[script.length], false)
+})
+
+test("required: a drafted </think> doesn't let the next token through on the thinking's mask", async () => {
+  // The prompt holds "a b c d </think> Hello", so a thought of "a b c d" drafts "</think> Hello …" after it.
+  const prompt = [2, 20, id("a"), id("b"), id("c"), id("d"), THINK_END, id("Hello"), 2, 20, THINK]
+  // The model would rather say "Hello" after its thought than call; under the required call's mask, it calls.
+  const ranked = [[id("a")], [id("b")], [id("c")], [id("d")], [THINK_END], [id("Hello"), TOOL_CALL], ...CALL.slice(1).map((t) => [t])]
+  for (const speculative of [false, true]) {
+    const s = scripted([], { ranked, drafting: true, prompt })
+    await s.generate(request({ tools: [weather], toolChoice: "required", thinking: true, speculative }))
+    assert.equal(text(s.messages), "<think>abcd</think>" + callText, `speculative: ${speculative}`)
+  }
+})
+
+test("required with a thinking budget: a close written as text ends the budgeted thinking, so the call isn't cut into", async () => {
+  // "</thi"+"nk>" closes the thought; the call after it runs past an 8-token budget counted from the thought's start.
+  const script = [id("a"), id("</thi"), id("nk>"), ...CALL]
+  for (const speculative of [false, true]) {
+    const s = scripted(script, { prompt: [2, 20, THINK] })
+    await s.generate(request({ tools: [weather], toolChoice: "required", thinking: true, thinkingBudgetTokens: 8, speculative }))
+    assert.equal(text(s.messages), "<think>a</thi" + "nk>" + callText, `speculative: ${speculative}`)
+    assert.equal(done(s.messages).finishReason, "stop")
+  }
+})
+
+test("required with a thinking budget: a drafted token that spends the budget is followed by the budget's close, as without drafts", async () => {
+  // The prompt holds "a b c d </thi nk> Hello", so a thought of "a b c d" drafts "</thi nk> Hello …"; the budget runs out at "</thi".
+  const prompt = [2, 20, id("a"), id("b"), id("c"), id("d"), id("</thi"), id("nk>"), id("Hello"), 2, 20, THINK]
+  // The budget's close (the wrap-up, then </think>) takes positions 5 to 8; the call comes after it.
+  const ranked = [[id("a")], [id("b")], [id("c")], [id("d")], [id("</thi")], [id("nk>")], [id("Hello")], [id("Hello")], [id("Hello")], ...CALL.map((t) => [t])]
+  const texts: Array<string> = []
+  for (const speculative of [false, true]) {
+    const s = scripted([], { ranked, drafting: true, prompt })
+    await s.generate(request({ tools: [weather], toolChoice: "required", thinking: true, thinkingBudgetTokens: 5, speculative }))
+    texts.push(text(s.messages))
+  }
+  assert.equal(texts[0], "<think>abcd</thi hm\n\n</think>" + callText)
+  assert.equal(texts[1], texts[0], "the same reply with drafts")
+})
+
+test("a structured answer starts where a close written as text ends the thought, with a thinking budget or without", async () => {
+  const schema = { type: "object", properties: { city: { type: "string" } }, required: ["city"] }
+  for (const thinkingBudgetTokens of [undefined, 3])
+    for (const speculative of [false, true]) {
+      const j = jsonConstraint(id("}"))
+      const s = scripted([id("a"), id("</thi"), id("nk>"), ...json], { constraint: () => j.constraint, prompt: [2, 20, THINK] })
+      await s.generate(request({ outputSchema: schema, thinking: true, thinkingBudgetTokens, speculative }))
+      const label = `budget ${thinkingBudgetTokens}, speculative ${speculative}`
+      assert.equal(text(s.messages), "<think>a</thi" + "nk>" + "{\"city\":\"Oslo\"}", label)
+      // The answer's tokens (and the end), and only those, went through its grammar.
+      assert.deepEqual(j.accepted, [...json, EOS], label)
+      assert.equal(done(s.messages).finishReason, "stop", label)
+    }
+})
+
+test("a structured answer's reasoning can't close as text with answer text in the same token, drafted or not", async () => {
+  const schema = { type: "object", properties: { city: { type: "string" } }, required: ["city"] }
+  // After "</thi", "nk>{" would close the thought and write "{" past the schema: refused; "nk>" isn't.
+  const j = jsonConstraint(id("}"))
+  const s = scripted([id("a"), id("</thi"), id("nk>"), ...json], { constraint: () => j.constraint, prompt: [2, 20, THINK] })
+  await s.generate(request({ outputSchema: schema, thinking: true }))
+  assert.ok(!allows(s.stepMasks[2]!, id("nk>{")) && allows(s.stepMasks[2]!, id("nk>")))
+  assert.ok(allows(s.stepMasks[1]!, id("nk>{")), "only after the close's start")
+  // The prompt holds "a b c d </thi nk>{", so a thought of "a b c d" drafts "</thi nk>{ …"; the model would rather write "nk>{".
+  const prompt = [2, 20, id("a"), id("b"), id("c"), id("d"), id("</thi"), id("nk>{"), id("Hello"), 2, 20, THINK]
+  const ranked = [[id("a")], [id("b")], [id("c")], [id("d")], [id("</thi")], [id("nk>{"), id("nk>")], ...json.map((t) => [t])]
+  for (const speculative of [false, true]) {
+    const k = jsonConstraint(id("}"))
+    const d = scripted([], { ranked, drafting: true, prompt, constraint: () => k.constraint })
+    await d.generate(request({ outputSchema: schema, thinking: true, speculative }))
+    assert.equal(text(d.messages), "<think>abcd</thi" + "nk>" + "{\"city\":\"Oslo\"}", `speculative: ${speculative}`)
+  }
 })
 
 test("an output schema with a required or named call is refused", async () => {
