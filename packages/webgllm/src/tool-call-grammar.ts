@@ -53,7 +53,7 @@
 import { StructuredOutputError, tokenAllowed } from "./constraint/index.js"
 import type { Constraint } from "./constraint/index.js"
 import type { ChatTool } from "./tokenizer.js"
-import { createThinkingTracker } from "./reply.js"
+import { closesWithText, createThinkingTracker } from "./reply.js"
 import { closeObjects } from "./tool-choice.js"
 import type { ToolFormat } from "./tool-calls.js"
 import { isString, mayBeString, toolSchema, valueSchema } from "./tool-schemas.js"
@@ -84,35 +84,6 @@ function compareBytes(a: Uint8Array, b: Uint8Array) {
 
 const vocabs = new WeakMap<object, CallVocab>()
 
-const CLOSE = new TextEncoder().encode("</think>")
-const blank = (b: number) => b === 0x20 || b === 0x0a || b === 0x09 || b === 0x0d
-/** By vocabulary, then by how much of a `</think>` the thought's end holds: the tokens that close it and write more than whitespace after. */
-const closingRefused = new WeakMap<CallVocab, Array<Array<number>>>()
-
-function closesWithText(vocab: CallVocab, held: number): Array<number> {
-  let known = closingRefused.get(vocab)
-  if (!known) closingRefused.set(vocab, (known = []))
-  const found = known[held]
-  if (found) return found
-  const refused: Array<number> = []
-  for (let id = 0; id < vocab.size; id++) {
-    const b = vocab.bytes[id]
-    // (The close ends inside the token, at its `>`: a token without one can't.)
-    if (!b?.includes(0x3e)) continue
-    // The held start of the close, then the token: where the close ends, if it does.
-    const all = new Uint8Array(held + b.length)
-    all.set(CLOSE.subarray(0, held))
-    all.set(b, held)
-    let end = -1
-    for (let at = 0; at + CLOSE.length <= all.length && end < 0; at++) {
-      let n = 0
-      while (n < CLOSE.length && all[at + n] === CLOSE[n]) n++
-      if (n === CLOSE.length) end = at + n
-    }
-    if (end >= 0 && !all.subarray(end).every(blank)) refused.push(id)
-  }
-  return (known[held] = refused)
-}
 
 /** The vocabulary the matcher reads, built once per tokenizer. */
 export function callVocab(tokenizer: { vocabSize: number; tokenBytes(id: number): Uint8Array; isSpecial(id: number): boolean }): CallVocab {
@@ -517,7 +488,7 @@ export class ToolCallGrammar {
     const held = this.thinking.closing
     const known = this.closingMasks.get(held)
     if (known !== undefined) return known
-    const refused = closesWithText(this.o.vocab, held)
+    const refused = closesWithText(this.o.vocab, this.o.vocab.size, (id) => this.o.vocab.bytes[id], held)
     let bits: Uint32Array | null = null
     if (refused.length) {
       bits = new Uint32Array(Math.ceil(this.o.vocab.size / 32)).fill(0xffffffff)

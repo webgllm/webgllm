@@ -28,7 +28,7 @@ import { createSampler, draw, drawAt, logprobsOf, verify, verifyAt } from "./sam
 import { download, incumbentGpuTuning, previousGpuTuning, readGpuNotes, saveManifest, sharedGpuTuning, storedFile, writeGpuNote } from "./storage.js"
 import { loadTokenizer } from "./tokenizer.js"
 import type { Tokenizer } from "./tokenizer.js"
-import { createThinkingSplitter, createThinkingTracker, THINK_OPEN } from "./reply.js"
+import { closesWithText, createThinkingSplitter, createThinkingTracker, THINK_OPEN } from "./reply.js"
 import { withCallsInText } from "./tool-calls.js"
 import { callVocab, ToolCallGrammar } from "./tool-call-grammar.js"
 import { budgetWrapUp, createThinkingBudget, templateClosing } from "./thinking-budget.js"
@@ -1541,7 +1541,8 @@ async function generate(request: GenerateRequest) {
   // reply), and they stop short of a call's opening marker: each token of a
   // call has its own mask.
   const untilCallEnd = (drafts: Array<number>) => {
-    if (grammar?.holding) return []
+    // (Nor where a structured answer's reasoning ends in the start of a close written as text: checked token by token.)
+    if (grammar?.holding || (structured && !structured.answering && thought.closing > 0)) return []
     const opens = grammar ? drafts.indexOf(callStart as number) : -1
     if (opens >= 0) drafts = drafts.slice(0, opens)
     if (called) return drafts
@@ -1610,12 +1611,17 @@ async function generate(request: GenerateRequest) {
     if (endless?.from !== mask) endless = { from: mask, mask: mask.map((word, i) => word & noEnd![i]) }
     return endless.mask
   }
+  // The thinking as the reply reader reads it (where a budget doesn't count its tokens, the count too).
+  const thought = createThinkingTracker({ startsInThinking })
+  // In a structured answer's reasoning: the tokens that would close it as text and go on with answer text,
+  // which the schema would never see (see closesWithText).
+  const closingRefused = () => closesWithText(tokenizer, vocab, (t) => tokenizer.isSpecial(t) ? undefined : tokenizer.tokenBytes(t), thought.closing)
   const updateAllowed = () => {
     // JSON literals are governed by their grammar. Only unconstrained replies
     // reserve control markers: after an explicit budgeted reasoning span closes.
     // A tool call's mask, where one is being written, decides alone.
     const call = grammar?.mask() ?? null
-    const open = call ?? (structured ? structured.mask() : thinkingBudget?.closedControlMask(vocab) ?? null)
+    const open = call ?? (structured ? structured.mask(structured.answering ? undefined : closingRefused()) : thinkingBudget?.closedControlMask(vocab) ?? null)
     const mask = !called && noEnd && !structured && !call ? withoutEnd(open) : open
     if (structured?.answering || call || appliedMask !== mask) engine.setAllowedTokens(mask)
     appliedMask = mask
@@ -1764,8 +1770,6 @@ async function generate(request: GenerateRequest) {
   stats.firstTokenMs = firstTokenAt - requested
   const decoder = tokenizer.createStreamDecoder({ skipSpecialTokens: false })
   const eos = tokenizer.specialTokens.eos
-  // (Counts the thinking's tokens where there's no budget to: see thinkingBudget.stats.)
-  const thought = createThinkingTracker({ startsInThinking })
   // Prompt and reply so far, where drafts are looked up.
   const history = prompt.slice()
   // Writes out a token of the reply; false once the reply is over.
@@ -1775,7 +1779,13 @@ async function generate(request: GenerateRequest) {
     const constrained = !!structured?.answering
     // (The token's text as the reply reader gets it, special tokens' included: the grammar reads thinking from it.)
     const text = t === eos ? "" : decoder.push(t)
-    structured?.observe(t)
+    // The thinking as the reply reader reads it: where a close written in
+    // ordinary tokens ends it, the answer starts (its schema, a budget's
+    // end), as the tool call grammar has it.
+    const thinkingBefore = thought.thinking
+    if (t !== eos) thought.observe(text, tokenizer.tokenBytes(t))
+    const closedAsText = thinkingBefore && !thought.thinking
+    structured?.observe(t, closedAsText)
     grammar?.observe(t, text)
     processor?.processSampledToken(t)
     // (A token the model didn't choose, like a forced close of its thinking, has no distribution: probability 1.)
@@ -1789,12 +1799,8 @@ async function generate(request: GenerateRequest) {
     else sampler.see([t], true)
     policy.drawn(t)
     history.push(t)
-    // The thinking as the reply reader reads it: a budget counts its tokens, and
-    // ends with it where a close written in ordinary tokens ends it (as the
-    // tool call grammar does), else the tracker counts them.
-    const thinkingBefore = thought.thinking
-    thought.observe(text, tokenizer.tokenBytes(t))
-    thinkingBudget?.observe(t, thinkingBefore && !thought.thinking)
+    // (A budget counts the thinking's tokens; else the tracker does.)
+    thinkingBudget?.observe(t, closedAsText)
     // A "required" call is written once the answer has a call's opening
     // marker and then its closing one. What's answer and what's thinking is
     // read from the text as the reply reader reads it (tags split across
@@ -1886,7 +1892,7 @@ async function generate(request: GenerateRequest) {
       // A natural close accepted from a draft activates the answer grammar,
       // or a required call's (only its opening marker may come next). The
       // rows after it were computed with the thinking's mask: drawn again.
-      if (drafts.length > 0 && ((!answeringAtBatchStart && structured?.answering) || (!holdingAtBatchStart && grammar?.holding))) {
+      if (drafts.length > 0 && ((!answeringAtBatchStart && structured?.answering) || (!holdingAtBatchStart && grammar?.holding) || (structured && !structured.answering && thought.closing > 0))) {
         constrainedRow = kept - 1
         break
       }

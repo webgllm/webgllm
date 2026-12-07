@@ -28,6 +28,36 @@ function indexOfBytes(bytes: Uint8Array, needle: Uint8Array) {
 }
 
 /** Length of the longest end of `bytes` that could be the start of `needle`. */
+const blank = (b: number) => b === 0x20 || b === 0x0a || b === 0x09 || b === 0x0d
+/** By vocabulary, then by how much of a `</think>` the thought's end holds (see closesWithText). */
+const closingRefused = new WeakMap<object, Array<Array<number>>>()
+
+/**
+ * The tokens that, after a thought whose end holds the first `held` bytes of
+ * a `</think>` written as text, would close it and go on with more than
+ * whitespace: answer text in the token that ends the thought (LFM3's `>.`
+ * after `</think`). Read once per vocabulary (`key`) and `held`.
+ */
+export function closesWithText(key: object, size: number, bytesOf: (id: number) => Uint8Array | undefined, held: number): Array<number> {
+  let known = closingRefused.get(key)
+  if (!known) closingRefused.set(key, (known = []))
+  const found = known[held]
+  if (found) return found
+  const refused: Array<number> = []
+  for (let id = 0; id < size; id++) {
+    const b = bytesOf(id)
+    // (The close ends inside the token, at its `>`: a token without one can't.)
+    if (!b?.includes(0x3e)) continue
+    // The held start of the close, then the token: where the close ends, if it does.
+    const all = new Uint8Array(held + b.length)
+    all.set(CLOSE_BYTES.subarray(0, held))
+    all.set(b, held)
+    const close = indexOfBytes(all, CLOSE_BYTES)
+    if (close >= 0 && !all.subarray(close + CLOSE_BYTES.length).every(blank)) refused.push(id)
+  }
+  return (known[held] = refused)
+}
+
 function partialBytes(bytes: Uint8Array, needle: Uint8Array) {
   for (let n = Math.min(needle.length - 1, bytes.length); n > 0; n--) {
     let match = true

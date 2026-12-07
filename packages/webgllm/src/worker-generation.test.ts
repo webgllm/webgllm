@@ -41,7 +41,7 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
   import { CodedError } from './worker-errors.js';
   import { createSampler, draw, drawAt, logprobsOf, verify, verifyAt } from './sampler.js';
   import { DraftPolicy, draftTimes, lookupDraft } from './draft.js';
-  import { createThinkingSplitter, createThinkingTracker, THINK_OPEN } from './reply.js';
+  import { closesWithText, createThinkingSplitter, createThinkingTracker, THINK_OPEN } from './reply.js';
   const MAX_CHUNKS = 64, TUNING = { draftMatch: 2, draftStart: 4, guessDrafts: 0 };
   const DRAFTS = 7, GUESS_MIN_HITS = 0.6, GUESS_WINDOW = 16;
   // (Text prompts: the image steps pass the prompt through; image-input.test.ts covers them.)
@@ -68,7 +68,7 @@ const { makeGenerate } = await import(pathToFileURL(outfile).href)
 const EOS = 1, THINK = 3, THINK_END = 4, TOOL_CALL = 5, TOOL_CALL_END = 6
 const TEXT: Record<number, string> = { [THINK]: "<think>", [THINK_END]: "</think>", [TOOL_CALL]: "<tool_call>", [TOOL_CALL_END]: "</tool_call>" }
 const words = ["Hello", " world", ".", " STOP", " more", "{", "\"city\"", ":", "\"Oslo\"", "}", " hm", "\n\n", "a", "b", "c", "d", "<thi", "nk>", "</thi",
-  "\n<function=get_weather>\n", "<parameter=city>\n", "Oslo", "\n</parameter>\n", "</function>\n"]
+  "\n<function=get_weather>\n", "<parameter=city>\n", "Oslo", "\n</parameter>\n", "</function>\n", "nk>{"]
 words.forEach((w, i) => { TEXT[10 + i] = w })
 const id = (w: string) => 10 + words.indexOf(w)
 
@@ -373,6 +373,40 @@ test("required with a thinking budget: a drafted token that spends the budget is
   }
   assert.equal(texts[0], "<think>abcd</thi hm\n\n</think>" + callText)
   assert.equal(texts[1], texts[0], "the same reply with drafts")
+})
+
+test("a structured answer starts where a close written as text ends the thought, with a thinking budget or without", async () => {
+  const schema = { type: "object", properties: { city: { type: "string" } }, required: ["city"] }
+  for (const thinkingBudgetTokens of [undefined, 3])
+    for (const speculative of [false, true]) {
+      const j = jsonConstraint(id("}"))
+      const s = scripted([id("a"), id("</thi"), id("nk>"), ...json], { constraint: () => j.constraint, prompt: [2, 20, THINK] })
+      await s.generate(request({ outputSchema: schema, thinking: true, thinkingBudgetTokens, speculative }))
+      const label = `budget ${thinkingBudgetTokens}, speculative ${speculative}`
+      assert.equal(text(s.messages), "<think>a</thi" + "nk>" + "{\"city\":\"Oslo\"}", label)
+      // The answer's tokens (and the end), and only those, went through its grammar.
+      assert.deepEqual(j.accepted, [...json, EOS], label)
+      assert.equal(done(s.messages).finishReason, "stop", label)
+    }
+})
+
+test("a structured answer's reasoning can't close as text with answer text in the same token, drafted or not", async () => {
+  const schema = { type: "object", properties: { city: { type: "string" } }, required: ["city"] }
+  // After "</thi", "nk>{" would close the thought and write "{" past the schema: refused; "nk>" isn't.
+  const j = jsonConstraint(id("}"))
+  const s = scripted([id("a"), id("</thi"), id("nk>"), ...json], { constraint: () => j.constraint, prompt: [2, 20, THINK] })
+  await s.generate(request({ outputSchema: schema, thinking: true }))
+  assert.ok(!allows(s.stepMasks[2]!, id("nk>{")) && allows(s.stepMasks[2]!, id("nk>")))
+  assert.ok(allows(s.stepMasks[1]!, id("nk>{")), "only after the close's start")
+  // The prompt holds "a b c d </thi nk>{", so a thought of "a b c d" drafts "</thi nk>{ …"; the model would rather write "nk>{".
+  const prompt = [2, 20, id("a"), id("b"), id("c"), id("d"), id("</thi"), id("nk>{"), id("Hello"), 2, 20, THINK]
+  const ranked = [[id("a")], [id("b")], [id("c")], [id("d")], [id("</thi")], [id("nk>{"), id("nk>")], ...json.map((t) => [t])]
+  for (const speculative of [false, true]) {
+    const k = jsonConstraint(id("}"))
+    const d = scripted([], { ranked, drafting: true, prompt, constraint: () => k.constraint })
+    await d.generate(request({ outputSchema: schema, thinking: true, speculative }))
+    assert.equal(text(d.messages), "<think>abcd</thi" + "nk>" + "{\"city\":\"Oslo\"}", `speculative: ${speculative}`)
+  }
 })
 
 test("an output schema with a required or named call is refused", async () => {
