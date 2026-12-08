@@ -226,110 +226,6 @@ function parsePythonic(body: string, block = false) {
   }
 }
 
-/**
- * How a JSON call block's text reads, to the first `</tool_call>` outside
- * its strings (or the reply's end): true where it's one JSON value, or the
- * start of one (cut anywhere, a field's comma included, or inside a string,
- * which may quote anything), with whitespace around it (and after a whole
- * value, the start of a `</tool_call>`). Otherwise `after`: where reading
- * went wrong (the start of the string it went wrong in, for a bad escape).
- * The block ends at the first `</tool_call>` outside strings from there, so
- * no tag a string quotes ever ends it: a string the model left open reads
- * the same as one that quotes tool markup, and its block is dropped rather
- * than read for calls it may only quote.
- *
- * Strings are read for their quotes and escapes only: a raw control
- * character doesn't matter here.
- */
-function readJsonBlock(text: string): true | { after: number } {
-  const END = Symbol()
-  const BAD = Symbol()
-  let i = 0
-  /** Where the string being read starts (-1 outside one). */
-  let inString = -1
-  const space = () => {
-    while (i < text.length && /\s/.test(text[i] as string)) i++
-    if (i >= text.length) throw END
-  }
-  const word = (w: string) => {
-    for (const c of w) {
-      if (i >= text.length) throw END
-      if (text[i++] !== c) throw BAD
-    }
-  }
-  const string = () => {
-    inString = i
-    i++
-    for (;;) {
-      if (i >= text.length) throw END
-      const c = text[i++]
-      if (c === '"') {
-        inString = -1
-        return
-      }
-      if (c !== "\\") continue
-      if (i >= text.length) throw END
-      const e = text[i++] as string
-      if (e === "u") {
-        for (let k = 0; k < 4; k++) {
-          if (i >= text.length) throw END
-          if (!/[0-9a-fA-F]/.test(text[i++] as string)) throw BAD
-        }
-      } else if (!'"\\/bfnrt'.includes(e)) throw BAD
-    }
-  }
-  const value = (): void => {
-    space()
-    const c = text[i] as string
-    if (c === "{" || c === "[") {
-      const close = c === "{" ? "}" : "]"
-      i++
-      space()
-      if (text[i] === close) {
-        i++
-        return
-      }
-      for (;;) {
-        if (close === "}") {
-          space()
-          if (text[i] !== '"') throw BAD
-          string()
-          space()
-          if (text[i++] !== ":") throw BAD
-        }
-        value()
-        space()
-        const next = text[i++]
-        if (next === close) return
-        if (next !== ",") throw BAD
-      }
-    }
-    if (c === '"') return string()
-    if (c === "t") return word("true")
-    if (c === "f") return word("false")
-    if (c === "n") return word("null")
-    const number = /-?\d*(?:\.\d*)?(?:[eE][+-]?\d*)?/y
-    number.lastIndex = i
-    number.exec(text)
-    if (number.lastIndex === i || !/\d/.test(text.slice(i, number.lastIndex))) {
-      if (number.lastIndex === text.length) throw END
-      throw BAD
-    }
-    i = number.lastIndex
-  }
-  let stop: symbol
-  try {
-    value()
-    // After it: whitespace, and the start of the block's `</tool_call>` the reply was cut in.
-    if ("</tool_call>".startsWith(text.slice(i).trimStart())) return true
-    stop = BAD
-  } catch (thrown) {
-    stop = thrown as symbol
-  }
-  // The reply ended in it (a string it ends in may hold anything): the block is open, and nothing it quotes is a call.
-  if (stop === END) return true
-  return { after: inString >= 0 ? inString : i }
-}
 
 /** Where a JSON call block's `</tool_call>` starts: the first outside its strings, or -1 where the text ends first. */
 function jsonBlockEnd(text: string, from: number) {
@@ -478,18 +374,12 @@ export function parseToolCalls(text: string, cut = false, tools: ReadonlyArray<C
       pos = xml.end
       continue
     }
-    // A JSON call ends at the first `</tool_call>` outside its strings (or with the reply, where
-    // none is), as long as its text up to there can start JSON: a tag its finished strings quote
-    // never ends it, wherever the reply was cut.
+    // A JSON call ends at the first `</tool_call>` outside its strings, or with the reply where none
+    // is: no tag a string quotes ever ends it. A string the model left open reads the same as one
+    // that quotes tool markup, so what follows it is read as that string, and dropped with its block.
     JSON_BLOCK.lastIndex = from
     const json = JSON_BLOCK.test(text)
-    const plain = text.indexOf("</tool_call>", from)
-    let close = plain
-    if (json) {
-      const quoted = jsonBlockEnd(text, from)
-      const read = readJsonBlock(quoted >= 0 ? text.slice(from, quoted) : text.slice(from))
-      close = read === true ? quoted : jsonBlockEnd(text, from + read.after)
-    }
+    const close = json ? jsonBlockEnd(text, from) : text.indexOf("</tool_call>", from)
     const open = close < 0
     pos = open ? text.length : close + "</tool_call>".length
     if (open && cut) continue

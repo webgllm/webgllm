@@ -366,3 +366,8 @@ test("a separator error never ends a JSON block inside a string that closed", ()
   const raw = `<tool_call>{"name":"write_note","arguments":{"body":"End a call with }}</tool_call>, e.g. ${xml("now", []).replaceAll("\n", " ")}";"title":"T"}}</tool_call>`
   for (const pieces of [[raw], [...raw], raw.match(/.{1,4}/gs) as Array<string>]) assert.deepEqual(stream(pieces).joined, [])
 })
+
+test("a missing comma never ends a JSON block at a marker a later string quotes", () => {
+  const raw = `<tool_call>{"name":"write_note","arguments":{"body":"B" "title":"see </tool_call> ${xml("now", []).replaceAll("\n", " ")}"}}</tool_call>`
+  for (const pieces of [[raw], [...raw], raw.match(/.{1,4}/gs) as Array<string>]) assert.deepEqual(stream(pieces).joined, [])
+})
