@@ -236,7 +236,8 @@ function parsePythonic(body: string, block = false) {
  * - `inside`: a string was left open (where it starts): it read on through
  *   its block's end, so its text before its first `</tool_call>` ends with
  *   the closers of the brackets open where it starts. The block ends at that
- *   `</tool_call>`. Checked too for a string the reply ends in.
+ *   `</tool_call>`. Not for a string the reply ends in: what it quotes may
+ *   be anything (a note documenting tool markup), so the block stays open.
  * - `after`: anything else, from where reading went wrong (the start of the
  *   string it went wrong in, a bad escape): the block ends at the first
  *   `</tool_call>` outside strings from there, so no string's quoted tags
@@ -344,7 +345,8 @@ function readJsonBlock(text: string): true | { inside: number } | { after: numbe
     stop = thrown as symbol
   }
   const read = last as { start: number; end: number; closers: string } | null
-  if (stop === END) return read && read.end < 0 && leftOpen(read) ? { inside: read.start } : true
+  // The reply ended in it (a string it ends in may hold anything): the block is open, and nothing it quotes is a call.
+  if (stop === END) return true
   if (read && read.end < 0) return { after: read.start }
   if (read && leftOpen(read)) return { inside: read.start }
   return { after: i }
