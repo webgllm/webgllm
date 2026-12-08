@@ -1,3 +1,31 @@
+## 0.3.18 (2026-12-08)
+
+### 🚀 Features
+
+- stream tool calls' arguments as they're written ([89096d5](https://github.com/webgllm/webgllm/commit/89096d5))
+
+### 🩹 Fixes
+
+- a JSON call block ends at its first </tool_call> outside strings, nothing else ([fd6ecf4](https://github.com/webgllm/webgllm/commit/fd6ecf4))
+- JSON block recovery never resumes inside a string that closed ([f56d6ba](https://github.com/webgllm/webgllm/commit/f56d6ba))
+- a JSON string the reply ends in leaves its block open ([0342ef9](https://github.com/webgllm/webgllm/commit/0342ef9))
+- JSON block recovery keeps quote state and finds strings left open by their closers ([cfa3e56](https://github.com/webgllm/webgllm/commit/cfa3e56))
+- a broken JSON call block resumes from its error unless a string was left open ([fd4d7fa](https://github.com/webgllm/webgllm/commit/fd4d7fa))
+- recovering a broken JSON call block keeps its finished strings closed ([42fa111](https://github.com/webgllm/webgllm/commit/42fa111))
+- a JSON call block ends where its text can still start JSON ([5d6fcd8](https://github.com/webgllm/webgllm/commit/5d6fcd8))
+- tags in a JSON call's finished strings never end its block ([c36c906](https://github.com/webgllm/webgllm/commit/c36c906))
+- a whole JSON call the reply ends in stays one open block ([9843230](https://github.com/webgllm/webgllm/commit/9843230))
+- a JSON call block with a string left open ends at its first </tool_call> ([df2ebe4](https://github.com/webgllm/webgllm/commit/df2ebe4))
+- a JSON call block ends at its first </tool_call> outside strings ([74ee541](https://github.com/webgllm/webgllm/commit/74ee541))
+- a JSON call block ends after its object; a bare LFM2 value ends at the end marker ([3ca9ace](https://github.com/webgllm/webgllm/commit/3ca9ace))
+- a call block opening with { is JSON; an LFM2 call without its ) ends at the end marker ([754a5e1](https://github.com/webgllm/webgllm/commit/754a5e1))
+- LFM2 blocks end at their end marker outside values; arguments keep their written order ([a3c0e07](https://github.com/webgllm/webgllm/commit/a3c0e07))
+- the reply's end reads tool calls as they streamed ([310bb23](https://github.com/webgllm/webgllm/commit/310bb23))
+
+### ❤️ Thank You
+
+- daveycodez
+
 ## 0.3.17 (2026-12-07)
 
 ### 🩹 Fixes
