@@ -13,7 +13,7 @@ import {
   toChatMessages,
   usageOf
 } from "./chat-completions.js"
-import type { ReplyDelta } from "./chat-completions.js"
+import type { StreamDelta } from "./chat-completions.js"
 import { WebGLLMError } from "./errors.js"
 import type { ChatCompletionCreateParams } from "./openai.js"
 import type { RunTimings } from "./protocol.js"
@@ -312,10 +312,10 @@ const ids = () => {
 
 function readAll(pieces: Array<string>, options: Parameters<typeof createReplyReader>[0], last: Parameters<ReturnType<typeof createReplyReader>["finish"]>[0] = end) {
   const reader = createReplyReader({ newId: ids(), ...options })
-  const deltas: Array<ReplyDelta> = pieces.flatMap((p) => reader.push(p))
+  const deltas: Array<StreamDelta> = pieces.flatMap((p) => reader.push(p))
   const done = reader.finish(last)
   // Unrepaired markup shows as text (repair is tested apart: planRepairs).
-  const all = [...deltas, ...done.deltas, ...(done.malformed !== undefined ? [{ content: done.malformed }] : [])]
+  const all: Array<StreamDelta> = [...deltas, ...done.deltas, ...(done.malformed !== undefined ? [{ content: done.malformed }] : [])]
   const toolCalls = reader.toolCalls(done.calls)
   return {
     streamed: deltas,
@@ -401,10 +401,10 @@ test("chunks: role on the first, tool calls indexed, finish then usage", () => {
   assert.deepEqual(first.choices[0]?.delta, { role: "assistant", content: "Hi" })
   assert.equal(first.object, "chat.completion.chunk")
   assert.deepEqual(w.delta({ reasoning_content: "x" }).choices[0]?.delta, { reasoning_content: "x" })
-  const calls = w.toolCalls([
-    { id: "a", type: "function", function: { name: "f", arguments: "{}" } },
-    { id: "b", type: "function", function: { name: "g", arguments: "{}" } }
-  ])
+  const calls = [
+    { index: 0, id: "a", type: "function" as const, function: { name: "f", arguments: "{}" } },
+    { index: 1, id: "b", type: "function" as const, function: { name: "g", arguments: "{}" } }
+  ].map((call) => w.delta({ tool_call: call }))
   assert.deepEqual(calls.map((c) => c.choices[0]?.delta.tool_calls?.[0]?.index), [0, 1])
   const finish = w.finish("tool_calls")
   assert.equal(finish.choices[0]?.finish_reason, "tool_calls")

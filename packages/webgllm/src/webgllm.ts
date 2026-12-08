@@ -451,7 +451,7 @@ class Completions {
         contextLength: this.llm.contextLength,
         onToken: (text, scored) => {
           if (scored) logprobs.push(...scored)
-          for (const d of reader.push(text)) deltas.push(d)
+          for (const d of reader.push(text)) if (!("tool_call" in d)) deltas.push(d)
         },
         ...(options.onProgress && { onProgress: options.onProgress }),
         ...(options.signal && { signal: options.signal })
@@ -522,7 +522,7 @@ class Completions {
    * once; chunks wait for the reader. Leaving the loop early stops it.
    */
   private stream(plan: CompletionPlan, meta: { id: string; created: number; model: string }, options: RequestOptions, end: () => void): AsyncIterable<ChatCompletionChunk> {
-    const reader = readerFor(plan)
+    const reader = readerFor(plan, true)
     const writer = createChunkWriter(meta, plan.logprobs)
     return streamChunks<ChatCompletionChunk>(options.signal, end, async (emit, signal) => {
       const ended = await this.pool.generate(plan.model, plan.generate, {
@@ -540,7 +540,7 @@ class Completions {
       const settled = await this.settleToolCalls(plan, last, signal)
       emit(...settled.deltas.map((d) => writer.delta(d)))
       const toolCalls = reader.toolCalls(settled.calls)
-      emit(...writer.toolCalls(toolCalls))
+      emit(...reader.unsent(toolCalls).map((call) => writer.delta({ tool_call: call })))
       const timings = timingsOf(ended.stats)
       emit(writer.finish(finishReasonOf(settled.calls, settled.finishReason), plan.includeUsage ? undefined : timings))
       if (plan.includeUsage) emit(writer.usage(usageOf(ended.stats, settled.repairs), timings))
@@ -699,12 +699,14 @@ class TextCompletions {
   }
 }
 
-const readerFor = (plan: CompletionPlan) =>
+/** A plan's reply reader. Streamed, its calls go out as they're written, unless they may be repaired (one may then take another's place). */
+const readerFor = (plan: CompletionPlan, stream = false) =>
   createReplyReader({
     format: modelMeta(plan.model).toolFormat ?? "lfm3",
     parseTools: plan.parseTools,
     parallelToolCalls: plan.parallelToolCalls,
-    tools: plan.generate.tools
+    tools: plan.generate.tools,
+    streamToolCalls: stream && !plan.repairToolCalls
   })
 
 class Models {

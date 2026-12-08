@@ -76,7 +76,7 @@ function pythonToJson(text: string) {
 }
 
 /** A bare Python value: a number, True, None, a list… or else the text. */
-function parseValue(raw: string): unknown {
+export function parseValue(raw: string): unknown {
   const s = raw.trim()
   if (s === "True" || s === "true") return true
   if (s === "False" || s === "false") return false
@@ -93,7 +93,7 @@ function parseValue(raw: string): unknown {
 }
 
 /** An LFM3 XML parameter's value: JSON if it parses, else the text as it is. */
-function parseXmlValue(raw: string): unknown {
+export function parseXmlValue(raw: string): unknown {
   try {
     return JSON.parse(raw)
   } catch {
@@ -304,6 +304,10 @@ export function createToolCallSplitter(markers: Array<string> = MARKERS) {
       const rest = held
       held = ""
       return { text: rest, markup }
+    },
+    /** The tool-call markup so far, from its first marker (null before one). */
+    get markup() {
+      return markup
     }
   }
 }

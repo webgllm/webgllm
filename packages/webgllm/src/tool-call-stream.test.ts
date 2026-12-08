@@ -1,0 +1,134 @@
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import { createReplyReader } from "./chat-completions.js"
+import type { StreamDelta } from "./chat-completions.js"
+import type { ChatCompletionChunkToolCall } from "./openai.js"
+import type { FinishReason } from "./protocol.js"
+import type { ChatTool } from "./tokenizer.js"
+
+const tools: Array<ChatTool> = [
+  {
+    type: "function",
+    function: {
+      name: "write_note",
+      parameters: {
+        type: "object",
+        properties: { title: { type: "string" }, body: { type: "string" }, count: { type: "integer" }, tags: { type: "array", items: { type: "string" } } }
+      }
+    }
+  },
+  { type: "function", function: { name: "now", parameters: { type: "object", properties: {} } } }
+]
+
+const ids = () => {
+  let n = 0
+  return () => `call_${n++}`
+}
+
+/**
+ * Reads `raw` in `pieces` as a stream does: what went out as the calls were
+ * written, what the end sends, and the calls the end reads (streamed and not).
+ */
+function stream(pieces: Array<string>, options: { format?: "lfm2" | "lfm3"; parallel?: boolean; finish?: FinishReason } = {}) {
+  const read = (streamToolCalls: boolean) => {
+    const reader = createReplyReader({ newId: ids(), parseTools: true, tools, streamToolCalls, format: options.format ?? "lfm3", ...(options.parallel === false && { parallelToolCalls: false }) })
+    const deltas: Array<StreamDelta> = pieces.flatMap((p) => reader.push(p))
+    const done = reader.finish({ finishReason: options.finish ?? "stop" })
+    const toolCalls = reader.toolCalls(done.calls)
+    return { deltas, done, toolCalls, unsent: reader.unsent(toolCalls) }
+  }
+  const streamed = read(true)
+  const whole = read(false)
+  const live = streamed.deltas.flatMap((d) => ("tool_call" in d ? [d.tool_call] : []))
+  // An OpenAI client's view: pieces joined by index.
+  const joined: Array<{ id?: string; name?: string; arguments: string }> = []
+  for (const piece of [...live, ...streamed.unsent] as Array<ChatCompletionChunkToolCall>) {
+    const call = (joined[piece.index] ??= { arguments: "" })
+    if (piece.id) call.id = piece.id
+    if (piece.function.name) call.name = piece.function.name
+    call.arguments += piece.function.arguments ?? ""
+  }
+  return { live, joined, toolCalls: streamed.toolCalls, whole: whole.toolCalls, content: streamed.deltas.flatMap((d) => ("content" in d ? [d.content] : [])).join("") }
+}
+
+/** Every way to split `raw` in two, and one character at a time. */
+const splits = (raw: string) => [[...raw], ...Array.from({ length: raw.length - 1 }, (_, i) => [raw.slice(0, i + 1), raw.slice(i + 1)])]
+
+/** What a client joins is the calls the end reads, as the reader reads them without streaming. */
+function assertSame(raw: string, options: Parameters<typeof stream>[1] = {}) {
+  for (const pieces of splits(raw)) {
+    const r = stream(pieces, options)
+    assert.deepEqual(r.joined, r.toolCalls.map((c) => ({ id: c.id, name: c.function.name, arguments: c.function.arguments })), JSON.stringify(pieces))
+    assert.deepEqual(r.toolCalls.map((c) => c.function), r.whole.map((c) => c.function), JSON.stringify(pieces))
+  }
+}
+
+const xml = (name: string, params: Array<[string, string]>) =>
+  `<tool_call>\n<function=${name}>\n${params.map(([k, v]) => `<parameter=${k}>\n${v}\n</parameter>\n`).join("")}</function>\n</tool_call>`
+
+test("an XML call's string values go out as they're written, other values once whole", () => {
+  const raw = `Noting.${xml("write_note", [["title", 'Say "hi" </b> \\ {x}'], ["count", "3"], ["tags", '["a", "b"]'], ["body", "line one\nline two\n"]])}`
+  const r = stream([...raw])
+  assert.equal(r.content, "Noting.")
+  assert.deepEqual(r.live[0], { index: 0, id: "call_0", type: "function", function: { name: "write_note", arguments: "{" } })
+  // The title arrives in many pieces, before the call ends.
+  assert.ok(r.live.filter((p) => p.function.arguments && !p.id).length > 10)
+  assert.equal(r.live.map((p) => p.function.arguments).join(""), '{"title":"Say \\"hi\\" </b> \\\\ {x}","count":3,"tags":["a","b"],"body":"line one\\nline two\\n"}')
+  assertSame(raw)
+})
+
+test("several XML calls each go out; with parallel calls off only the first", () => {
+  const raw = xml("write_note", [["title", "One"]]) + "\n" + xml("now", []) + "\n" + xml("write_note", [["title", "Two"], ["count", "2"]])
+  const r = stream([...raw])
+  assert.deepEqual(r.joined.map((c) => [c.id, c.name, c.arguments]), [["call_0", "write_note", '{"title":"One"}'], ["call_1", "now", "{}"], ["call_2", "write_note", '{"title":"Two","count":2}']])
+  assertSame(raw)
+  const one = stream([...raw], { parallel: false })
+  assert.deepEqual(one.joined.map((c) => c.arguments), ['{"title":"One"}'])
+  assertSame(raw, { parallel: false })
+})
+
+test("an XML call cut off by the token limit goes out as far as it was written, as the end reads it", () => {
+  const raw = xml("write_note", [["title", "Draft"], ["body", "It was a dark and storm"]]).split("storm")[0] + "storm"
+  const r = stream([...raw], { finish: "length" })
+  assert.equal(r.joined[0]?.arguments, '{"title":"Draft","body":"It was a dark and storm')
+  assertSame(raw, { finish: "length" })
+  // Cut inside a value that isn't a string: it goes out at the end, as the end reads it.
+  assertSame(xml("write_note", [["title", "x"], ["count", "12"]]).split("12")[0] + "1", { finish: "length" })
+})
+
+test("emoji and escapes split across pieces escape as the whole value does", () => {
+  assertSame(xml("write_note", [["title", "Party 🎉 time\ttab"]]))
+  assertSame(`<|tool_call_start|>[write_note(title="Party \\ud83c\\udf89 \\"q\\" it's", count=2)]<|tool_call_end|>`, { format: "lfm2" })
+})
+
+test("an LFM2 call's quoted values go out as they're written", () => {
+  const raw = `<|tool_call_start|>[write_note(title="Don't, \\"stop\\")", count=3, body='a "quote", b=1'), now()]<|tool_call_end|>`
+  const r = stream([...raw], { format: "lfm2" })
+  assert.ok(r.live.filter((p) => p.function.arguments && !p.id).length > 10)
+  assert.deepEqual(r.joined.map((c) => [c.name, c.arguments]), [["write_note", '{"title":"Don\'t, \\"stop\\")","count":3,"body":"a \\"quote\\", b=1"}'], ["now", "{}"]])
+  assertSame(raw, { format: "lfm2" })
+  assertSame(raw, { format: "lfm2", parallel: false })
+})
+
+test("an LFM2 list or dict value goes out with the reply's end", () => {
+  const raw = `<|tool_call_start|>[write_note(title="Tags", tags=['a', "b"]), now()]<|tool_call_end|>`
+  const r = stream([...raw], { format: "lfm2" })
+  // The title streamed; the list and the next call wait for the end.
+  assert.equal(r.live.map((p) => p.function.arguments).join(""), '{"title":"Tags"')
+  assert.deepEqual(r.joined.map((c) => c.arguments), ['{"title":"Tags","tags":["a","b"]}', "{}"])
+  assertSame(raw, { format: "lfm2" })
+})
+
+test("an LFM2 call cut off by the token limit stays as far as it went out", () => {
+  const raw = `<|tool_call_start|>[write_note(title="Half a tit`
+  const r = stream([...raw], { format: "lfm2", finish: "length" })
+  assert.deepEqual(r.toolCalls.map((c) => c.function), [{ name: "write_note", arguments: '{"title":"Half a tit' }])
+  assert.deepEqual(r.joined.map((c) => c.arguments), ['{"title":"Half a tit'])
+})
+
+test("a call block that isn't XML or Python style isn't streamed", () => {
+  const raw = '<tool_call>{"name": "write_note", "arguments": {"title": "J"}}</tool_call>'
+  const r = stream([...raw])
+  assert.deepEqual(r.live, [])
+  assert.deepEqual(r.joined.map((c) => [c.name, c.arguments]), [["write_note", '{"title":"J"}']])
+})
