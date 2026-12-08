@@ -204,7 +204,9 @@ function parsePythonic(body: string, block = false) {
         }
         set(key[1], parseValue(body.slice(i, end + 1)))
       } else {
-        const rest = /^[^,)]*/.exec(body.slice(i))?.[0] ?? ""
+        let rest = /^[^,)]*/.exec(body.slice(i))?.[0] ?? ""
+        // In a block, a bare value ends at the block's end marker.
+        if (block && rest.includes(PY_END)) rest = rest.slice(0, rest.indexOf(PY_END))
         end = i + rest.length - 1
         set(key[1], parseValue(rest))
       }
@@ -222,6 +224,20 @@ function parsePythonic(body: string, block = false) {
     if (close < 0) return { calls, end: -1 }
     callStart.lastIndex = close + 1
   }
+}
+
+/** Past the end of the JSON object or array opened at `start`, strings skipped, or -1 where the text ends first. */
+function jsonEnd(text: string, start: number) {
+  let depth = 0
+  for (let i = start; i < text.length; i++) {
+    const c = text[i]
+    if (c === '"') {
+      for (i++; i < text.length && text[i] !== '"'; i++) if (text[i] === "\\") i++
+      if (i >= text.length) return -1
+    } else if (c === "{" || c === "[") depth++
+    else if ((c === "}" || c === "]") && --depth === 0) return i + 1
+  }
+  return -1
 }
 
 /** Where in `text`, from `from`, the first of `needles` starts. */
@@ -359,7 +375,10 @@ export function parseToolCalls(text: string, cut = false, tools: ReadonlyArray<C
       pos = xml.end
       continue
     }
-    const close = text.indexOf("</tool_call>", from)
+    // A JSON call ends after its object: a `</tool_call>` its strings hold isn't the block's.
+    JSON_BLOCK.lastIndex = from
+    const object = JSON_BLOCK.test(text) ? jsonEnd(text, JSON_BLOCK.lastIndex - 1) : from
+    const close = object < 0 ? -1 : text.indexOf("</tool_call>", object)
     const open = close < 0
     pos = open ? text.length : close + "</tool_call>".length
     if (open && cut) continue

@@ -272,8 +272,11 @@ export function createToolCallStreamer(options: {
           state = { at: "done" }
           return false
         }
-        const bare = /^[^,)]*/.exec(m.slice(at))?.[0] ?? ""
-        if (at + bare.length >= m.length) return false
+        let bare = /^[^,)]*/.exec(m.slice(at))?.[0] ?? ""
+        // A bare value ends at a comma, the call's `)` or the block's end marker (see parseToolCalls).
+        const marker = bare.indexOf(PY_END)
+        if (marker >= 0) bare = bare.slice(0, marker)
+        else if (at + bare.length >= m.length) return false
         send(`${comma()}${JSON.stringify(key[1])}:${JSON.stringify(parseValue(bare))}`)
         pos = at + bare.length
         state = { at: "between" }

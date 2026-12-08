@@ -208,3 +208,20 @@ test("an LFM2 call left without its ) ends at its block's end marker", () => {
   for (const pieces of [[raw], [...raw], raw.match(/.{1,4}/gs) as Array<string>])
     assert.deepEqual(stream(pieces, { format: "lfm2" }).joined.map((c) => [c.name, c.arguments]), [["write_note", '{"body":"A"}'], ["now", "{}"]])
 })
+
+test("a JSON call block ends after its object, whatever its strings hold", () => {
+  const raw = '<tool_call>{"name":"write_note","arguments":{"body":"document now() and </tool_call>"}}</tool_call>'
+  assertSame(raw)
+  assert.deepEqual(stream([...raw]).joined.map((c) => [c.name, c.arguments]), [["write_note", '{"body":"document now() and </tool_call>"}']])
+})
+
+test("a bare LFM2 value ends at its block's end marker", () => {
+  const raw = "<|tool_call_start|>[write_note(count=2]<|tool_call_end|><|tool_call_start|>[now()]<|tool_call_end|>"
+  const bare = "<|tool_call_start|>[write_note(count=2<|tool_call_end|><|tool_call_start|>[now()]<|tool_call_end|>"
+  for (const text of [raw, bare]) {
+    assertSame(text, { format: "lfm2" })
+    for (const pieces of [[text], [...text], text.match(/.{1,4}/gs) as Array<string>])
+      assert.deepEqual(stream(pieces, { format: "lfm2" }).joined.map((c) => c.name), ["write_note", "now"])
+  }
+  assert.deepEqual(stream([bare], { format: "lfm2" }).joined.map((c) => c.arguments), ['{"count":2}', "{}"])
+})
