@@ -288,13 +288,17 @@ test("every cutoff of the malformed JSON blocks streams the calls the end reads,
     `<tool_call>{"name":"write_note","arguments":{"body":"first note}}</tool_call>${second}`,
     `<tool_call>{"name":"now","arguments":{}</tool_call>${second}`,
     `<tool_call>{"name":"write_note","arguments":{"body":"a </tool_call> b"}}</tool_call>${second}`,
-    `<tool_call>{"name":"write_note","arguments":{"body":"x </tool_call> <tool_call> <function=now> </function>"}} oops</tool_call>${second}`
+    `<tool_call>{"name":"write_note","arguments":{"body":"x </tool_call> <tool_call> <function=now> </function>"}} oops</tool_call>${second}`,
+    `<tool_call>{"name":"write_note","arguments":{"body":"x </tool_call> <tool_call> <function=now> </function> </tool_call>";"title":"T"}}</tool_call>${second}`,
+    `<tool_call>{"name":"write_note","arguments":{"body":"x </tool_call> <tool_call> <function=now> </function> </tool_call>";"title":"y </tool_call> <tool_call> <function=now> </function> </tool_call>"}}</tool_call>${second}`
   ])
     for (let cut = 1; cut <= whole.length; cut++)
       for (const finish of ["length", "stop"] as const) {
         const r = stream([...whole.slice(0, cut)], { finish })
         assert.deepEqual(r.joined, r.toolCalls.map((c) => ({ id: c.id, name: c.function.name, arguments: c.function.arguments })))
         assert.ok(r.joined.every((c) => c.name === "write_note"), `${finish} …${whole.slice(cut - 16, cut)}`)
+        // Whole, the genuine second call is read.
+        if (cut === whole.length) assert.equal(r.joined.at(-1)?.arguments, '{"body":"say now()"}', whole)
       }
 })
 
