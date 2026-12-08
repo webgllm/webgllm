@@ -290,6 +290,7 @@ test("every cutoff of the malformed JSON blocks streams the calls the end reads,
     `<tool_call>{"name":"write_note","arguments":{"body":"a </tool_call> b"}}</tool_call>${second}`,
     `<tool_call>{"name":"write_note","arguments":{"body":"x </tool_call> <tool_call> <function=now> </function>"}} oops</tool_call>${second}`,
     `<tool_call>{"name":"write_note","arguments":{"body":"x </tool_call> <tool_call> <function=now> </function> </tool_call>";"title":"T"}}</tool_call>${second}`,
+    `<tool_call>{"name":"write_note","arguments":{"body":"bad \\q </tool_call> <tool_call> <function=now> </function> </tool_call>"}}</tool_call>${second}`,
     `<tool_call>{"name":"write_note","arguments":{"body":"x </tool_call> <tool_call> <function=now> </function> </tool_call>";"title":"y </tool_call> <tool_call> <function=now> </function> </tool_call>"}}</tool_call>${second}`
   ])
     for (let cut = 1; cut <= whole.length; cut++)
@@ -315,4 +316,35 @@ test("a later field left open doesn't free a call quoted in an earlier finished 
       assert.deepEqual(r.joined, r.toolCalls.map((c) => ({ id: c.id, name: c.function.name, arguments: c.function.arguments })))
       assert.ok(r.joined.every((c) => c.name === "write_note"), `${finish} …${raw.slice(cut - 16, cut)}`)
     }
+})
+
+test("a JSON string left open before a call in any format: the call after its block reads", () => {
+  const open = '<tool_call>{"name":"write_note","arguments":{"body":"first note}}</tool_call>'
+  for (const [next, format] of [[xml("now", []), "lfm3"], ["<|tool_call_start|>[now()]<|tool_call_end|>", "lfm2"]] as const) {
+    const raw = open + next
+    assertSame(raw, { format })
+    for (const pieces of [[raw], [...raw], raw.match(/.{1,4}/gs) as Array<string>])
+      assert.deepEqual(stream(pieces, { format }).joined.map((c) => [c.name, c.arguments]), [["now", "{}"]])
+  }
+})
+
+test("a bad escape in a JSON string doesn't free a call quoted after it", () => {
+  const second = '<tool_call>{"name":"write_note","arguments":{"body":"second"}}</tool_call>'
+  const raw = `<tool_call>{"name":"write_note","arguments":{"body":"bad \\q then </tool_call> ${xml("now", []).replaceAll("\n", " ")}"}}</tool_call>${second}`
+  assertSame(raw)
+  for (const pieces of [[raw], [...raw], raw.match(/.{1,4}/gs) as Array<string>])
+    assert.deepEqual(stream(pieces).joined.map((c) => [c.name, c.arguments]), [["write_note", '{"body":"second"}']])
+})
+
+test("every cutoff of a JSON string left open before an XML or LFM2 call streams the calls the end reads", () => {
+  const open = '<tool_call>{"name":"write_note","arguments":{"body":"first note}}</tool_call>'
+  for (const [next, format] of [[xml("now", []), "lfm3"], ["<|tool_call_start|>[now()]<|tool_call_end|>", "lfm2"]] as const) {
+    const whole = open + next
+    for (let cut = 1; cut <= whole.length; cut++)
+      for (const finish of ["length", "stop"] as const) {
+        const r = stream([...whole.slice(0, cut)], { format, finish })
+        assert.deepEqual(r.joined, r.toolCalls.map((c) => ({ id: c.id, name: c.function.name, arguments: c.function.arguments })))
+        assert.ok(r.joined.every((c) => c.name === "now"), `${finish} …${whole.slice(cut - 16, cut)}`)
+      }
+  }
 })

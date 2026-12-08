@@ -227,20 +227,31 @@ function parsePythonic(body: string, block = false) {
 }
 
 /**
- * Whether `text` is one JSON value, or the start of one (cut anywhere, a
- * field's comma included), with whitespace around it (and after a whole
- * value, the start of a `</tool_call>`): true, or else where it went
- * wrong (`at`), and `leftOpen` where the string read last starts if it was
- * left open: one that reads on through a block's end to the next block's
- * first quote, its text ending `</tool_call>…<tool_call>{`. Strings are read for
- * their quotes and escapes only: a raw control character doesn't matter here.
+ * How a JSON call block's text reads, to the first `</tool_call>` outside
+ * its strings (or the reply's end): true where it's one JSON value, or the
+ * start of one (cut anywhere, a field's comma included), with whitespace
+ * around it (and after a whole value, the start of a `</tool_call>`).
+ * Otherwise where the block ends:
+ *
+ * - `inside`: a string was left open (where it starts): it read on through
+ *   its block's end, so its text before its first `</tool_call>` ends with
+ *   the closers of the brackets open where it starts. The block ends at that
+ *   `</tool_call>`. Checked too for a string the reply ends in.
+ * - `after`: anything else, from where reading went wrong (the start of the
+ *   string it went wrong in, a bad escape): the block ends at the first
+ *   `</tool_call>` outside strings from there, so no string's quoted tags
+ *   end it.
+ *
+ * Strings are read for their quotes and escapes only: a raw control
+ * character doesn't matter here.
  */
-function startsJson(text: string): true | { at: number; leftOpen?: number } {
+function readJsonBlock(text: string): true | { inside: number } | { after: number } {
   const END = Symbol()
   const BAD = Symbol()
   let i = 0
-  let lastString = -1
-  let lastStringEnd = -1
+  const open: Array<string> = []
+  /** The string read last: where it starts, where it ends (-1 while it's read), and the closers open at its start. */
+  let last: { start: number; end: number; closers: string } | null = null
   const space = () => {
     while (i < text.length && /\s/.test(text[i] as string)) i++
     if (i >= text.length) throw END
@@ -252,13 +263,13 @@ function startsJson(text: string): true | { at: number; leftOpen?: number } {
     }
   }
   const string = () => {
-    lastString = i
+    last = { start: i, end: -1, closers: [...open].reverse().join("") }
     i++
     for (;;) {
       if (i >= text.length) throw END
       const c = text[i++]
       if (c === '"') {
-        lastStringEnd = i
+        last.end = i
         return
       }
       if (c !== "\\") continue
@@ -277,10 +288,12 @@ function startsJson(text: string): true | { at: number; leftOpen?: number } {
     const c = text[i] as string
     if (c === "{" || c === "[") {
       const close = c === "{" ? "}" : "]"
+      open.push(close)
       i++
       space()
       if (text[i] === close) {
         i++
+        open.pop()
         return
       }
       for (;;) {
@@ -294,7 +307,10 @@ function startsJson(text: string): true | { at: number; leftOpen?: number } {
         value()
         space()
         const next = text[i++]
-        if (next === close) return
+        if (next === close) {
+          open.pop()
+          return
+        }
         if (next !== ",") throw BAD
       }
     }
@@ -311,17 +327,27 @@ function startsJson(text: string): true | { at: number; leftOpen?: number } {
     }
     i = number.lastIndex
   }
+  /** Whether `string` was left open: its text before its first `</tool_call>` ends with the closers open at its start. */
+  const leftOpen = (string: { start: number; end: number; closers: string }) => {
+    const body = text.slice(string.start + 1, string.end < 0 ? text.length : string.end - 1)
+    const marker = body.indexOf("</tool_call>")
+    if (marker < 0 || !string.closers) return false
+    return body.slice(0, marker).replace(/\s+/g, "").endsWith(string.closers)
+  }
+  let stop: symbol
   try {
     value()
     // After it: whitespace, and the start of the block's `</tool_call>` the reply was cut in.
-    // (Something else after a whole value: the block goes on from there.)
     if ("</tool_call>".startsWith(text.slice(i).trimStart())) return true
-  } catch (stop) {
-    if (stop === END) return true
+    stop = BAD
+  } catch (thrown) {
+    stop = thrown as symbol
   }
-  const last = lastStringEnd > lastString ? text.slice(lastString, lastStringEnd) : ""
-  if (/<\/tool_call>[\s\S]*<tool_call>\s*\{\s*"$/.test(last)) return { at: i, leftOpen: lastString }
-  return { at: i }
+  const read = last as { start: number; end: number; closers: string } | null
+  if (stop === END) return read && read.end < 0 && leftOpen(read) ? { inside: read.start } : true
+  if (read && read.end < 0) return { after: read.start }
+  if (read && leftOpen(read)) return { inside: read.start }
+  return { after: i }
 }
 
 /** Where a JSON call block's `</tool_call>` starts: the first outside its strings, or -1 where the text ends first. */
@@ -480,16 +506,10 @@ export function parseToolCalls(text: string, cut = false, tools: ReadonlyArray<C
     let close = plain
     if (json) {
       const quoted = jsonBlockEnd(text, from)
-      const read = startsJson(quoted >= 0 ? text.slice(from, quoted) : text.slice(from))
+      const read = readJsonBlock(quoted >= 0 ? text.slice(from, quoted) : text.slice(from))
       if (read === true) close = quoted
-      else if (read.leftOpen !== undefined) {
-        // A string left open read on to the next block's first quote: the block ends inside it.
-        close = text.indexOf("</tool_call>", from + read.leftOpen)
-      } else {
-        // Anything else: the block ends at the first `</tool_call>` outside strings from the error on
-        // (or with the reply), so no string's quoted tags end it.
-        close = jsonBlockEnd(text, from + read.at)
-      }
+      else if ("inside" in read) close = text.indexOf("</tool_call>", from + read.inside)
+      else close = jsonBlockEnd(text, from + read.after)
     }
     const open = close < 0
     pos = open ? text.length : close + "</tool_call>".length
