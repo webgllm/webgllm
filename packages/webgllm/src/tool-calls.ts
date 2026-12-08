@@ -229,30 +229,24 @@ function parsePythonic(body: string, block = false) {
 /**
  * How a JSON call block's text reads, to the first `</tool_call>` outside
  * its strings (or the reply's end): true where it's one JSON value, or the
- * start of one (cut anywhere, a field's comma included), with whitespace
- * around it (and after a whole value, the start of a `</tool_call>`).
- * Otherwise where the block ends:
- *
- * - `inside`: a string was left open (where it starts): it read on through
- *   its block's end, so its text before its first `</tool_call>` ends with
- *   the closers of the brackets open where it starts. The block ends at that
- *   `</tool_call>`. Not for a string the reply ends in: what it quotes may
- *   be anything (a note documenting tool markup), so the block stays open.
- * - `after`: anything else, from where reading went wrong (the start of the
- *   string it went wrong in, a bad escape): the block ends at the first
- *   `</tool_call>` outside strings from there, so no string's quoted tags
- *   end it.
+ * start of one (cut anywhere, a field's comma included, or inside a string,
+ * which may quote anything), with whitespace around it (and after a whole
+ * value, the start of a `</tool_call>`). Otherwise `after`: where reading
+ * went wrong (the start of the string it went wrong in, for a bad escape).
+ * The block ends at the first `</tool_call>` outside strings from there, so
+ * no tag a string quotes ever ends it: a string the model left open reads
+ * the same as one that quotes tool markup, and its block is dropped rather
+ * than read for calls it may only quote.
  *
  * Strings are read for their quotes and escapes only: a raw control
  * character doesn't matter here.
  */
-function readJsonBlock(text: string): true | { inside: number } | { after: number } {
+function readJsonBlock(text: string): true | { after: number } {
   const END = Symbol()
   const BAD = Symbol()
   let i = 0
-  const open: Array<string> = []
-  /** The string read last: where it starts, where it ends (-1 while it's read), and the closers open at its start. */
-  let last: { start: number; end: number; closers: string } | null = null
+  /** Where the string being read starts (-1 outside one). */
+  let inString = -1
   const space = () => {
     while (i < text.length && /\s/.test(text[i] as string)) i++
     if (i >= text.length) throw END
@@ -264,13 +258,13 @@ function readJsonBlock(text: string): true | { inside: number } | { after: numbe
     }
   }
   const string = () => {
-    last = { start: i, end: -1, closers: [...open].reverse().join("") }
+    inString = i
     i++
     for (;;) {
       if (i >= text.length) throw END
       const c = text[i++]
       if (c === '"') {
-        last.end = i
+        inString = -1
         return
       }
       if (c !== "\\") continue
@@ -289,12 +283,10 @@ function readJsonBlock(text: string): true | { inside: number } | { after: numbe
     const c = text[i] as string
     if (c === "{" || c === "[") {
       const close = c === "{" ? "}" : "]"
-      open.push(close)
       i++
       space()
       if (text[i] === close) {
         i++
-        open.pop()
         return
       }
       for (;;) {
@@ -308,10 +300,7 @@ function readJsonBlock(text: string): true | { inside: number } | { after: numbe
         value()
         space()
         const next = text[i++]
-        if (next === close) {
-          open.pop()
-          return
-        }
+        if (next === close) return
         if (next !== ",") throw BAD
       }
     }
@@ -328,13 +317,6 @@ function readJsonBlock(text: string): true | { inside: number } | { after: numbe
     }
     i = number.lastIndex
   }
-  /** Whether `string` was left open: its text before its first `</tool_call>` ends with the closers open at its start. */
-  const leftOpen = (string: { start: number; end: number; closers: string }) => {
-    const body = text.slice(string.start + 1, string.end < 0 ? text.length : string.end - 1)
-    const marker = body.indexOf("</tool_call>")
-    if (marker < 0 || !string.closers) return false
-    return body.slice(0, marker).replace(/\s+/g, "").endsWith(string.closers)
-  }
   let stop: symbol
   try {
     value()
@@ -344,12 +326,9 @@ function readJsonBlock(text: string): true | { inside: number } | { after: numbe
   } catch (thrown) {
     stop = thrown as symbol
   }
-  const read = last as { start: number; end: number; closers: string } | null
   // The reply ended in it (a string it ends in may hold anything): the block is open, and nothing it quotes is a call.
   if (stop === END) return true
-  if (read && read.end < 0) return { after: read.start }
-  if (read && leftOpen(read)) return { inside: read.start }
-  return { after: i }
+  return { after: inString >= 0 ? inString : i }
 }
 
 /** Where a JSON call block's `</tool_call>` starts: the first outside its strings, or -1 where the text ends first. */
@@ -509,9 +488,7 @@ export function parseToolCalls(text: string, cut = false, tools: ReadonlyArray<C
     if (json) {
       const quoted = jsonBlockEnd(text, from)
       const read = readJsonBlock(quoted >= 0 ? text.slice(from, quoted) : text.slice(from))
-      if (read === true) close = quoted
-      else if ("inside" in read) close = text.indexOf("</tool_call>", from + read.inside)
-      else close = jsonBlockEnd(text, from + read.after)
+      close = read === true ? quoted : jsonBlockEnd(text, from + read.after)
     }
     const open = close < 0
     pos = open ? text.length : close + "</tool_call>".length

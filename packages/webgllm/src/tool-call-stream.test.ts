@@ -233,11 +233,11 @@ test("a JSON call block missing a brace ends at its </tool_call>, and the next b
     assert.deepEqual(stream(pieces).joined.map((c) => [c.name, c.arguments]), [["write_note", '{"body":"document now()"}']])
 })
 
-test("a JSON call block with an unterminated string ends at its </tool_call>, and the next block still reads", () => {
+test("a JSON call block with an unterminated string reads the next block as its string: neither is dispatched", () => {
   const raw = '<tool_call>{"name":"write_note","arguments":{"body":"first note}}</tool_call><tool_call>{"name":"write_note","arguments":{"body":"actual second note"}}</tool_call>'
   assertSame(raw)
   for (const pieces of [[raw], [...raw], raw.match(/.{1,4}/gs) as Array<string>])
-    assert.deepEqual(stream(pieces).joined.map((c) => [c.name, c.arguments]), [["write_note", '{"body":"actual second note"}']])
+    assert.deepEqual(stream(pieces).joined, [])
   // A valid one whose string holds the marker still reads whole.
   assertSame('<tool_call>{"name":"write_note","arguments":{"body":"a </tool_call> b"}}</tool_call>')
 })
@@ -298,18 +298,18 @@ test("every cutoff of the malformed JSON blocks streams the calls the end reads,
         const r = stream([...whole.slice(0, cut)], { finish })
         assert.deepEqual(r.joined, r.toolCalls.map((c) => ({ id: c.id, name: c.function.name, arguments: c.function.arguments })))
         assert.ok(r.joined.every((c) => c.name === "write_note"), `${finish} …${whole.slice(cut - 16, cut)}`)
-        // Whole, the genuine second call is read.
-        if (cut === whole.length) assert.equal(r.joined.at(-1)?.arguments, '{"body":"say now()"}', whole)
+        // Whole, the genuine second call is read, unless a string left open swallowed it (it may only be quoted).
+        if (cut === whole.length && !whole.includes("first note}}"))
+          assert.equal(r.joined.at(-1)?.arguments, '{"body":"say now()"}', whole)
       }
 })
 
-test("a later field left open doesn't free a call quoted in an earlier finished string", () => {
+test("a later field left open frees no call, neither one an earlier string quotes nor one its own string swallows", () => {
   const example = `see </tool_call> ${xml("now", []).replaceAll("\n", " ")}`
   const second = '<tool_call>{"name":"write_note","arguments":{"body":"second"}}</tool_call>'
   const raw = `<tool_call>{"name":"write_note","arguments":{"body":"${example}","title":"T}}</tool_call>${second}`
   assertSame(raw)
-  for (const pieces of [[raw], [...raw], raw.match(/.{1,4}/gs) as Array<string>])
-    assert.deepEqual(stream(pieces).joined.map((c) => [c.name, c.arguments]), [["write_note", '{"body":"second"}']])
+  for (const pieces of [[raw], [...raw], raw.match(/.{1,4}/gs) as Array<string>]) assert.deepEqual(stream(pieces).joined, [])
   for (let cut = 1; cut <= raw.length; cut++)
     for (const finish of ["length", "stop"] as const) {
       const r = stream([...raw.slice(0, cut)], { finish })
@@ -360,4 +360,9 @@ test("a reply cut inside a JSON string that documents tool markup dispatches no 
         assert.deepEqual(r.joined, r.toolCalls.map((c) => ({ id: c.id, name: c.function.name, arguments: c.function.arguments })))
         assert.ok(r.joined.every((c) => c.name === "write_note"), `${finish} …${whole.slice(cut - 16, cut)}`)
       }
+})
+
+test("a separator error never ends a JSON block inside a string that closed", () => {
+  const raw = `<tool_call>{"name":"write_note","arguments":{"body":"End a call with }}</tool_call>, e.g. ${xml("now", []).replaceAll("\n", " ")}";"title":"T"}}</tool_call>`
+  for (const pieces of [[raw], [...raw], raw.match(/.{1,4}/gs) as Array<string>]) assert.deepEqual(stream(pieces).joined, [])
 })
