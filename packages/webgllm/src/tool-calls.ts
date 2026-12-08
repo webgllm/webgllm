@@ -226,10 +226,20 @@ function parsePythonic(body: string, block = false) {
   }
 }
 
-/** Whether `text` is JSON. */
-function parses(text: string) {
+/** Whether `text` is JSON once the objects and arrays it leaves open are closed (not where it ends in a string). */
+function parsesClosed(text: string) {
+  const open: Array<string> = []
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]
+    if (c === '"') {
+      for (i++; i < text.length && text[i] !== '"'; i++) if (text[i] === "\\") i++
+      if (i >= text.length) return false
+    } else if (c === "{") open.push("}")
+    else if (c === "[") open.push("]")
+    else if ((c === "}" || c === "]") && open.pop() !== c) return false
+  }
   try {
-    JSON.parse(text)
+    JSON.parse(text + open.reverse().join(""))
     return true
   } catch {
     return false
@@ -383,18 +393,17 @@ export function parseToolCalls(text: string, cut = false, tools: ReadonlyArray<C
       pos = xml.end
       continue
     }
-    // A JSON call ends at the first `</tool_call>` outside its strings, its braces balanced or not,
-    // or with the reply where it ended in a whole call; where that isn't JSON that parses (a string
-    // left open), at the first `</tool_call>`.
+    // A JSON call ends at the first `</tool_call>` outside its strings (or with the reply, where
+    // none is), as long as its text is JSON once the brackets it left open are closed: a tag its
+    // finished strings quote never ends it. Where it isn't (a string left open shifts every quote
+    // after it), the block ends at its first `</tool_call>`.
     JSON_BLOCK.lastIndex = from
     const json = JSON_BLOCK.test(text)
     const plain = text.indexOf("</tool_call>", from)
     let close = plain
     if (json) {
       const quoted = jsonBlockEnd(text, from)
-      if (quoted >= 0 ? quoted !== plain && parses(text.slice(from, quoted)) : parses(text.slice(from)))
-        // The reply ended in a whole call (`quoted` -1): the block is open, as a cut-off one is.
-        close = quoted
+      if (parsesClosed(quoted >= 0 ? text.slice(from, quoted) : text.slice(from))) close = quoted
     }
     const open = close < 0
     pos = open ? text.length : close + "</tool_call>".length

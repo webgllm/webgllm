@@ -250,3 +250,19 @@ test("a whole JSON call the reply ends before its </tool_call> stays one block, 
       assert.deepEqual(stream(pieces, { finish }).joined.map((c) => c.name), finish === "length" ? [] : ["write_note"])
   }
 })
+
+test("tags quoted in a JSON call's finished strings never end its block, wherever the reply or its braces stop", () => {
+  const example = `end with </tool_call> then ${xml("now", []).replaceAll("\n", " ")}`
+  const whole = `<tool_call>{"name":"write_note","arguments":{"body":"${example}"}}`
+  // Cut after the object, before its last brace, and before both.
+  for (const raw of [whole, whole.slice(0, -1), whole.slice(0, -2)])
+    for (const finish of ["length", "stop"] as const) {
+      assertSame(raw, { finish })
+      for (const pieces of [[raw], [...raw], raw.match(/.{1,4}/gs) as Array<string>])
+        assert.ok(!stream(pieces, { finish }).joined.some((c) => c.name === "now"), `${finish} ${raw.slice(-12)}`)
+    }
+  // A brace missing before the block's own </tool_call>: the next block still reads, and no quoted call.
+  const raw = `${whole.slice(0, -1)}</tool_call><tool_call>{"name":"write_note","arguments":{"body":"second"}}</tool_call>`
+  assertSame(raw)
+  assert.deepEqual(stream([...raw]).joined.map((c) => [c.name, c.arguments]), [["write_note", '{"body":"second"}']])
+})
