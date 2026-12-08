@@ -287,7 +287,8 @@ test("every cutoff of the malformed JSON blocks streams the calls the end reads,
   for (const whole of [
     `<tool_call>{"name":"write_note","arguments":{"body":"first note}}</tool_call>${second}`,
     `<tool_call>{"name":"now","arguments":{}</tool_call>${second}`,
-    `<tool_call>{"name":"write_note","arguments":{"body":"a </tool_call> b"}}</tool_call>${second}`
+    `<tool_call>{"name":"write_note","arguments":{"body":"a </tool_call> b"}}</tool_call>${second}`,
+    `<tool_call>{"name":"write_note","arguments":{"body":"x </tool_call> <tool_call> <function=now> </function>"}} oops</tool_call>${second}`
   ])
     for (let cut = 1; cut <= whole.length; cut++)
       for (const finish of ["length", "stop"] as const) {
@@ -295,4 +296,19 @@ test("every cutoff of the malformed JSON blocks streams the calls the end reads,
         assert.deepEqual(r.joined, r.toolCalls.map((c) => ({ id: c.id, name: c.function.name, arguments: c.function.arguments })))
         assert.ok(r.joined.every((c) => c.name === "write_note"), `${finish} …${whole.slice(cut - 16, cut)}`)
       }
+})
+
+test("a later field left open doesn't free a call quoted in an earlier finished string", () => {
+  const example = `see </tool_call> ${xml("now", []).replaceAll("\n", " ")}`
+  const second = '<tool_call>{"name":"write_note","arguments":{"body":"second"}}</tool_call>'
+  const raw = `<tool_call>{"name":"write_note","arguments":{"body":"${example}","title":"T}}</tool_call>${second}`
+  assertSame(raw)
+  for (const pieces of [[raw], [...raw], raw.match(/.{1,4}/gs) as Array<string>])
+    assert.deepEqual(stream(pieces).joined.map((c) => [c.name, c.arguments]), [["write_note", '{"body":"second"}']])
+  for (let cut = 1; cut <= raw.length; cut++)
+    for (const finish of ["length", "stop"] as const) {
+      const r = stream([...raw.slice(0, cut)], { finish })
+      assert.deepEqual(r.joined, r.toolCalls.map((c) => ({ id: c.id, name: c.function.name, arguments: c.function.arguments })))
+      assert.ok(r.joined.every((c) => c.name === "write_note"), `${finish} …${raw.slice(cut - 16, cut)}`)
+    }
 })

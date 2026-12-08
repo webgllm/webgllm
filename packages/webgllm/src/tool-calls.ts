@@ -229,13 +229,16 @@ function parsePythonic(body: string, block = false) {
 /**
  * Whether `text` is one JSON value, or the start of one (cut anywhere, a
  * field's comma included), with whitespace around it (and after a whole
- * value, the start of a `</tool_call>`). Strings are read for
+ * value, the start of a `</tool_call>`): true, or else where the last
+ * string read before it went wrong starts (0 for none), the one a string
+ * left open would be. Strings are read for
  * their quotes and escapes only: a raw control character doesn't matter here.
  */
-function startsJson(text: string) {
+function startsJson(text: string): true | number {
   const END = Symbol()
   const BAD = Symbol()
   let i = 0
+  let lastString = 0
   const space = () => {
     while (i < text.length && /\s/.test(text[i] as string)) i++
     if (i >= text.length) throw END
@@ -247,6 +250,7 @@ function startsJson(text: string) {
     }
   }
   const string = () => {
+    lastString = i
     i++
     for (;;) {
       if (i >= text.length) throw END
@@ -305,9 +309,10 @@ function startsJson(text: string) {
   try {
     value()
     // After it: whitespace, and the start of the block's `</tool_call>` the reply was cut in.
-    return "</tool_call>".startsWith(text.slice(i).trimStart())
+    // (Something else after a whole value: the block goes on from there.)
+    return "</tool_call>".startsWith(text.slice(i).trimStart()) || i
   } catch (stop) {
-    return stop === END
+    return stop === END || lastString
   }
 }
 
@@ -460,15 +465,17 @@ export function parseToolCalls(text: string, cut = false, tools: ReadonlyArray<C
     }
     // A JSON call ends at the first `</tool_call>` outside its strings (or with the reply, where
     // none is), as long as its text up to there can start JSON: a tag its finished strings quote
-    // never ends it, wherever the reply was cut. Where it can't (a string left open shifts every
-    // quote after it), the block ends at its first `</tool_call>`.
+    // never ends it, wherever the reply was cut.
     JSON_BLOCK.lastIndex = from
     const json = JSON_BLOCK.test(text)
     const plain = text.indexOf("</tool_call>", from)
     let close = plain
     if (json) {
       const quoted = jsonBlockEnd(text, from)
-      if (startsJson(quoted >= 0 ? text.slice(from, quoted) : text.slice(from))) close = quoted
+      const read = startsJson(quoted >= 0 ? text.slice(from, quoted) : text.slice(from))
+      // Where it can't, the block ends at the first `</tool_call>` from the string that may have been
+      // left open: the strings that closed before it stand, and so do the tags they quote.
+      close = read === true ? quoted : text.indexOf("</tool_call>", from + read)
     }
     const open = close < 0
     pos = open ? text.length : close + "</tool_call>".length
