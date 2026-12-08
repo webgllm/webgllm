@@ -232,3 +232,12 @@ test("a JSON call block missing a brace ends at its </tool_call>, and the next b
   for (const pieces of [[raw], [...raw], raw.match(/.{1,4}/gs) as Array<string>])
     assert.deepEqual(stream(pieces).joined.map((c) => [c.name, c.arguments]), [["write_note", '{"body":"document now()"}']])
 })
+
+test("a JSON call block with an unterminated string ends at its </tool_call>, and the next block still reads", () => {
+  const raw = '<tool_call>{"name":"write_note","arguments":{"body":"first note}}</tool_call><tool_call>{"name":"write_note","arguments":{"body":"actual second note"}}</tool_call>'
+  assertSame(raw)
+  for (const pieces of [[raw], [...raw], raw.match(/.{1,4}/gs) as Array<string>])
+    assert.deepEqual(stream(pieces).joined.map((c) => [c.name, c.arguments]), [["write_note", '{"body":"actual second note"}']])
+  // A valid one whose string holds the marker still reads whole.
+  assertSame('<tool_call>{"name":"write_note","arguments":{"body":"a </tool_call> b"}}</tool_call>')
+})

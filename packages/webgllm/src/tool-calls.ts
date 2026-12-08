@@ -226,6 +226,16 @@ function parsePythonic(body: string, block = false) {
   }
 }
 
+/** Whether `text` is JSON. */
+function parses(text: string) {
+  try {
+    JSON.parse(text)
+    return true
+  } catch {
+    return false
+  }
+}
+
 /** Where a JSON call block's `</tool_call>` starts: the first outside its strings, or -1 where the text ends first. */
 function jsonBlockEnd(text: string, from: number) {
   for (let i = from; i < text.length; i++) {
@@ -373,10 +383,16 @@ export function parseToolCalls(text: string, cut = false, tools: ReadonlyArray<C
       pos = xml.end
       continue
     }
-    // A JSON call ends at the first `</tool_call>` outside its strings, its braces balanced or not.
+    // A JSON call ends at the first `</tool_call>` outside its strings, its braces balanced or not;
+    // where that isn't JSON that parses (a string left open), at the first `</tool_call>`.
     JSON_BLOCK.lastIndex = from
     const json = JSON_BLOCK.test(text)
-    const close = json ? jsonBlockEnd(text, from) : text.indexOf("</tool_call>", from)
+    const plain = text.indexOf("</tool_call>", from)
+    let close = plain
+    if (json) {
+      const quoted = jsonBlockEnd(text, from)
+      if (quoted !== plain && quoted >= 0 && parses(text.slice(from, quoted))) close = quoted
+    }
     const open = close < 0
     pos = open ? text.length : close + "</tool_call>".length
     if (open && cut) continue
