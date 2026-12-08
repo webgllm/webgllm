@@ -195,3 +195,16 @@ test("a parameter name of any length", () => {
   assertSame(raw)
   assert.deepEqual(stream([raw]).joined.map((c) => c.arguments), [`{"${long}":"v"}`])
 })
+
+test("a JSON call block is JSON, whatever tags its values quote", () => {
+  const raw = '<tool_call>{"name":"write_note","arguments":{"body":"show <function=now> as text"}}</tool_call>'
+  assertSame(raw)
+  assert.deepEqual(stream([...raw]).joined.map((c) => [c.name, c.arguments]), [["write_note", '{"body":"show <function=now> as text"}']])
+})
+
+test("an LFM2 call left without its ) ends at its block's end marker", () => {
+  const raw = '<|tool_call_start|>[write_note(body="A"]<|tool_call_end|><|tool_call_start|>[now()]<|tool_call_end|>'
+  assertSame(raw, { format: "lfm2" })
+  for (const pieces of [[raw], [...raw], raw.match(/.{1,4}/gs) as Array<string>])
+    assert.deepEqual(stream(pieces, { format: "lfm2" }).joined.map((c) => [c.name, c.arguments]), [["write_note", '{"body":"A"}'], ["now", "{}"]])
+})

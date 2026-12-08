@@ -131,6 +131,19 @@ export function createToolCallStreamer(options: {
 
       // LFM3's XML.
       case "block": {
+        if (state.functions === 0) {
+          // A block that opens with `{` is a JSON call (see parseToolCalls): it goes out whole at the end.
+          let at = pos
+          while (at < m.length && /\s/.test(m[at] as string)) at++
+          if (at === m.length) {
+            pos = at
+            return false
+          }
+          if (m[at] === "{") {
+            state = { at: "done" }
+            return false
+          }
+        }
         const found = first(m, pos, ["<function=", XML_END])
         if (!found) {
           pos = held(m, pos, ["<function=", XML_END])
@@ -337,10 +350,16 @@ export function createToolCallStreamer(options: {
         return true
       }
       case "after": {
-        // The next call starts after this one's closing parenthesis.
+        // The next call starts after this one's closing parenthesis, unless its block ends first.
         const paren = m.indexOf(")", pos)
+        const marker = m.indexOf(PY_END, pos)
+        if (marker >= 0 && (paren < 0 || marker < paren)) {
+          pos = marker + PY_END.length
+          state = { at: "out" }
+          return true
+        }
         if (paren < 0) {
-          pos = m.length
+          pos = held(m, pos, [PY_END])
           return false
         }
         pos = paren + 1

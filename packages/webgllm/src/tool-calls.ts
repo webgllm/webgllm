@@ -215,9 +215,11 @@ function parsePythonic(body: string, block = false) {
     }
     calls.push({ name: m[1], args, json: `{${written.join(",")}}`, complete: !stop && /^\s*\)/.test(body.slice(i)) })
     if (stop) return { calls, end: -1 }
-    // The next call starts after this one's closing parenthesis.
+    // The next call starts after this one's closing parenthesis, unless its block ends first.
     const close = body.indexOf(")", i)
-    if (close < 0) return { calls, end: block ? body.indexOf(PY_END, i) : -1 }
+    const blockEnd = block ? body.indexOf(PY_END, i) : -1
+    if (blockEnd >= 0 && (close < 0 || blockEnd < close)) return { calls, end: blockEnd }
+    if (close < 0) return { calls, end: -1 }
     callStart.lastIndex = close + 1
   }
 }
@@ -248,10 +250,14 @@ export function firstOf(text: string, from: number, needles: ReadonlyArray<strin
  */
 const FUNCTION_TAG = /<function=([^>\n]+)>/y
 const PARAMETER_TAG = /<parameter=([^>\n]+)>\n?/y
+const JSON_BLOCK = /\s*\{/y
 
 function readXmlBlock(text: string, from: number, cut: boolean, tools: ReadonlyArray<ChatTool>) {
   const calls: Array<ParsedToolCall> = []
   let pos = from
+  // A block that opens with `{` is a JSON call, whatever tags its values quote.
+  JSON_BLOCK.lastIndex = from
+  if (JSON_BLOCK.test(text)) return null
   for (;;) {
     const next = firstOf(text, pos, ["<function=", "</tool_call>"])
     if (!next) return calls.length ? { calls, end: text.length } : null
