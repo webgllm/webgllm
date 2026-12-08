@@ -16,7 +16,7 @@
  */
 import type { ChatCompletionChunkToolCall } from "./openai.js"
 import type { ChatTool } from "./tokenizer.js"
-import { parseValue, parseXmlValue } from "./tool-calls.js"
+import { firstOf as first, parseValue, parseXmlValue } from "./tool-calls.js"
 import { mayBeString, toolSchema } from "./tool-schemas.js"
 
 /** A call as it has gone out so far. `closed`: all its arguments have. */
@@ -49,16 +49,6 @@ type State =
 /** The string's JSON escaping, without its quotes. */
 const escaped = (text: string) => JSON.stringify(text).slice(1, -1)
 
-/** Where in `text`, from `from`, the first of `needles` starts. */
-function first(text: string, from: number, needles: ReadonlyArray<string>) {
-  let found: { at: number; needle: string } | null = null
-  for (const needle of needles) {
-    const at = text.indexOf(needle, from)
-    if (at >= 0 && (found === null || at < found.at)) found = { at, needle }
-  }
-  return found
-}
-
 /** Where the longest end of `text` (from `from`) that could start one of `needles` begins. */
 function held(text: string, from: number, needles: ReadonlyArray<string>) {
   const longest = Math.max(...needles.map((n) => n.length))
@@ -80,10 +70,12 @@ export function createToolCallStreamer(options: {
 }) {
   const calls: Array<StreamedCall> = []
   let state: State = { at: "out" }
-  /** Where in the markup reading continues. */
+  /** The markup not yet read (only what may still be needed is kept, so each piece is read once). */
+  let m = ""
+  /** Where in `m` reading continues. */
   let pos = 0
-  /** The format the first call block set: a block of the other is read after all of this one's (parseToolCalls), so the stream ends there. */
-  let format: "xml" | "python" | null = null
+  /** A value that isn't a string, as far as it's been read (it goes out whole). */
+  let valueParts: Array<string> = []
   let out: Array<ChatCompletionChunkToolCall> = []
 
   const send = (text: string) => {
@@ -118,26 +110,26 @@ export function createToolCallStreamer(options: {
   }
 
   /** One step of reading `m`; false when it needs more text. */
-  const step = (m: string): boolean => {
+  const step = (): boolean => {
     switch (state.at) {
       case "out": {
         const found = first(m, pos, [XML_START, PY_START])
-        if (!found) return false
-        const kind = found.needle === XML_START ? "xml" : "python"
-        if (format !== null && format !== kind) {
-          state = { at: "done" }
+        if (!found) {
+          pos = held(m, pos, [XML_START, PY_START])
           return false
         }
-        format = kind
         pos = found.at + found.needle.length
-        state = kind === "xml" ? { at: "block", functions: 0 } : { at: "list", end: -1 }
+        state = found.needle === XML_START ? { at: "block", functions: 0 } : { at: "list", end: -1 }
         return true
       }
 
       // LFM3's XML.
       case "block": {
         const found = first(m, pos, ["<function=", XML_END])
-        if (!found) return false
+        if (!found) {
+          pos = held(m, pos, ["<function=", XML_END])
+          return false
+        }
         if (found.needle === XML_END) {
           // A block that isn't XML (JSON, a Python-style call) is read apart: the stream ends.
           state = state.functions ? { at: "out" } : { at: "done" }
@@ -158,7 +150,10 @@ export function createToolCallStreamer(options: {
       }
       case "function": {
         const found = first(m, pos, ["<parameter=", FUNCTION_END, XML_END])
-        if (!found) return false
+        if (!found) {
+          pos = held(m, pos, ["<parameter=", FUNCTION_END, XML_END])
+          return false
+        }
         if (found.needle !== "<parameter=") {
           close()
           pos = found.at + found.needle.length
@@ -184,15 +179,12 @@ export function createToolCallStreamer(options: {
         return true
       }
       case "parameter": {
-        const found = first(m, pos, [PARAMETER_END, FUNCTION_END, XML_END])
-        if (found && found.needle !== PARAMETER_END) {
-          // A parameter its function closes without closing it isn't one parseToolCalls reads.
-          state = { at: "done" }
-          return false
-        }
+        // The value runs to its closing tag: it may hold any other (see parseToolCalls).
+        const found = first(m, pos, [PARAMETER_END])
         if (found) {
           // One newline before the closing tag isn't the value's.
-          const raw = m.slice(state.start, found.at)
+          const raw = valueParts.join("") + m.slice(state.start, found.at)
+          valueParts = []
           const value = raw.endsWith("\n") ? raw.slice(0, -1) : raw
           if (state.string) send(`${escaped(value.slice(state.sent - state.start))}"`)
           else send(`${comma()}${JSON.stringify(state.key)}:${JSON.stringify(parseXmlValue(value))}`)
@@ -201,7 +193,7 @@ export function createToolCallStreamer(options: {
           return true
         }
         if (state.string) {
-          const end = whole(m, held(m, state.sent, [`\n${PARAMETER_END}`, PARAMETER_END, FUNCTION_END, XML_END]))
+          const end = whole(m, held(m, state.sent, [`\n${PARAMETER_END}`, PARAMETER_END]))
           if (end > state.sent) {
             send(escaped(m.slice(state.sent, end)))
             state.sent = end
@@ -217,9 +209,16 @@ export function createToolCallStreamer(options: {
         const limit = state.end < 0 ? m.length : state.end
         const name = /([A-Za-z_][\w.-]*)\(/g
         name.lastIndex = pos
-        const found = name.exec(m.slice(0, limit))
+        const match = name.exec(m)
+        const found = match && match.index + match[0].length <= limit ? match : null
         if (!found) {
-          if (state.end < 0) return false
+          if (state.end < 0) {
+            // A name may still be being written at the end.
+            let start = m.length
+            while (start > pos && /[\w.-]/.test(m[start - 1] as string)) start--
+            pos = start
+            return false
+          }
           pos = state.end + PY_END.length
           state = { at: "out" }
           return true
@@ -359,9 +358,26 @@ export function createToolCallStreamer(options: {
 
   return {
     /** The call markup so far (from its first marker): the deltas it adds. */
-    push(markup: string): Array<ChatCompletionChunkToolCall> {
+    push(piece: string): Array<ChatCompletionChunkToolCall> {
       out = []
-      while (step(markup));
+      m += piece
+      while (step());
+      // Drop what's been read: reading resumes at `pos` (a string from what went out of it).
+      if (state.at === "parameter" && !state.string && pos > state.start) {
+        valueParts.push(m.slice(state.start, pos))
+        state.start = pos
+      }
+      // A string's text before what went out of it isn't needed again.
+      if (state.at === "parameter" && state.string) state.start = state.sent
+      if (state.at === "string") pos = state.sent
+      const keep = state.at === "parameter" ? Math.min(pos, state.start) : pos
+      if (keep > 0) {
+        m = m.slice(keep)
+        pos -= keep
+        if ("start" in state) state.start -= keep
+        if ("sent" in state) state.sent -= keep
+        if ("end" in state && state.end >= 0) state.end -= keep
+      }
       return out
     },
     /** The calls as they've gone out. */

@@ -494,7 +494,6 @@ export function createReplyReader(options: {
   const streamer = tools && options.streamToolCalls
     ? createToolCallStreamer({ tools: options.tools ?? [], parallel: options.parallelToolCalls !== false, newId })
     : null
-  let cut = false
 
   const read = (pieces: ReturnType<typeof thinking.push>, out: Array<StreamDelta>) => {
     for (const piece of pieces) {
@@ -502,7 +501,7 @@ export function createReplyReader(options: {
       else {
         const text = tools ? tools.push(piece.text) : piece.text
         if (text) out.push({ content: text })
-        if (streamer && tools?.markup) for (const call of streamer.push(tools.markup)) out.push({ tool_call: call })
+        if (streamer && tools?.added) for (const call of streamer.push(tools.added)) out.push({ tool_call: call })
       }
     }
     return out
@@ -528,7 +527,7 @@ export function createReplyReader(options: {
       let malformed: string | undefined
       // Out of tokens: a call it cut off is sent as written, as llama.cpp sends it (see
       // finishReasonOf), and nothing in the reply is repaired (see planRepairs).
-      cut = end.finishReason === "length"
+      const cut = end.finishReason === "length"
       if (tools) {
         const { text, markup } = tools.flush()
         if (text) deltas.push({ content: text })
@@ -539,9 +538,10 @@ export function createReplyReader(options: {
     },
     /**
      * Checked calls as OpenAI's tool calls (one only when parallel calls are
-     * off). A call that went out as it was written keeps its id, and its
-     * arguments as they went out where they're the same values; a call the
-     * reply was cut off in before its markup could be read is as far as it went out.
+     * off). A call that went out as it was written keeps its index, id and
+     * name; its arguments are as the end reads them where they go on from
+     * what went out (as they went out where they're the same values), or else
+     * as they went out, which is what a client holds.
      */
     toolCalls(calls: Array<ParsedToolCall>): Array<ChatCompletionMessageToolCall> {
       const kept = options.parallelToolCalls === false ? calls.slice(0, 1) : calls
@@ -549,12 +549,15 @@ export function createReplyReader(options: {
       const out: Array<ChatCompletionMessageToolCall> = []
       for (let i = 0; i < Math.max(kept.length, streamed.length); i++) {
         const call = kept[i]
-        const sent = streamed[i]
         const written = call && (call.partial ?? JSON.stringify(call.args))
-        if (sent && (call ? call.name === sent.name : cut)) {
-          const same = call === undefined || (sent.closed && sameJson(sent.arguments, call.args))
-          out.push({ id: sent.id, type: "function", function: { name: sent.name, arguments: same ? sent.arguments : (written as string) } })
-        } else if (call) out.push({ id: newId(), type: "function", function: { name: call.name, arguments: written as string } })
+        const sent = streamed[i]
+        if (!sent) {
+          if (call) out.push({ id: newId(), type: "function", function: { name: call.name, arguments: written as string } })
+          continue
+        }
+        let args = sent.arguments
+        if (call?.name === sent.name && written !== undefined && !(sent.closed && sameJson(sent.arguments, call.args)) && written.startsWith(sent.arguments)) args = written
+        out.push({ id: sent.id, type: "function", function: { name: sent.name, arguments: args } })
       }
       return out
     },

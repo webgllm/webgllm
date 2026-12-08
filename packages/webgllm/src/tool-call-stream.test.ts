@@ -132,3 +132,33 @@ test("a call block that isn't XML or Python style isn't streamed", () => {
   assert.deepEqual(r.live, [])
   assert.deepEqual(r.joined.map((c) => [c.name, c.arguments]), [["write_note", '{"title":"J"}']])
 })
+
+test("a reply a stop string ends inside a value: the value is what was written, as it went out", () => {
+  const xmlRaw = "<tool_call>\n<function=write_note>\n<parameter=title>\nhello "
+  assertSame(xmlRaw)
+  assert.deepEqual(stream([...xmlRaw]).joined.map((c) => c.arguments), ['{"title":"hello "}'])
+  const pyRaw = '<|tool_call_start|>[write_note(title="hello '
+  assertSame(pyRaw, { format: "lfm2" })
+  assert.deepEqual(stream([...pyRaw], { format: "lfm2" }).joined.map((c) => c.arguments), ['{"title":"hello "}'])
+})
+
+test("a string value may hold any tag but its own closing one, as the grammar lets it", () => {
+  const raw = xml("write_note", [["body", "Example: </function> and </tool_call> and <parameter=x>"], ["count", "2"]]) + xml("now", [])
+  assertSame(raw)
+  assert.deepEqual(stream([...raw]).joined.map((c) => c.arguments), ['{"body":"Example: </function> and </tool_call> and <parameter=x>","count":2}', "{}"])
+})
+
+test("calls read in the order they're written, whatever their format, and keep the index they went out at", () => {
+  const mixed = `<|tool_call_start|>[now()]<|tool_call_end|>${xml("write_note", [["title", "A"]])}`
+  assertSame(mixed, { format: "lfm2" })
+  assert.deepEqual(stream([...mixed], { format: "lfm2" }).joined.map((c) => [c.name, c.arguments]), [["now", "{}"], ["write_note", '{"title":"A"}']])
+  const quoted = `<|tool_call_start|>[write_note(body="see ${xml("now", []).replaceAll('"', "'")}"), now()]<|tool_call_end|>`
+  assertSame(quoted, { format: "lfm2" })
+  assert.deepEqual(stream([...quoted], { format: "lfm2" }).joined.map((c) => c.name), ["write_note", "now"])
+})
+
+test("an LFM2 block the token limit cuts before its end marker keeps its finished calls", () => {
+  const raw = '<|tool_call_start|>[write_note(tags=["a","b"]), now()]'
+  assertSame(raw, { format: "lfm2", finish: "length" })
+  assert.deepEqual(stream([...raw], { format: "lfm2", finish: "length" }).joined.map((c) => [c.name, c.arguments]), [["write_note", '{"tags":["a","b"]}'], ["now", "{}"]])
+})
