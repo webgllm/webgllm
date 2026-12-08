@@ -226,23 +226,88 @@ function parsePythonic(body: string, block = false) {
   }
 }
 
-/** Whether `text` is JSON once the objects and arrays it leaves open are closed (not where it ends in a string). */
-function parsesClosed(text: string) {
-  const open: Array<string> = []
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i]
-    if (c === '"') {
-      for (i++; i < text.length && text[i] !== '"'; i++) if (text[i] === "\\") i++
-      if (i >= text.length) return false
-    } else if (c === "{") open.push("}")
-    else if (c === "[") open.push("]")
-    else if ((c === "}" || c === "]") && open.pop() !== c) return false
+/**
+ * Whether `text` is one JSON value, or the start of one (cut anywhere, a
+ * field's comma included), with whitespace around it (and after a whole
+ * value, the start of a `</tool_call>`). Strings are read for
+ * their quotes and escapes only: a raw control character doesn't matter here.
+ */
+function startsJson(text: string) {
+  const END = Symbol()
+  const BAD = Symbol()
+  let i = 0
+  const space = () => {
+    while (i < text.length && /\s/.test(text[i] as string)) i++
+    if (i >= text.length) throw END
+  }
+  const word = (w: string) => {
+    for (const c of w) {
+      if (i >= text.length) throw END
+      if (text[i++] !== c) throw BAD
+    }
+  }
+  const string = () => {
+    i++
+    for (;;) {
+      if (i >= text.length) throw END
+      const c = text[i++]
+      if (c === '"') return
+      if (c !== "\\") continue
+      if (i >= text.length) throw END
+      const e = text[i++] as string
+      if (e === "u") {
+        for (let k = 0; k < 4; k++) {
+          if (i >= text.length) throw END
+          if (!/[0-9a-fA-F]/.test(text[i++] as string)) throw BAD
+        }
+      } else if (!'"\\/bfnrt'.includes(e)) throw BAD
+    }
+  }
+  const value = (): void => {
+    space()
+    const c = text[i] as string
+    if (c === "{" || c === "[") {
+      const close = c === "{" ? "}" : "]"
+      i++
+      space()
+      if (text[i] === close) {
+        i++
+        return
+      }
+      for (;;) {
+        if (close === "}") {
+          space()
+          if (text[i] !== '"') throw BAD
+          string()
+          space()
+          if (text[i++] !== ":") throw BAD
+        }
+        value()
+        space()
+        const next = text[i++]
+        if (next === close) return
+        if (next !== ",") throw BAD
+      }
+    }
+    if (c === '"') return string()
+    if (c === "t") return word("true")
+    if (c === "f") return word("false")
+    if (c === "n") return word("null")
+    const number = /-?\d*(?:\.\d*)?(?:[eE][+-]?\d*)?/y
+    number.lastIndex = i
+    number.exec(text)
+    if (number.lastIndex === i || !/\d/.test(text.slice(i, number.lastIndex))) {
+      if (number.lastIndex === text.length) throw END
+      throw BAD
+    }
+    i = number.lastIndex
   }
   try {
-    JSON.parse(text + open.reverse().join(""))
-    return true
-  } catch {
-    return false
+    value()
+    // After it: whitespace, and the start of the block's `</tool_call>` the reply was cut in.
+    return "</tool_call>".startsWith(text.slice(i).trimStart())
+  } catch (stop) {
+    return stop === END
   }
 }
 
@@ -394,16 +459,16 @@ export function parseToolCalls(text: string, cut = false, tools: ReadonlyArray<C
       continue
     }
     // A JSON call ends at the first `</tool_call>` outside its strings (or with the reply, where
-    // none is), as long as its text is JSON once the brackets it left open are closed: a tag its
-    // finished strings quote never ends it. Where it isn't (a string left open shifts every quote
-    // after it), the block ends at its first `</tool_call>`.
+    // none is), as long as its text up to there can start JSON: a tag its finished strings quote
+    // never ends it, wherever the reply was cut. Where it can't (a string left open shifts every
+    // quote after it), the block ends at its first `</tool_call>`.
     JSON_BLOCK.lastIndex = from
     const json = JSON_BLOCK.test(text)
     const plain = text.indexOf("</tool_call>", from)
     let close = plain
     if (json) {
       const quoted = jsonBlockEnd(text, from)
-      if (parsesClosed(quoted >= 0 ? text.slice(from, quoted) : text.slice(from))) close = quoted
+      if (startsJson(quoted >= 0 ? text.slice(from, quoted) : text.slice(from))) close = quoted
     }
     const open = close < 0
     pos = open ? text.length : close + "</tool_call>".length

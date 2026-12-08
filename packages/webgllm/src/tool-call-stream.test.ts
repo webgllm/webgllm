@@ -266,3 +266,33 @@ test("tags quoted in a JSON call's finished strings never end its block, whereve
   assertSame(raw)
   assert.deepEqual(stream([...raw]).joined.map((c) => [c.name, c.arguments]), [["write_note", '{"body":"second"}']])
 })
+
+test("wherever a two-field JSON call is cut, a call quoted in its finished string isn't read", () => {
+  const whole = `<tool_call>{"name":"write_note","arguments":{"body":"end with </tool_call> then ${xml("now", []).replaceAll("\n", " ")}","title":"T"}}</tool_call>`
+  const failures: Array<string> = []
+  for (let cut = "<tool_call>".length + 1; cut <= whole.length; cut++) {
+    const raw = whole.slice(0, cut)
+    for (const finish of ["length", "stop"] as const)
+      for (const pieces of [[raw], [...raw]]) {
+        const r = stream(pieces, { finish })
+        if (r.joined.some((c) => c.name === "now")) failures.push(`${finish} …${raw.slice(-16)}`)
+        assert.deepEqual(r.joined, r.toolCalls.map((c) => ({ id: c.id, name: c.function.name, arguments: c.function.arguments })))
+      }
+  }
+  assert.deepEqual(failures, [])
+})
+
+test("every cutoff of the malformed JSON blocks streams the calls the end reads, and never a quoted one", () => {
+  const second = '<tool_call>{"name":"write_note","arguments":{"body":"say now()"}}</tool_call>'
+  for (const whole of [
+    `<tool_call>{"name":"write_note","arguments":{"body":"first note}}</tool_call>${second}`,
+    `<tool_call>{"name":"now","arguments":{}</tool_call>${second}`,
+    `<tool_call>{"name":"write_note","arguments":{"body":"a </tool_call> b"}}</tool_call>${second}`
+  ])
+    for (let cut = 1; cut <= whole.length; cut++)
+      for (const finish of ["length", "stop"] as const) {
+        const r = stream([...whole.slice(0, cut)], { finish })
+        assert.deepEqual(r.joined, r.toolCalls.map((c) => ({ id: c.id, name: c.function.name, arguments: c.function.arguments })))
+        assert.ok(r.joined.every((c) => c.name === "write_note"), `${finish} …${whole.slice(cut - 16, cut)}`)
+      }
+})
