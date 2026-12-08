@@ -241,3 +241,12 @@ test("a JSON call block with an unterminated string ends at its </tool_call>, an
   // A valid one whose string holds the marker still reads whole.
   assertSame('<tool_call>{"name":"write_note","arguments":{"body":"a </tool_call> b"}}</tool_call>')
 })
+
+test("a whole JSON call the reply ends before its </tool_call> stays one block, whatever its strings hold", () => {
+  const raw = `<tool_call>{"name":"write_note","arguments":{"body":"end with </tool_call> then ${xml("now", []).replaceAll("\n", " ")}"}}`
+  for (const finish of ["length", "stop"] as const) {
+    assertSame(raw, { finish })
+    for (const pieces of [[raw], [...raw], raw.match(/.{1,4}/gs) as Array<string>])
+      assert.deepEqual(stream(pieces, { finish }).joined.map((c) => c.name), finish === "length" ? [] : ["write_note"])
+  }
+})

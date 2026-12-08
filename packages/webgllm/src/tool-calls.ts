@@ -383,15 +383,18 @@ export function parseToolCalls(text: string, cut = false, tools: ReadonlyArray<C
       pos = xml.end
       continue
     }
-    // A JSON call ends at the first `</tool_call>` outside its strings, its braces balanced or not;
-    // where that isn't JSON that parses (a string left open), at the first `</tool_call>`.
+    // A JSON call ends at the first `</tool_call>` outside its strings, its braces balanced or not,
+    // or with the reply where it ended in a whole call; where that isn't JSON that parses (a string
+    // left open), at the first `</tool_call>`.
     JSON_BLOCK.lastIndex = from
     const json = JSON_BLOCK.test(text)
     const plain = text.indexOf("</tool_call>", from)
     let close = plain
     if (json) {
       const quoted = jsonBlockEnd(text, from)
-      if (quoted !== plain && quoted >= 0 && parses(text.slice(from, quoted))) close = quoted
+      if (quoted >= 0 ? quoted !== plain && parses(text.slice(from, quoted)) : parses(text.slice(from)))
+        // The reply ended in a whole call (`quoted` -1): the block is open, as a cut-off one is.
+        close = quoted
     }
     const open = close < 0
     pos = open ? text.length : close + "</tool_call>".length
