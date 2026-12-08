@@ -549,7 +549,7 @@ export function createReplyReader(options: {
       const out: Array<ChatCompletionMessageToolCall> = []
       for (let i = 0; i < Math.max(kept.length, streamed.length); i++) {
         const call = kept[i]
-        const written = call && (call.partial ?? JSON.stringify(call.args))
+        const written = call && (call.partial ?? call.json ?? JSON.stringify(call.args))
         const sent = streamed[i]
         if (!sent) {
           if (call) out.push({ id: newId(), type: "function", function: { name: call.name, arguments: written as string } })

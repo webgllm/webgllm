@@ -162,3 +162,36 @@ test("an LFM2 block the token limit cuts before its end marker keeps its finishe
   assertSame(raw, { format: "lfm2", finish: "length" })
   assert.deepEqual(stream([...raw], { format: "lfm2", finish: "length" }).joined.map((c) => [c.name, c.arguments]), [["write_note", '{"tags":["a","b"]}'], ["now", "{}"]])
 })
+
+test("an LFM2 list cut off unfinished ends its block: calls quoted inside it aren't calls", () => {
+  for (const finish of ["length", "stop"] as const) {
+    const r = stream(['<|tool_call_start|>[write_note(tags=["Use first() then now()'], { format: "lfm2", finish })
+    assert.deepEqual(r.toolCalls.map((c) => c.function.name), ["write_note"])
+  }
+})
+
+test("an LFM2 end marker split across pieces still ends its block", () => {
+  const raw = `<|tool_call_start|>[now()]<|tool_call_end|>${xml("write_note", [["body", "Example: format_date() returns today"]])}`
+  assertSame(raw, { format: "lfm2" })
+  assert.deepEqual(stream([...raw], { format: "lfm2" }).joined.map((c) => c.name), ["now", "write_note"])
+})
+
+test("an LFM2 end marker inside a quoted value is the value's text", () => {
+  const raw = '<|tool_call_start|>[write_note(body="use <|tool_call_end|> to end"), now()]<|tool_call_end|>'
+  assertSame(raw, { format: "lfm2" })
+  assert.deepEqual(stream([...raw], { format: "lfm2" }).joined.map((c) => c.arguments), ['{"body":"use <|tool_call_end|> to end"}', "{}"])
+})
+
+test("arguments keep the order they were written in, integer-named ones too", () => {
+  const raw = "<tool_call>\n<function=write_note>\n<parameter=title>\nOne\n</parameter>\n<parameter=0>\ntwo "
+  assertSame(raw)
+  assert.deepEqual(stream([...raw]).joined.map((c) => c.arguments), ['{"title":"One","0":"two "}'])
+  assertSame(xml("write_note", [["title", "One"], ["0", "two"]]))
+})
+
+test("a parameter name of any length", () => {
+  const long = "p".repeat(1014)
+  const raw = xml("write_note", [[long, "v"]])
+  assertSame(raw)
+  assert.deepEqual(stream([raw]).joined.map((c) => c.arguments), [`{"${long}":"v"}`])
+})

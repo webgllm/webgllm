@@ -29,21 +29,27 @@ const PY_END = "<|tool_call_end|>"
 const FUNCTION_END = "</function>"
 const PARAMETER_END = "</parameter>"
 
-/** After a Python string's closing quote: the next argument, or the call's end (tool-calls.ts's VALUE_END, without the text's end). */
-const VALUE_END = /^\s*(?:,\s*[A-Za-z_]\w*\s*=|,?\s*\))/
-/** What may still become VALUE_END. */
-const VALUE_END_START = /^\s*(?:,\s*(?:[A-Za-z_]\w*\s*)?)?$/
+/**
+ * After a Python string's closing quote: the next argument, the call's end,
+ * or the block's (tool-calls.ts's BLOCK_VALUE_END, without the text's end,
+ * which only the reply's end can tell).
+ */
+const STRING_END = /\s*(?:,\s*[A-Za-z_]\w*\s*=|,?\s*\)|(?:\]\s*)?<\|tool_call_end\|>)/y
+/** What may still become the next argument or the call's end, to the text's end. */
+const STRING_END_START = /\s*(?:,\s*(?:[A-Za-z_]\w*\s*)?)?$/y
+/** What may come before the block's end marker after a string. */
+const BEFORE_MARKER = /\s*(?:\]\s*)?/y
 
 type State =
   | { at: "out" }
   | { at: "block"; functions: number }
   | { at: "function" }
   | { at: "parameter"; key: string; string: boolean; start: number; sent: number }
-  | { at: "list"; end: number }
-  | { at: "arguments"; end: number }
-  | { at: "string"; end: number; quote: string; sent: number }
-  | { at: "between"; end: number }
-  | { at: "after"; end: number }
+  | { at: "list" }
+  | { at: "arguments" }
+  | { at: "string"; quote: string; sent: number }
+  | { at: "between" }
+  | { at: "after" }
   | { at: "done" }
 
 /** The string's JSON escaping, without its quotes. */
@@ -119,7 +125,7 @@ export function createToolCallStreamer(options: {
           return false
         }
         pos = found.at + found.needle.length
-        state = found.needle === XML_START ? { at: "block", functions: 0 } : { at: "list", end: -1 }
+        state = found.needle === XML_START ? { at: "block", functions: 0 } : { at: "list" }
         return true
       }
 
@@ -205,53 +211,47 @@ export function createToolCallStreamer(options: {
 
       // LFM2's Python style.
       case "list": {
-        if (state.end < 0) state.end = m.indexOf(PY_END, pos)
-        const limit = state.end < 0 ? m.length : state.end
+        // The block ends at its end marker outside a call's values (parseToolCalls).
         const name = /([A-Za-z_][\w.-]*)\(/g
         name.lastIndex = pos
-        const match = name.exec(m)
-        const found = match && match.index + match[0].length <= limit ? match : null
-        if (!found) {
-          if (state.end < 0) {
-            // A name may still be being written at the end.
-            let start = m.length
-            while (start > pos && /[\w.-]/.test(m[start - 1] as string)) start--
-            pos = start
-            return false
-          }
-          pos = state.end + PY_END.length
+        const found = name.exec(m)
+        const marker = m.indexOf(PY_END, pos)
+        if (marker >= 0 && (!found || found.index > marker)) {
+          pos = marker + PY_END.length
           state = { at: "out" }
           return true
         }
+        if (!found) {
+          // The end marker, or a name, may still be being written at the end.
+          let start = m.length
+          while (start > pos && /[\w.-]/.test(m[start - 1] as string)) start--
+          pos = Math.min(start, held(m, pos, [PY_END]))
+          return false
+        }
         pos = found.index + found[0].length
-        if (!open(found[1])) return false
-        state = { at: "arguments", end: state.end }
+        if (!open(found[1] as string)) return false
+        state = { at: "arguments" }
         return true
       }
       case "arguments": {
-        if (state.end < 0) state.end = m.indexOf(PY_END, pos)
-        const body = state.end < 0 ? m : m.slice(0, state.end)
-        const rest = body.slice(pos)
+        const rest = m.slice(pos)
         const key = /^\s*([A-Za-z_]\w*)\s*=\s*/.exec(rest)
         if (!key) {
           // What can still become a key.
-          if (state.end < 0 && /^\s*(?:[A-Za-z_]\w*\s*)?$/.test(rest)) return false
+          if (/^\s*(?:[A-Za-z_]\w*\s*)?$/.test(rest)) return false
           // No argument here: the call ends.
           close()
-          state = { at: "after", end: state.end }
+          state = { at: "after" }
           return true
         }
-        if (key[0].length === rest.length) {
-          // The value's first character is still to come (none at all is a call the end reads).
-          if (state.end >= 0) state = { at: "done" }
-          return false
-        }
+        // The value's first character is still to come.
+        if (key[0].length === rest.length) return false
         const at = pos + key[0].length
-        const c = body[at]
+        const c = m[at]
         if (c === '"' || c === "'") {
           send(`${comma()}${JSON.stringify(key[1])}:"`)
           pos = at + 1
-          state = { at: "string", end: state.end, quote: c, sent: at + 1 }
+          state = { at: "string", quote: c, sent: at + 1 }
           return true
         }
         if (c === "[" || c === "{") {
@@ -259,29 +259,27 @@ export function createToolCallStreamer(options: {
           state = { at: "done" }
           return false
         }
-        const bare = /^[^,)]*/.exec(body.slice(at))?.[0] ?? ""
-        if (at + bare.length >= body.length && state.end < 0) return false
+        const bare = /^[^,)]*/.exec(m.slice(at))?.[0] ?? ""
+        if (at + bare.length >= m.length) return false
         send(`${comma()}${JSON.stringify(key[1])}:${JSON.stringify(parseValue(bare))}`)
         pos = at + bare.length
-        state = { at: "between", end: state.end }
+        state = { at: "between" }
         return true
       }
       case "string": {
-        if (state.end < 0) state.end = m.indexOf(PY_END, state.sent)
-        const body = state.end < 0 ? m : m.slice(0, state.end)
         let text = ""
         let i = state.sent
         // Where the last character read starts: a high surrogate waits there for its pair.
         let last = i
         let at = i
         let closed = false
-        while (i < body.length) {
-          const c = body[i] as string
+        while (i < m.length) {
+          const c = m[i] as string
           at = i
           if (c === "\\") {
-            const e = body[i + 1]
+            const e = m[i + 1]
             if (e === undefined) break
-            const hex = body.slice(i + 2, i + 6)
+            const hex = m.slice(i + 2, i + 6)
             if (e === "u" && /^[0-9a-fA-F]{4}$/.test(hex)) {
               text += String.fromCharCode(parseInt(hex, 16))
               last = at
@@ -289,20 +287,24 @@ export function createToolCallStreamer(options: {
               continue
             }
             // `\u` and the start of four hex digits may still be one character.
-            if (e === "u" && state.end < 0 && i + 2 + hex.length === body.length && /^[0-9a-fA-F]{0,3}$/.test(hex)) break
+            if (e === "u" && i + 2 + hex.length === m.length && /^[0-9a-fA-F]{0,3}$/.test(hex)) break
             text += e === "n" ? "\n" : e === "t" ? "\t" : e === "r" ? "\r" : e
             last = at
             i += 2
             continue
           }
           if (c === state.quote) {
-            const after = body.slice(i + 1)
             // The quote closes the string when what follows can come after one (tool-calls.ts's stringEnd).
-            if (VALUE_END.test(after) || (state.end >= 0 && /^\s*$/.test(after))) {
+            STRING_END.lastIndex = i + 1
+            if (STRING_END.test(m)) {
               closed = true
               break
             }
-            if (state.end < 0 && (VALUE_END_START.test(after) || PY_END.startsWith(after.trimStart()))) break
+            STRING_END_START.lastIndex = i + 1
+            BEFORE_MARKER.lastIndex = i + 1
+            BEFORE_MARKER.test(m)
+            const tail = m.length - BEFORE_MARKER.lastIndex < PY_END.length ? m.slice(BEFORE_MARKER.lastIndex) : null
+            if (STRING_END_START.test(m) || (tail !== null && PY_END.startsWith(tail))) break
           }
           text += c
           last = at
@@ -317,38 +319,36 @@ export function createToolCallStreamer(options: {
         if (!closed) return false
         send('"')
         pos = i + 1
-        state = { at: "between", end: state.end }
+        state = { at: "between" }
         return true
       }
       case "between": {
         // After a value: a comma and the next argument, or the call's end.
-        if (state.end < 0) state.end = m.indexOf(PY_END, pos)
-        const rest = (state.end < 0 ? m : m.slice(0, state.end)).slice(pos)
+        const rest = m.slice(pos)
         const separator = /^\s*,/.exec(rest)
         if (separator) {
           pos += separator[0].length
-          state = { at: "arguments", end: state.end }
+          state = { at: "arguments" }
           return true
         }
-        if (/^\s*$/.test(rest) && state.end < 0) return false
+        if (/^\s*$/.test(rest)) return false
         close()
-        state = { at: "after", end: state.end }
+        state = { at: "after" }
         return true
       }
       case "after": {
         // The next call starts after this one's closing parenthesis.
-        if (state.end < 0) state.end = m.indexOf(PY_END, pos)
-        const body = state.end < 0 ? m : m.slice(0, state.end)
-        const paren = body.indexOf(")", pos)
+        const paren = m.indexOf(")", pos)
         if (paren < 0) {
-          if (state.end < 0) return false
-          pos = state.end
-        } else pos = paren + 1
+          pos = m.length
+          return false
+        }
+        pos = paren + 1
         if (!options.parallel) {
           state = { at: "done" }
           return false
         }
-        state = { at: "list", end: state.end }
+        state = { at: "list" }
         return true
       }
       case "done":
@@ -376,7 +376,6 @@ export function createToolCallStreamer(options: {
         pos -= keep
         if ("start" in state) state.start -= keep
         if ("sent" in state) state.sent -= keep
-        if ("end" in state && state.end >= 0) state.end -= keep
       }
       return out
     },
