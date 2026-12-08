@@ -13,7 +13,13 @@ import { mayBeString, toolSchema } from "./tool-schemas.js"
  * written, as llama.cpp sends a cut-off call: the parameters finished, then
  * the open one's value as an open string, `{` for none yet.
  */
-export type ParsedToolCall = { name: string; args: Record<string, unknown>; partial?: string }
+export type ParsedToolCall = {
+  name: string
+  args: Record<string, unknown>
+  partial?: string
+  /** The arguments' JSON in the order the model wrote them (LFM3's and LFM2's markup), as they streamed. */
+  json?: string
+}
 
 /**
  * How a model writes tool calls. Qwen3.5 writes LFM3's XML; its template
@@ -76,7 +82,7 @@ function pythonToJson(text: string) {
 }
 
 /** A bare Python value: a number, True, None, a list… or else the text. */
-function parseValue(raw: string): unknown {
+export function parseValue(raw: string): unknown {
   const s = raw.trim()
   if (s === "True" || s === "true") return true
   if (s === "False" || s === "false") return false
@@ -93,7 +99,7 @@ function parseValue(raw: string): unknown {
 }
 
 /** An LFM3 XML parameter's value: JSON if it parses, else the text as it is. */
-function parseXmlValue(raw: string): unknown {
+export function parseXmlValue(raw: string): unknown {
   try {
     return JSON.parse(raw)
   } catch {
@@ -103,6 +109,10 @@ function parseXmlValue(raw: string): unknown {
 
 /** After an argument's value: the next argument (`, name=`), or the call's end. */
 const VALUE_END = /^\s*(?:,\s*[A-Za-z_]\w*\s*=|,?\s*\)|$)/
+/** The same in an LFM2 block, which may also end there (`]<|tool_call_end|>`, the call left open). */
+const BLOCK_VALUE_END = /^\s*(?:,\s*[A-Za-z_]\w*\s*=|,?\s*\)|(?:\]\s*)?<\|tool_call_end\|>|$)/
+/** LFM2's end marker. */
+const PY_END = "<|tool_call_end|>"
 /** After a string inside a list or dict: a separator or the bracket's end. */
 const INNER_END = /^\s*[,\]}:]/
 
@@ -113,17 +123,20 @@ const INNER_END = /^\s*[,\]}:]/
  * after one (`after`: an argument's end, or a list or dict separator);
  * otherwise it's part of the text.
  */
-function stringEnd(body: string, start: number, after = VALUE_END) {
+function stringEnd(body: string, start: number, after = VALUE_END, fallback = true) {
   const quote = body[start]
+  // `after` matched where it stands, without copying the rest of the body.
+  const at = new RegExp(after.source.replace(/^\^/, ""), "y")
   let last = -1
   for (let i = start + 1; i < body.length; i++) {
     if (body[i] === "\\") i++
     else if (body[i] === quote) {
-      if (after.test(body.slice(i + 1))) return i
+      at.lastIndex = i + 1
+      if (at.test(body)) return i
       last = i
     }
   }
-  return last
+  return fallback ? last : -1
 }
 
 /** Where a `[…]` or `{…}` starting at `body[start]` ends, strings skipped. */
@@ -141,14 +154,32 @@ function bracketEnd(body: string, start: number) {
   return -1
 }
 
-/** `[name(a="x", b=2), other()]` → calls. */
-function parsePythonic(body: string) {
-  const calls: Array<ParsedToolCall> = []
+/**
+ * `[name(a="x", b=2), other()]` → calls. `block`: `body` is an LFM2 block's
+ * text to the reply's end, and the block ends at the first end marker
+ * outside its values (`end`, -1 for none: the reply ended in the block), so
+ * a value may hold one, as the grammar lets it; a string the reply ends in
+ * is its value as written. `complete`: the call's closing parenthesis was
+ * written. A list or dict the body ends in ends the calls there.
+ */
+function parsePythonic(body: string, block = false) {
+  const calls: Array<ParsedToolCall & { complete: boolean }> = []
   const callStart = /([A-Za-z_][\w.-]*)\(/g
   let m: RegExpExecArray | null
-  while ((m = callStart.exec(body))) {
+  for (;;) {
+    const from = callStart.lastIndex
+    m = callStart.exec(body)
+    const marker = block ? body.indexOf(PY_END, from) : -1
+    if (marker >= 0 && (!m || m.index > marker)) return { calls, end: marker }
+    if (!m) return { calls, end: -1 }
     const args: Record<string, unknown> = {}
+    const written: Array<string> = []
+    const set = (key: string, value: unknown) => {
+      args[key] = value
+      written.push(`${JSON.stringify(key)}:${JSON.stringify(value)}`)
+    }
     let i = m.index + m[0].length
+    let stop = false
     for (;;) {
       const key = /^\s*([A-Za-z_]\w*)\s*=\s*/.exec(body.slice(i))
       if (!key) break
@@ -156,110 +187,220 @@ function parsePythonic(body: string) {
       const first = body[i]
       let end: number
       if (first === '"' || first === "'") {
-        end = stringEnd(body, i)
-        if (end < 0) break
-        args[key[1]] = stringText(body.slice(i, end + 1))
+        end = block ? stringEnd(body, i, BLOCK_VALUE_END, false) : stringEnd(body, i)
+        if (end < 0) {
+          // In a block: the reply ended in it.
+          if (block) set(key[1], stringText(body.slice(i) + first))
+          i = body.length
+          stop = true
+          break
+        }
+        set(key[1], stringText(body.slice(i, end + 1)))
       } else if (first === "[" || first === "{") {
         end = bracketEnd(body, i)
-        if (end < 0) break
-        args[key[1]] = parseValue(body.slice(i, end + 1))
+        if (end < 0) {
+          stop = true
+          break
+        }
+        set(key[1], parseValue(body.slice(i, end + 1)))
       } else {
-        const rest = /^[^,)]*/.exec(body.slice(i))?.[0] ?? ""
+        let rest = /^[^,)]*/.exec(body.slice(i))?.[0] ?? ""
+        // In a block, a bare value ends at the block's end marker.
+        if (block && rest.includes(PY_END)) rest = rest.slice(0, rest.indexOf(PY_END))
         end = i + rest.length - 1
-        args[key[1]] = parseValue(rest)
+        set(key[1], parseValue(rest))
       }
       i = end + 1
       const comma = /^\s*,/.exec(body.slice(i))
       if (!comma) break
       i += comma[0].length
     }
-    calls.push({ name: m[1], args })
-    // The next call starts after this one's closing parenthesis.
+    calls.push({ name: m[1], args, json: `{${written.join(",")}}`, complete: !stop && /^\s*\)/.test(body.slice(i)) })
+    if (stop) return { calls, end: -1 }
+    // The next call starts after this one's closing parenthesis, unless its block ends first.
     const close = body.indexOf(")", i)
-    callStart.lastIndex = close < 0 ? body.length : close + 1
+    const blockEnd = block ? body.indexOf(PY_END, i) : -1
+    if (blockEnd >= 0 && (close < 0 || blockEnd < close)) return { calls, end: blockEnd }
+    if (close < 0) return { calls, end: -1 }
+    callStart.lastIndex = close + 1
   }
-  return calls
+}
+
+
+/** Where a JSON call block's `</tool_call>` starts: the first outside its strings, or -1 where the text ends first. */
+function jsonBlockEnd(text: string, from: number) {
+  for (let i = from; i < text.length; i++) {
+    const c = text[i]
+    if (c === '"') {
+      for (i++; i < text.length && text[i] !== '"'; i++) if (text[i] === "\\") i++
+      if (i >= text.length) return -1
+    } else if (c === "<" && text.startsWith("</tool_call>", i)) return i
+  }
+  return -1
+}
+
+/** Where in `text`, from `from`, the first of `needles` starts. */
+export function firstOf(text: string, from: number, needles: ReadonlyArray<string>) {
+  let found: { at: number; needle: string } | null = null
+  for (const needle of needles) {
+    const at = text.indexOf(needle, from)
+    if (at >= 0 && (found === null || at < found.at)) found = { at, needle }
+  }
+  return found
 }
 
 /**
- * `<function=name><parameter=k>v</parameter></function>` → calls. With
- * `cut`, the text ends where the reply ran out of tokens: a function with
- * no closing tag is the call it cut off (see ParsedToolCall.partial). A
- * value whose parameter may be a string is the text as written, as
- * llama.cpp reads it (`123` stays "123" for a string); any other is JSON
- * where it parses.
+ * The calls of an LFM3 XML block whose text starts at `from` (past
+ * `<tool_call>`): `<function=name><parameter=k>v</parameter></function>`
+ * → calls, and where the block ends (past `</tool_call>`, or the text's
+ * end). Null where it isn't XML (no `<function=` before its end).
+ *
+ * A parameter's value runs to its `</parameter>`, so it may hold any other
+ * tag, as the grammar lets it (one newline after the opening tag and one
+ * before the closing one aren't the value's). A value whose parameter may
+ * be a string is the text as written, as llama.cpp reads it (`123` stays
+ * "123" for a string); any other is JSON where it parses. A reply that ends
+ * inside a value: with `cut` (out of tokens), the call is the one it cut off
+ * (see ParsedToolCall.partial); otherwise the value is what was written.
  */
-function parseXmlish(body: string, cut = false, tools: ReadonlyArray<ChatTool> = []) {
+const FUNCTION_TAG = /<function=([^>\n]+)>/y
+const PARAMETER_TAG = /<parameter=([^>\n]+)>\n?/y
+const JSON_BLOCK = /\s*\{/y
+
+function readXmlBlock(text: string, from: number, cut: boolean, tools: ReadonlyArray<ChatTool>) {
   const calls: Array<ParsedToolCall> = []
-  for (const f of body.matchAll(
-    /<function=([^>\n]+)>([\s\S]*?)(<\/function>|$)/g
-  )) {
+  let pos = from
+  // A block that opens with `{` is a JSON call, whatever tags its values quote.
+  JSON_BLOCK.lastIndex = from
+  if (JSON_BLOCK.test(text)) return null
+  for (;;) {
+    const next = firstOf(text, pos, ["<function=", "</tool_call>"])
+    if (!next) return calls.length ? { calls, end: text.length } : null
+    if (next.needle === "</tool_call>") return calls.length ? { calls, end: next.at + next.needle.length } : null
+    const tag = FUNCTION_TAG
+    tag.lastIndex = next.at
+    const tagMatch = tag.exec(text)
+    if (!tagMatch) {
+      pos = next.at + 1
+      continue
+    }
+    const name = (tagMatch[1] as string).trim()
+    const offered = tools.find((t) => t.function.name === name)
+    const tool = offered && toolSchema(offered)
+    const valueOf = (key: string, raw: string) => {
+      const declared = tool?.properties.find(([k]) => k === key)
+      return tool && declared && mayBeString(tool, declared[1]) ? raw : parseXmlValue(raw)
+    }
     const args: Record<string, unknown> = {}
     const written: Array<string> = []
-    let end = 0
-    const offered = tools.find((t) => t.function.name === f[1].trim())
-    const tool = offered && toolSchema(offered)
-    for (const p of f[2].matchAll(
-      /<parameter=([^>\n]+)>\n?([\s\S]*?)\n?<\/parameter>/g
-    )) {
-      const declared = tool?.properties.find(([name]) => name === p[1].trim())
-      const value = tool && declared && mayBeString(tool, declared[1]) ? p[2] : parseXmlValue(p[2])
-      args[p[1].trim()] = value
-      written.push(`${JSON.stringify(p[1].trim())}:${JSON.stringify(value)}`)
-      end = (p.index ?? 0) + p[0].length
+    let open: { key: string; raw: string } | null = null
+    let ended = false
+    pos = next.at + tagMatch[0].length
+    for (;;) {
+      const part = firstOf(text, pos, ["<parameter=", "</function>", "</tool_call>"])
+      if (!part) {
+        pos = text.length
+        break
+      }
+      if (part.needle !== "<parameter=") {
+        // The block's end ends its function too.
+        ended = true
+        pos = part.needle === "</function>" ? part.at + part.needle.length : part.at
+        break
+      }
+      PARAMETER_TAG.lastIndex = part.at
+      const param = PARAMETER_TAG.exec(text)
+      if (!param) {
+        pos = part.at + 1
+        continue
+      }
+      const key = param[1].trim()
+      const start = part.at + param[0].length
+      const close = text.indexOf("</parameter>", start)
+      if (close < 0) {
+        open = { key, raw: text.slice(start) }
+        pos = text.length
+        break
+      }
+      const raw = text.slice(start, close)
+      const value = valueOf(key, raw.endsWith("\n") ? raw.slice(0, -1) : raw)
+      args[key] = value
+      written.push(`${JSON.stringify(key)}:${JSON.stringify(value)}`)
+      pos = close + "</parameter>".length
     }
-    const call: ParsedToolCall = { name: f[1].trim(), args }
-    if (cut && !f[3]) {
+    const call: ParsedToolCall = { name, args }
+    if (!ended && cut) {
       // The parameter it was writing, if any: its value so far, as an open string.
-      const open = /<parameter=([^>\n]+)>\n?([\s\S]*)$/.exec(f[2].slice(end))
-      if (open) written.push(`${JSON.stringify(open[1].trim())}:${JSON.stringify(open[2]).slice(0, -1)}`)
+      if (open) written.push(`${JSON.stringify(open.key)}:${JSON.stringify(open.raw).slice(0, -1)}`)
       call.partial = `{${written.join(",")}`
+    } else {
+      if (open) {
+        const value = valueOf(open.key, open.raw)
+        args[open.key] = value
+        written.push(`${JSON.stringify(open.key)}:${JSON.stringify(value)}`)
+      }
+      call.json = `{${written.join(",")}}`
     }
     calls.push(call)
+    if (pos >= text.length) return { calls, end: text.length }
   }
-  return calls
 }
 
 /**
- * Every tool call in `text`, in LFM3's or LFM2's format. With `cut`, the
- * text ends where the reply ran out of tokens: a call it ends inside is
- * marked `partial` (LFM3's markup), or left out where its format can't say
- * what of it was written (the calls before it stand). `tools`, the offered
- * ones, decide how XML values read (see parseXmlish).
+ * Every tool call in `text`, in LFM3's or LFM2's format, in the order
+ * they're written. With `cut`, the text ends where the reply ran out of
+ * tokens: a call it ends inside is marked `partial` (LFM3's markup), or
+ * left out where its format can't say what of it was written (the calls
+ * before it stand). `tools`, the offered ones, decide how XML values read
+ * (see readXmlBlock).
  */
 export function parseToolCalls(text: string, cut = false, tools: ReadonlyArray<ChatTool> = []): Array<ParsedToolCall> {
   const calls: Array<ParsedToolCall> = []
-  for (const m of text.matchAll(/<tool_call>([\s\S]*?)(<\/tool_call>|$)/g)) {
-    const open = cut && !m[2]
-    const body = open ? m[1].trimStart() : m[1].trim()
-    if (body.includes("<function=")) {
-      calls.push(...parseXmlish(body, open, tools))
+  let pos = 0
+  for (;;) {
+    const start = firstOf(text, pos, ["<tool_call>", "<|tool_call_start|>"])
+    if (!start) return calls
+    const from = start.at + start.needle.length
+    if (start.needle === "<|tool_call_start|>") {
+      const block = parsePythonic(text.slice(from), true)
+      const open = block.end < 0
+      pos = open ? text.length : from + block.end + PY_END.length
+      for (const { complete, ...call } of block.calls) if (complete || !(open && cut)) calls.push(call)
       continue
     }
-    if (open) continue
+    const xml = readXmlBlock(text, from, cut, tools)
+    if (xml) {
+      calls.push(...xml.calls)
+      pos = xml.end
+      continue
+    }
+    // A JSON call ends at the first `</tool_call>` outside its strings, or with the reply where none
+    // is: no tag a string quotes ever ends it. A string the model left open reads the same as one
+    // that quotes tool markup, so what follows it is read as that string, and dropped with its block.
+    JSON_BLOCK.lastIndex = from
+    const json = JSON_BLOCK.test(text)
+    const close = json ? jsonBlockEnd(text, from) : text.indexOf("</tool_call>", from)
+    const open = close < 0
+    pos = open ? text.length : close + "</tool_call>".length
+    if (open && cut) continue
     // A `<tool_call>` that isn't LFM3's markup: JSON, or a Python-style call.
+    const body = text.slice(from, open ? text.length : close).trim()
     try {
-      const json = JSON.parse(body) as {
+      const call = JSON.parse(body) as {
         name: string
         arguments?: unknown
         parameters?: unknown
       }
       const args =
-        typeof json.arguments === "string"
-          ? JSON.parse(json.arguments)
-          : (json.arguments ?? json.parameters ?? {})
-      calls.push({ name: json.name, args: args as Record<string, unknown> })
+        typeof call.arguments === "string"
+          ? JSON.parse(call.arguments)
+          : (call.arguments ?? call.parameters ?? {})
+      calls.push({ name: call.name, args: args as Record<string, unknown> })
     } catch {
-      calls.push(...parsePythonic(body))
+      // JSON that doesn't parse is no call: its quoted text isn't read for Python-style ones.
+      if (!json) for (const { complete: _, ...call } of parsePythonic(body).calls) calls.push(call)
     }
   }
-  for (const m of text.matchAll(
-    /<\|tool_call_start\|>([\s\S]*?)(<\|tool_call_end\|>|$)/g
-  )) {
-    if (cut && !m[2]) continue
-    calls.push(...parsePythonic(m[1]))
-  }
-  return calls
 }
 
 /** Length of the longest end of `text` that could start one of `markers`. */
@@ -279,19 +420,22 @@ function partialMarker(text: string, markers: Array<string>) {
 export function createToolCallSplitter(markers: Array<string> = MARKERS) {
   let held = ""
   let markup: string | null = null
+  let added = ""
   return {
     push(text: string) {
       if (markup !== null) {
         markup += text
+        added = text
         return ""
       }
+      added = ""
       held += text
       const at = Math.min(
         ...markers.map((m) => held.indexOf(m)).filter((i) => i >= 0)
       )
       if (Number.isFinite(at)) {
         const before = held.slice(0, at)
-        markup = held.slice(at)
+        markup = added = held.slice(at)
         held = ""
         return before
       }
@@ -304,6 +448,10 @@ export function createToolCallSplitter(markers: Array<string> = MARKERS) {
       const rest = held
       held = ""
       return { text: rest, markup }
+    },
+    /** The tool-call markup the last push added. */
+    get added() {
+      return added
     }
   }
 }

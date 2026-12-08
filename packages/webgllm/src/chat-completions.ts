@@ -16,6 +16,7 @@ import type {
   ChatCompletionCreateParams,
   ChatCompletionUserContent,
   ChatCompletionMessageParam,
+  ChatCompletionChunkToolCall,
   ChatCompletionMessageToolCall,
   ChatCompletionTool,
   Completion,
@@ -28,6 +29,7 @@ import type { FinishReason as WorkerFinishReason, RunTimings, TokenLogprob, Tool
 import { createThinkingSplitter } from "./reply.js"
 import type { Sampling } from "./sampler.js"
 import type { ChatContentPart, ChatMessage, ChatTool } from "./tokenizer.js"
+import { createToolCallStreamer } from "./tool-call-stream.js"
 import { createToolCallSplitter, parseToolCalls } from "./tool-calls.js"
 import { closeObjects } from "./tool-choice.js"
 import type { ParsedToolCall, ToolFormat } from "./tool-calls.js"
@@ -459,6 +461,9 @@ export function randomId(prefix: string): string {
 /** A piece of the reply: thinking or answer text. */
 export type ReplyDelta = { reasoning_content: string } | { content: string }
 
+/** A piece of the reply as it streams: thinking, answer text, or a tool call's next piece (see tool-call-stream.ts). */
+export type StreamDelta = ReplyDelta | { tool_call: ChatCompletionChunkToolCall }
+
 /** How the worker ended a generation. */
 export type GenerationEnd = {
   finishReason: WorkerFinishReason
@@ -468,8 +473,10 @@ export type GenerationEnd = {
  * Reads the worker's raw text as it streams: thinking into
  * `reasoning_content`, the answer into `content` (shown as it comes, up to
  * the first tool call's markup), and the tool calls parsed once the reply
- * ends. Linear in the text: each piece is looked at once (the splitters
- * hold back only a possible partial tag).
+ * ends. With `streamToolCalls`, the calls also go out as they're written
+ * (see tool-call-stream.ts), and the reply's end sends the rest of each.
+ * Linear in the text: each piece is looked at once (the splitters hold back
+ * only a possible partial tag).
  */
 export function createReplyReader(options: {
   format?: ToolFormat
@@ -477,25 +484,31 @@ export function createReplyReader(options: {
   /** The offered tools: how their calls' values read (see parseToolCalls). */
   tools?: ReadonlyArray<ChatTool>
   parallelToolCalls?: boolean
+  /** Send tool calls' pieces as they're written (`tool_call` deltas). */
+  streamToolCalls?: boolean
   newId?: () => string
 }) {
   const thinking = createThinkingSplitter()
   const tools = options.parseTools ? createToolCallSplitter() : null
   const newId = options.newId ?? (() => randomId("call_"))
+  const streamer = tools && options.streamToolCalls
+    ? createToolCallStreamer({ tools: options.tools ?? [], parallel: options.parallelToolCalls !== false, newId })
+    : null
 
-  const read = (pieces: ReturnType<typeof thinking.push>, out: Array<ReplyDelta>) => {
+  const read = (pieces: ReturnType<typeof thinking.push>, out: Array<StreamDelta>) => {
     for (const piece of pieces) {
       if (piece.kind === "thinking") out.push({ reasoning_content: piece.text })
       else {
         const text = tools ? tools.push(piece.text) : piece.text
         if (text) out.push({ content: text })
+        if (streamer && tools?.added) for (const call of streamer.push(tools.added)) out.push({ tool_call: call })
       }
     }
     return out
   }
 
   return {
-    push(text: string): Array<ReplyDelta> {
+    push(text: string): Array<StreamDelta> {
       return read(thinking.push(text), [])
     },
     /**
@@ -508,28 +521,74 @@ export function createReplyReader(options: {
       malformed?: string
       finishReason: WorkerFinishReason
     } {
-      const deltas = read(thinking.flush(), [])
+      // The end streams no call pieces: what's left of the calls goes out with them (see unsent).
+      const deltas = read(thinking.flush(), []).filter((d): d is ReplyDelta => !("tool_call" in d))
       let calls: Array<ParsedToolCall> = []
       let malformed: string | undefined
+      // Out of tokens: a call it cut off is sent as written, as llama.cpp sends it (see
+      // finishReasonOf), and nothing in the reply is repaired (see planRepairs).
+      const cut = end.finishReason === "length"
       if (tools) {
         const { text, markup } = tools.flush()
         if (text) deltas.push({ content: text })
-        // Out of tokens: a call it cut off is sent as written, as llama.cpp sends it (see
-        // finishReasonOf), and nothing in the reply is repaired (see planRepairs).
-        const cut = end.finishReason === "length"
         calls = markup ? parseToolCalls(markup, cut, options.tools) : []
         if (markup && calls.length === 0 && !cut) malformed = markup
       }
       return { deltas, calls, ...(malformed !== undefined && { malformed }), finishReason: end.finishReason }
     },
-    /** Checked calls as OpenAI's tool calls (one only when parallel calls are off). */
+    /**
+     * Checked calls as OpenAI's tool calls (one only when parallel calls are
+     * off). A call that went out as it was written keeps its index, id and
+     * name; its arguments are as the end reads them where they go on from
+     * what went out (as they went out where they're the same values), or else
+     * as they went out, which is what a client holds.
+     */
     toolCalls(calls: Array<ParsedToolCall>): Array<ChatCompletionMessageToolCall> {
-      return (options.parallelToolCalls === false ? calls.slice(0, 1) : calls).map((call) => ({
-        id: newId(),
-        type: "function" as const,
-        function: { name: call.name, arguments: call.partial ?? JSON.stringify(call.args) }
-      }))
+      const kept = options.parallelToolCalls === false ? calls.slice(0, 1) : calls
+      const streamed = streamer?.calls ?? []
+      const out: Array<ChatCompletionMessageToolCall> = []
+      for (let i = 0; i < Math.max(kept.length, streamed.length); i++) {
+        const call = kept[i]
+        const written = call && (call.partial ?? call.json ?? JSON.stringify(call.args))
+        const sent = streamed[i]
+        if (!sent) {
+          if (call) out.push({ id: newId(), type: "function", function: { name: call.name, arguments: written as string } })
+          continue
+        }
+        let args = sent.arguments
+        if (call?.name === sent.name && written !== undefined && !(sent.closed && sameJson(sent.arguments, call.args)) && written.startsWith(sent.arguments)) args = written
+        out.push({ id: sent.id, type: "function", function: { name: sent.name, arguments: args } })
+      }
+      return out
+    },
+    /**
+     * What of `toolCalls` hasn't gone out yet, as stream pieces: a streamed
+     * call's arguments past what went out (where they go on from it), and
+     * every other call whole.
+     */
+    unsent(toolCalls: Array<ChatCompletionMessageToolCall>): Array<ChatCompletionChunkToolCall> {
+      const streamed = streamer?.calls ?? []
+      const out: Array<ChatCompletionChunkToolCall> = []
+      toolCalls.forEach((call, index) => {
+        const sent = streamed[index]
+        if (sent?.id !== call.id) {
+          out.push({ index, id: call.id, type: "function", function: { ...call.function } })
+          return
+        }
+        const rest = call.function.arguments.startsWith(sent.arguments) ? call.function.arguments.slice(sent.arguments.length) : ""
+        if (rest) out.push({ index, function: { arguments: rest } })
+      })
+      return out
     }
+  }
+}
+
+/** Whether arguments written as JSON hold the same values as `args`. */
+function sameJson(json: string, args: Record<string, unknown>) {
+  try {
+    return JSON.stringify(JSON.parse(json)) === JSON.stringify(args)
+  } catch {
+    return false
   }
 }
 
@@ -673,9 +732,7 @@ export function createChunkWriter(meta: { id: string; created: number; model: st
   return {
     /** Tokens' log probabilities, for the next chunk. */
     logprobs: (entries: ReadonlyArray<TokenLogprob> | undefined) => void (entries && unsent.push(...entries)),
-    delta: (delta: ReplyDelta) => chunk(delta),
-    toolCalls: (calls: Array<ChatCompletionMessageToolCall>) =>
-      calls.map((call, index) => chunk({ tool_calls: [{ index, id: call.id, type: "function", function: { ...call.function } }] })),
+    delta: (delta: StreamDelta) => chunk("tool_call" in delta ? { tool_calls: [delta.tool_call] } : delta),
     finish(reason: FinishReason, timings?: CompletionTimings): ChatCompletionChunk {
       const last = chunk({}, reason)
       return timings ? { ...last, timings } : last

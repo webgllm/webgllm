@@ -33,6 +33,18 @@ async function collect(stream: AsyncIterable<ChatCompletionChunk>) {
   return chunks
 }
 
+/** A stream's tool calls as an OpenAI client joins them: pieces by index. */
+function joinedCalls(chunks: Array<ChatCompletionChunk>) {
+  const calls: Array<{ id?: string; name?: string; arguments: string }> = []
+  for (const piece of chunks.flatMap((c) => c.choices[0]?.delta.tool_calls ?? [])) {
+    const call = (calls[piece.index] ??= { arguments: "" })
+    if (piece.id) call.id = piece.id
+    if (piece.function.name) call.name = piece.function.name
+    call.arguments += piece.function.arguments ?? ""
+  }
+  return calls
+}
+
 test("the instance has a baseURL and chat.completions.create, as an OpenAI client does", () => {
   const { llm: instance } = llm()
   assert.equal(instance.baseURL, "webgllm:")
@@ -73,16 +85,18 @@ test("streamed chunks: role first, content, tool calls, finish, usage", async ()
   })
   const chunks = await collect(stream)
   assert.deepEqual(chunks[0]?.choices[0]?.delta, { role: "assistant", content: "Let me check." })
+  // The call goes out as it's written: its id and name first, then its arguments in pieces.
   const call = chunks[1]?.choices[0]?.delta.tool_calls?.[0]
   assert.equal(call?.index, 0)
   assert.match(call?.id ?? "", /^call_/)
-  assert.deepEqual(call?.function, { name: "get_weather", arguments: '{"city":"Paris"}' })
-  assert.equal(chunks[2]?.choices[0]?.finish_reason, "tool_calls")
-  assert.equal(chunks[2]?.timings, undefined)
-  assert.deepEqual(chunks[3]?.choices, [])
-  assert.equal(chunks[3]?.usage?.completion_tokens, 3)
-  assert.equal(chunks[3]?.timings?.decode_ms, 20)
-  assert.equal(chunks.length, 4)
+  assert.deepEqual(call?.function, { name: "get_weather", arguments: "{" })
+  assert.deepEqual(joinedCalls(chunks), [{ id: call?.id, name: "get_weather", arguments: '{"city":"Paris"}' }])
+  const [finish, usage] = chunks.slice(-2)
+  assert.equal(finish?.choices[0]?.finish_reason, "tool_calls")
+  assert.equal(finish?.timings, undefined)
+  assert.deepEqual(usage?.choices, [])
+  assert.equal(usage?.usage?.completion_tokens, 3)
+  assert.equal(usage?.timings?.decode_ms, 20)
   assert.ok(chunks.every((c) => c.object === "chat.completion.chunk" && c.id === chunks[0]?.id))
 })
 
@@ -325,8 +339,7 @@ test("tool-call repair runs before a stream's tool calls, and valid calls aren't
     await client.chat.completions.create({ model: QWEN, messages: hi, tools: [weatherTool], stream: true, stream_options: { include_usage: true } })
   )
   assert.equal(workers.of(QWEN)!.generations().length, 1)
-  const call = chunks.flatMap((c) => c.choices[0]?.delta.tool_calls ?? [])[0]
-  assert.equal(call?.function?.arguments, '{"city":"Oslo"}')
+  assert.deepEqual(joinedCalls(chunks).map((c) => c.arguments), ['{"city":"Oslo"}'])
 })
 
 function recordEvents(client: WebGLLM) {
@@ -727,8 +740,7 @@ test("out of tokens after a finished call, inside a second one's opener: the fin
     assert.equal(completion.choices[0]?.finish_reason, "length")
     assert.deepEqual(completion.choices[0]?.message.tool_calls?.map((c) => c.function), [{ name: "get_weather", arguments: '{"city":"Tokyo"}' }])
     const chunks = await collect(await client.chat.completions.create({ ...body, stream: true }))
-    const streamed = chunks.flatMap((c) => c.choices[0]?.delta.tool_calls ?? []).map((c) => c.function)
-    assert.deepEqual(streamed, [{ name: "get_weather", arguments: '{"city":"Tokyo"}' }])
+    assert.deepEqual(joinedCalls(chunks).map(({ name, arguments: args }) => ({ name, arguments: args })), [{ name: "get_weather", arguments: '{"city":"Tokyo"}' }])
     assert.equal(chunks.at(-1)?.choices[0]?.finish_reason, "length")
   }
   // Cut inside a value: the value so far, as an open string.

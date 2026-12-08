@@ -1,0 +1,373 @@
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import { createReplyReader } from "./chat-completions.js"
+import type { StreamDelta } from "./chat-completions.js"
+import type { ChatCompletionChunkToolCall } from "./openai.js"
+import type { FinishReason } from "./protocol.js"
+import type { ChatTool } from "./tokenizer.js"
+
+const tools: Array<ChatTool> = [
+  {
+    type: "function",
+    function: {
+      name: "write_note",
+      parameters: {
+        type: "object",
+        properties: { title: { type: "string" }, body: { type: "string" }, count: { type: "integer" }, tags: { type: "array", items: { type: "string" } } }
+      }
+    }
+  },
+  { type: "function", function: { name: "now", parameters: { type: "object", properties: {} } } }
+]
+
+const ids = () => {
+  let n = 0
+  return () => `call_${n++}`
+}
+
+/**
+ * Reads `raw` in `pieces` as a stream does: what went out as the calls were
+ * written, what the end sends, and the calls the end reads (streamed and not).
+ */
+function stream(pieces: Array<string>, options: { format?: "lfm2" | "lfm3"; parallel?: boolean; finish?: FinishReason } = {}) {
+  const read = (streamToolCalls: boolean) => {
+    const reader = createReplyReader({ newId: ids(), parseTools: true, tools, streamToolCalls, format: options.format ?? "lfm3", ...(options.parallel === false && { parallelToolCalls: false }) })
+    const deltas: Array<StreamDelta> = pieces.flatMap((p) => reader.push(p))
+    const done = reader.finish({ finishReason: options.finish ?? "stop" })
+    const toolCalls = reader.toolCalls(done.calls)
+    return { deltas, done, toolCalls, unsent: reader.unsent(toolCalls) }
+  }
+  const streamed = read(true)
+  const whole = read(false)
+  const live = streamed.deltas.flatMap((d) => ("tool_call" in d ? [d.tool_call] : []))
+  // An OpenAI client's view: pieces joined by index.
+  const joined: Array<{ id?: string; name?: string; arguments: string }> = []
+  for (const piece of [...live, ...streamed.unsent] as Array<ChatCompletionChunkToolCall>) {
+    const call = (joined[piece.index] ??= { arguments: "" })
+    if (piece.id) call.id = piece.id
+    if (piece.function.name) call.name = piece.function.name
+    call.arguments += piece.function.arguments ?? ""
+  }
+  return { live, joined, toolCalls: streamed.toolCalls, whole: whole.toolCalls, content: streamed.deltas.flatMap((d) => ("content" in d ? [d.content] : [])).join("") }
+}
+
+/** Every way to split `raw` in two, and one character at a time. */
+const splits = (raw: string) => [[...raw], ...Array.from({ length: raw.length - 1 }, (_, i) => [raw.slice(0, i + 1), raw.slice(i + 1)])]
+
+/** What a client joins is the calls the end reads, as the reader reads them without streaming. */
+function assertSame(raw: string, options: Parameters<typeof stream>[1] = {}) {
+  for (const pieces of splits(raw)) {
+    const r = stream(pieces, options)
+    assert.deepEqual(r.joined, r.toolCalls.map((c) => ({ id: c.id, name: c.function.name, arguments: c.function.arguments })), JSON.stringify(pieces))
+    assert.deepEqual(r.toolCalls.map((c) => c.function), r.whole.map((c) => c.function), JSON.stringify(pieces))
+  }
+}
+
+const xml = (name: string, params: Array<[string, string]>) =>
+  `<tool_call>\n<function=${name}>\n${params.map(([k, v]) => `<parameter=${k}>\n${v}\n</parameter>\n`).join("")}</function>\n</tool_call>`
+
+test("an XML call's string values go out as they're written, other values once whole", () => {
+  const raw = `Noting.${xml("write_note", [["title", 'Say "hi" </b> \\ {x}'], ["count", "3"], ["tags", '["a", "b"]'], ["body", "line one\nline two\n"]])}`
+  const r = stream([...raw])
+  assert.equal(r.content, "Noting.")
+  assert.deepEqual(r.live[0], { index: 0, id: "call_0", type: "function", function: { name: "write_note", arguments: "{" } })
+  // The title arrives in many pieces, before the call ends.
+  assert.ok(r.live.filter((p) => p.function.arguments && !p.id).length > 10)
+  assert.equal(r.live.map((p) => p.function.arguments).join(""), '{"title":"Say \\"hi\\" </b> \\\\ {x}","count":3,"tags":["a","b"],"body":"line one\\nline two\\n"}')
+  assertSame(raw)
+})
+
+test("several XML calls each go out; with parallel calls off only the first", () => {
+  const raw = xml("write_note", [["title", "One"]]) + "\n" + xml("now", []) + "\n" + xml("write_note", [["title", "Two"], ["count", "2"]])
+  const r = stream([...raw])
+  assert.deepEqual(r.joined.map((c) => [c.id, c.name, c.arguments]), [["call_0", "write_note", '{"title":"One"}'], ["call_1", "now", "{}"], ["call_2", "write_note", '{"title":"Two","count":2}']])
+  assertSame(raw)
+  const one = stream([...raw], { parallel: false })
+  assert.deepEqual(one.joined.map((c) => c.arguments), ['{"title":"One"}'])
+  assertSame(raw, { parallel: false })
+})
+
+test("an XML call cut off by the token limit goes out as far as it was written, as the end reads it", () => {
+  const raw = xml("write_note", [["title", "Draft"], ["body", "It was a dark and storm"]]).split("storm")[0] + "storm"
+  const r = stream([...raw], { finish: "length" })
+  assert.equal(r.joined[0]?.arguments, '{"title":"Draft","body":"It was a dark and storm')
+  assertSame(raw, { finish: "length" })
+  // Cut inside a value that isn't a string: it goes out at the end, as the end reads it.
+  assertSame(xml("write_note", [["title", "x"], ["count", "12"]]).split("12")[0] + "1", { finish: "length" })
+})
+
+test("emoji and escapes split across pieces escape as the whole value does", () => {
+  assertSame(xml("write_note", [["title", "Party 🎉 time\ttab"]]))
+  assertSame(`<|tool_call_start|>[write_note(title="Party \\ud83c\\udf89 \\"q\\" it's", count=2)]<|tool_call_end|>`, { format: "lfm2" })
+})
+
+test("an LFM2 call's quoted values go out as they're written", () => {
+  const raw = `<|tool_call_start|>[write_note(title="Don't, \\"stop\\")", count=3, body='a "quote", b=1'), now()]<|tool_call_end|>`
+  const r = stream([...raw], { format: "lfm2" })
+  assert.ok(r.live.filter((p) => p.function.arguments && !p.id).length > 10)
+  assert.deepEqual(r.joined.map((c) => [c.name, c.arguments]), [["write_note", '{"title":"Don\'t, \\"stop\\")","count":3,"body":"a \\"quote\\", b=1"}'], ["now", "{}"]])
+  assertSame(raw, { format: "lfm2" })
+  assertSame(raw, { format: "lfm2", parallel: false })
+})
+
+test("an LFM2 list or dict value goes out with the reply's end", () => {
+  const raw = `<|tool_call_start|>[write_note(title="Tags", tags=['a', "b"]), now()]<|tool_call_end|>`
+  const r = stream([...raw], { format: "lfm2" })
+  // The title streamed; the list and the next call wait for the end.
+  assert.equal(r.live.map((p) => p.function.arguments).join(""), '{"title":"Tags"')
+  assert.deepEqual(r.joined.map((c) => c.arguments), ['{"title":"Tags","tags":["a","b"]}', "{}"])
+  assertSame(raw, { format: "lfm2" })
+})
+
+test("an LFM2 call cut off by the token limit stays as far as it went out", () => {
+  const raw = `<|tool_call_start|>[write_note(title="Half a tit`
+  const r = stream([...raw], { format: "lfm2", finish: "length" })
+  assert.deepEqual(r.toolCalls.map((c) => c.function), [{ name: "write_note", arguments: '{"title":"Half a tit' }])
+  assert.deepEqual(r.joined.map((c) => c.arguments), ['{"title":"Half a tit'])
+})
+
+test("a call block that isn't XML or Python style isn't streamed", () => {
+  const raw = '<tool_call>{"name": "write_note", "arguments": {"title": "J"}}</tool_call>'
+  const r = stream([...raw])
+  assert.deepEqual(r.live, [])
+  assert.deepEqual(r.joined.map((c) => [c.name, c.arguments]), [["write_note", '{"title":"J"}']])
+})
+
+test("a reply a stop string ends inside a value: the value is what was written, as it went out", () => {
+  const xmlRaw = "<tool_call>\n<function=write_note>\n<parameter=title>\nhello "
+  assertSame(xmlRaw)
+  assert.deepEqual(stream([...xmlRaw]).joined.map((c) => c.arguments), ['{"title":"hello "}'])
+  const pyRaw = '<|tool_call_start|>[write_note(title="hello '
+  assertSame(pyRaw, { format: "lfm2" })
+  assert.deepEqual(stream([...pyRaw], { format: "lfm2" }).joined.map((c) => c.arguments), ['{"title":"hello "}'])
+})
+
+test("a string value may hold any tag but its own closing one, as the grammar lets it", () => {
+  const raw = xml("write_note", [["body", "Example: </function> and </tool_call> and <parameter=x>"], ["count", "2"]]) + xml("now", [])
+  assertSame(raw)
+  assert.deepEqual(stream([...raw]).joined.map((c) => c.arguments), ['{"body":"Example: </function> and </tool_call> and <parameter=x>","count":2}', "{}"])
+})
+
+test("calls read in the order they're written, whatever their format, and keep the index they went out at", () => {
+  const mixed = `<|tool_call_start|>[now()]<|tool_call_end|>${xml("write_note", [["title", "A"]])}`
+  assertSame(mixed, { format: "lfm2" })
+  assert.deepEqual(stream([...mixed], { format: "lfm2" }).joined.map((c) => [c.name, c.arguments]), [["now", "{}"], ["write_note", '{"title":"A"}']])
+  const quoted = `<|tool_call_start|>[write_note(body="see ${xml("now", []).replaceAll('"', "'")}"), now()]<|tool_call_end|>`
+  assertSame(quoted, { format: "lfm2" })
+  assert.deepEqual(stream([...quoted], { format: "lfm2" }).joined.map((c) => c.name), ["write_note", "now"])
+})
+
+test("an LFM2 block the token limit cuts before its end marker keeps its finished calls", () => {
+  const raw = '<|tool_call_start|>[write_note(tags=["a","b"]), now()]'
+  assertSame(raw, { format: "lfm2", finish: "length" })
+  assert.deepEqual(stream([...raw], { format: "lfm2", finish: "length" }).joined.map((c) => [c.name, c.arguments]), [["write_note", '{"tags":["a","b"]}'], ["now", "{}"]])
+})
+
+test("an LFM2 list cut off unfinished ends its block: calls quoted inside it aren't calls", () => {
+  for (const finish of ["length", "stop"] as const) {
+    const r = stream(['<|tool_call_start|>[write_note(tags=["Use first() then now()'], { format: "lfm2", finish })
+    assert.deepEqual(r.toolCalls.map((c) => c.function.name), ["write_note"])
+  }
+})
+
+test("an LFM2 end marker split across pieces still ends its block", () => {
+  const raw = `<|tool_call_start|>[now()]<|tool_call_end|>${xml("write_note", [["body", "Example: format_date() returns today"]])}`
+  assertSame(raw, { format: "lfm2" })
+  assert.deepEqual(stream([...raw], { format: "lfm2" }).joined.map((c) => c.name), ["now", "write_note"])
+})
+
+test("an LFM2 end marker inside a quoted value is the value's text", () => {
+  const raw = '<|tool_call_start|>[write_note(body="use <|tool_call_end|> to end"), now()]<|tool_call_end|>'
+  assertSame(raw, { format: "lfm2" })
+  assert.deepEqual(stream([...raw], { format: "lfm2" }).joined.map((c) => c.arguments), ['{"body":"use <|tool_call_end|> to end"}', "{}"])
+})
+
+test("arguments keep the order they were written in, integer-named ones too", () => {
+  const raw = "<tool_call>\n<function=write_note>\n<parameter=title>\nOne\n</parameter>\n<parameter=0>\ntwo "
+  assertSame(raw)
+  assert.deepEqual(stream([...raw]).joined.map((c) => c.arguments), ['{"title":"One","0":"two "}'])
+  assertSame(xml("write_note", [["title", "One"], ["0", "two"]]))
+})
+
+test("a parameter name of any length", () => {
+  const long = "p".repeat(1014)
+  const raw = xml("write_note", [[long, "v"]])
+  assertSame(raw)
+  assert.deepEqual(stream([raw]).joined.map((c) => c.arguments), [`{"${long}":"v"}`])
+})
+
+test("a JSON call block is JSON, whatever tags its values quote", () => {
+  const raw = '<tool_call>{"name":"write_note","arguments":{"body":"show <function=now> as text"}}</tool_call>'
+  assertSame(raw)
+  assert.deepEqual(stream([...raw]).joined.map((c) => [c.name, c.arguments]), [["write_note", '{"body":"show <function=now> as text"}']])
+})
+
+test("an LFM2 call left without its ) ends at its block's end marker", () => {
+  const raw = '<|tool_call_start|>[write_note(body="A"]<|tool_call_end|><|tool_call_start|>[now()]<|tool_call_end|>'
+  assertSame(raw, { format: "lfm2" })
+  for (const pieces of [[raw], [...raw], raw.match(/.{1,4}/gs) as Array<string>])
+    assert.deepEqual(stream(pieces, { format: "lfm2" }).joined.map((c) => [c.name, c.arguments]), [["write_note", '{"body":"A"}'], ["now", "{}"]])
+})
+
+test("a JSON call block ends after its object, whatever its strings hold", () => {
+  const raw = '<tool_call>{"name":"write_note","arguments":{"body":"document now() and </tool_call>"}}</tool_call>'
+  assertSame(raw)
+  assert.deepEqual(stream([...raw]).joined.map((c) => [c.name, c.arguments]), [["write_note", '{"body":"document now() and </tool_call>"}']])
+})
+
+test("a bare LFM2 value ends at its block's end marker", () => {
+  const raw = "<|tool_call_start|>[write_note(count=2]<|tool_call_end|><|tool_call_start|>[now()]<|tool_call_end|>"
+  const bare = "<|tool_call_start|>[write_note(count=2<|tool_call_end|><|tool_call_start|>[now()]<|tool_call_end|>"
+  for (const text of [raw, bare]) {
+    assertSame(text, { format: "lfm2" })
+    for (const pieces of [[text], [...text], text.match(/.{1,4}/gs) as Array<string>])
+      assert.deepEqual(stream(pieces, { format: "lfm2" }).joined.map((c) => c.name), ["write_note", "now"])
+  }
+  assert.deepEqual(stream([bare], { format: "lfm2" }).joined.map((c) => c.arguments), ['{"count":2}', "{}"])
+})
+
+test("a JSON call block missing a brace ends at its </tool_call>, and the next block still reads", () => {
+  const raw = '<tool_call>{"name":"now","arguments":{}</tool_call><tool_call>{"name":"write_note","arguments":{"body":"document now()"}}</tool_call>'
+  assertSame(raw)
+  for (const pieces of [[raw], [...raw], raw.match(/.{1,4}/gs) as Array<string>])
+    assert.deepEqual(stream(pieces).joined.map((c) => [c.name, c.arguments]), [["write_note", '{"body":"document now()"}']])
+})
+
+test("a JSON call block with an unterminated string reads the next block as its string: neither is dispatched", () => {
+  const raw = '<tool_call>{"name":"write_note","arguments":{"body":"first note}}</tool_call><tool_call>{"name":"write_note","arguments":{"body":"actual second note"}}</tool_call>'
+  assertSame(raw)
+  for (const pieces of [[raw], [...raw], raw.match(/.{1,4}/gs) as Array<string>])
+    assert.deepEqual(stream(pieces).joined, [])
+  // A valid one whose string holds the marker still reads whole.
+  assertSame('<tool_call>{"name":"write_note","arguments":{"body":"a </tool_call> b"}}</tool_call>')
+})
+
+test("a whole JSON call the reply ends before its </tool_call> stays one block, whatever its strings hold", () => {
+  const raw = `<tool_call>{"name":"write_note","arguments":{"body":"end with </tool_call> then ${xml("now", []).replaceAll("\n", " ")}"}}`
+  for (const finish of ["length", "stop"] as const) {
+    assertSame(raw, { finish })
+    for (const pieces of [[raw], [...raw], raw.match(/.{1,4}/gs) as Array<string>])
+      assert.deepEqual(stream(pieces, { finish }).joined.map((c) => c.name), finish === "length" ? [] : ["write_note"])
+  }
+})
+
+test("tags quoted in a JSON call's finished strings never end its block, wherever the reply or its braces stop", () => {
+  const example = `end with </tool_call> then ${xml("now", []).replaceAll("\n", " ")}`
+  const whole = `<tool_call>{"name":"write_note","arguments":{"body":"${example}"}}`
+  // Cut after the object, before its last brace, and before both.
+  for (const raw of [whole, whole.slice(0, -1), whole.slice(0, -2)])
+    for (const finish of ["length", "stop"] as const) {
+      assertSame(raw, { finish })
+      for (const pieces of [[raw], [...raw], raw.match(/.{1,4}/gs) as Array<string>])
+        assert.ok(!stream(pieces, { finish }).joined.some((c) => c.name === "now"), `${finish} ${raw.slice(-12)}`)
+    }
+  // A brace missing before the block's own </tool_call>: the next block still reads, and no quoted call.
+  const raw = `${whole.slice(0, -1)}</tool_call><tool_call>{"name":"write_note","arguments":{"body":"second"}}</tool_call>`
+  assertSame(raw)
+  assert.deepEqual(stream([...raw]).joined.map((c) => [c.name, c.arguments]), [["write_note", '{"body":"second"}']])
+})
+
+test("wherever a two-field JSON call is cut, a call quoted in its finished string isn't read", () => {
+  const whole = `<tool_call>{"name":"write_note","arguments":{"body":"end with </tool_call> then ${xml("now", []).replaceAll("\n", " ")}","title":"T"}}</tool_call>`
+  const failures: Array<string> = []
+  for (let cut = "<tool_call>".length + 1; cut <= whole.length; cut++) {
+    const raw = whole.slice(0, cut)
+    for (const finish of ["length", "stop"] as const)
+      for (const pieces of [[raw], [...raw]]) {
+        const r = stream(pieces, { finish })
+        if (r.joined.some((c) => c.name === "now")) failures.push(`${finish} …${raw.slice(-16)}`)
+        assert.deepEqual(r.joined, r.toolCalls.map((c) => ({ id: c.id, name: c.function.name, arguments: c.function.arguments })))
+      }
+  }
+  assert.deepEqual(failures, [])
+})
+
+test("every cutoff of the malformed JSON blocks streams the calls the end reads, and never a quoted one", () => {
+  const second = '<tool_call>{"name":"write_note","arguments":{"body":"say now()"}}</tool_call>'
+  for (const whole of [
+    `<tool_call>{"name":"write_note","arguments":{"body":"first note}}</tool_call>${second}`,
+    `<tool_call>{"name":"now","arguments":{}</tool_call>${second}`,
+    `<tool_call>{"name":"write_note","arguments":{"body":"a </tool_call> b"}}</tool_call>${second}`,
+    `<tool_call>{"name":"write_note","arguments":{"body":"x </tool_call> <tool_call> <function=now> </function>"}} oops</tool_call>${second}`,
+    `<tool_call>{"name":"write_note","arguments":{"body":"x </tool_call> <tool_call> <function=now> </function> </tool_call>";"title":"T"}}</tool_call>${second}`,
+    `<tool_call>{"name":"write_note","arguments":{"body":"bad \\q </tool_call> <tool_call> <function=now> </function> </tool_call>"}}</tool_call>${second}`,
+    `<tool_call>{"name":"write_note","arguments":{"body":"x </tool_call> <tool_call> <function=now> </function> </tool_call>";"title":"y </tool_call> <tool_call> <function=now> </function> </tool_call>"}}</tool_call>${second}`
+  ])
+    for (let cut = 1; cut <= whole.length; cut++)
+      for (const finish of ["length", "stop"] as const) {
+        const r = stream([...whole.slice(0, cut)], { finish })
+        assert.deepEqual(r.joined, r.toolCalls.map((c) => ({ id: c.id, name: c.function.name, arguments: c.function.arguments })))
+        assert.ok(r.joined.every((c) => c.name === "write_note"), `${finish} …${whole.slice(cut - 16, cut)}`)
+        // Whole, the genuine second call is read, unless a string left open swallowed it (it may only be quoted).
+        if (cut === whole.length && !whole.includes("first note}}"))
+          assert.equal(r.joined.at(-1)?.arguments, '{"body":"say now()"}', whole)
+      }
+})
+
+test("a later field left open frees no call, neither one an earlier string quotes nor one its own string swallows", () => {
+  const example = `see </tool_call> ${xml("now", []).replaceAll("\n", " ")}`
+  const second = '<tool_call>{"name":"write_note","arguments":{"body":"second"}}</tool_call>'
+  const raw = `<tool_call>{"name":"write_note","arguments":{"body":"${example}","title":"T}}</tool_call>${second}`
+  assertSame(raw)
+  for (const pieces of [[raw], [...raw], raw.match(/.{1,4}/gs) as Array<string>]) assert.deepEqual(stream(pieces).joined, [])
+  for (let cut = 1; cut <= raw.length; cut++)
+    for (const finish of ["length", "stop"] as const) {
+      const r = stream([...raw.slice(0, cut)], { finish })
+      assert.deepEqual(r.joined, r.toolCalls.map((c) => ({ id: c.id, name: c.function.name, arguments: c.function.arguments })))
+      assert.ok(r.joined.every((c) => c.name === "write_note"), `${finish} …${raw.slice(cut - 16, cut)}`)
+    }
+})
+
+test("a JSON string the reply ends in holds whatever follows: a call after it isn't read", () => {
+  // A string left open before an XML or LFM2 call reads the same as a note quoting one the reply was cut in:
+  // the block stays open, and no call it may only quote is dispatched.
+  for (const body of ["first note}}", "first note"])
+    for (const [next, format] of [[xml("now", []), "lfm3"], ["<|tool_call_start|>[now()]<|tool_call_end|>", "lfm2"]] as const) {
+      const raw = `<tool_call>{"name":"write_note","arguments":{"body":"${body}</tool_call>${next}`
+      assertSame(raw, { format })
+      for (const pieces of [[raw], [...raw], raw.match(/.{1,4}/gs) as Array<string>]) assert.deepEqual(stream(pieces, { format }).joined, [])
+    }
+})
+
+test("a bad escape in a JSON string doesn't free a call quoted after it", () => {
+  const second = '<tool_call>{"name":"write_note","arguments":{"body":"second"}}</tool_call>'
+  const raw = `<tool_call>{"name":"write_note","arguments":{"body":"bad \\q then </tool_call> ${xml("now", []).replaceAll("\n", " ")}"}}</tool_call>${second}`
+  assertSame(raw)
+  for (const pieces of [[raw], [...raw], raw.match(/.{1,4}/gs) as Array<string>])
+    assert.deepEqual(stream(pieces).joined.map((c) => [c.name, c.arguments]), [["write_note", '{"body":"second"}']])
+})
+
+test("every cutoff of a JSON string left open before an XML or LFM2 call streams the calls the end reads, and no other", () => {
+  const open = '<tool_call>{"name":"write_note","arguments":{"body":"first note}}</tool_call>'
+  for (const [next, format] of [[xml("now", []), "lfm3"], ["<|tool_call_start|>[now()]<|tool_call_end|>", "lfm2"]] as const) {
+    const whole = open + next
+    for (let cut = 1; cut <= whole.length; cut++)
+      for (const finish of ["length", "stop"] as const) {
+        const r = stream([...whole.slice(0, cut)], { format, finish })
+        assert.deepEqual(r.joined, r.toolCalls.map((c) => ({ id: c.id, name: c.function.name, arguments: c.function.arguments })))
+        assert.ok(r.joined.every((c) => c.name === "now"), `${finish} …${whole.slice(cut - 16, cut)}`)
+      }
+  }
+})
+
+test("a reply cut inside a JSON string that documents tool markup dispatches no call it quotes", () => {
+  const whole = `<tool_call>{"name":"write_note","arguments":{"body":"End a call with }}</tool_call>, e.g. ${xml("now", []).replaceAll("\n", " ")} and so on."}}</tool_call>`
+  assert.deepEqual(stream([whole]).joined.map((c) => c.name), ["write_note"])
+  for (let cut = 1; cut <= whole.length; cut++)
+    for (const finish of ["length", "stop"] as const)
+      for (const pieces of [[whole.slice(0, cut)], [...whole.slice(0, cut)]]) {
+        const r = stream(pieces, { finish })
+        assert.deepEqual(r.joined, r.toolCalls.map((c) => ({ id: c.id, name: c.function.name, arguments: c.function.arguments })))
+        assert.ok(r.joined.every((c) => c.name === "write_note"), `${finish} …${whole.slice(cut - 16, cut)}`)
+      }
+})
+
+test("a separator error never ends a JSON block inside a string that closed", () => {
+  const raw = `<tool_call>{"name":"write_note","arguments":{"body":"End a call with }}</tool_call>, e.g. ${xml("now", []).replaceAll("\n", " ")}";"title":"T"}}</tool_call>`
+  for (const pieces of [[raw], [...raw], raw.match(/.{1,4}/gs) as Array<string>]) assert.deepEqual(stream(pieces).joined, [])
+})
+
+test("a missing comma never ends a JSON block at a marker a later string quotes", () => {
+  const raw = `<tool_call>{"name":"write_note","arguments":{"body":"B" "title":"see </tool_call> ${xml("now", []).replaceAll("\n", " ")}"}}</tool_call>`
+  for (const pieces of [[raw], [...raw], raw.match(/.{1,4}/gs) as Array<string>]) assert.deepEqual(stream(pieces).joined, [])
+})
