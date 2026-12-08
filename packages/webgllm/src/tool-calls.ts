@@ -226,16 +226,14 @@ function parsePythonic(body: string, block = false) {
   }
 }
 
-/** Past the end of the JSON object or array opened at `start`, strings skipped, or -1 where the text ends first. */
-function jsonEnd(text: string, start: number) {
-  let depth = 0
-  for (let i = start; i < text.length; i++) {
+/** Where a JSON call block's `</tool_call>` starts: the first outside its strings, or -1 where the text ends first. */
+function jsonBlockEnd(text: string, from: number) {
+  for (let i = from; i < text.length; i++) {
     const c = text[i]
     if (c === '"') {
       for (i++; i < text.length && text[i] !== '"'; i++) if (text[i] === "\\") i++
       if (i >= text.length) return -1
-    } else if (c === "{" || c === "[") depth++
-    else if ((c === "}" || c === "]") && --depth === 0) return i + 1
+    } else if (c === "<" && text.startsWith("</tool_call>", i)) return i
   }
   return -1
 }
@@ -375,28 +373,29 @@ export function parseToolCalls(text: string, cut = false, tools: ReadonlyArray<C
       pos = xml.end
       continue
     }
-    // A JSON call ends after its object: a `</tool_call>` its strings hold isn't the block's.
+    // A JSON call ends at the first `</tool_call>` outside its strings, its braces balanced or not.
     JSON_BLOCK.lastIndex = from
-    const object = JSON_BLOCK.test(text) ? jsonEnd(text, JSON_BLOCK.lastIndex - 1) : from
-    const close = object < 0 ? -1 : text.indexOf("</tool_call>", object)
+    const json = JSON_BLOCK.test(text)
+    const close = json ? jsonBlockEnd(text, from) : text.indexOf("</tool_call>", from)
     const open = close < 0
     pos = open ? text.length : close + "</tool_call>".length
     if (open && cut) continue
     // A `<tool_call>` that isn't LFM3's markup: JSON, or a Python-style call.
     const body = text.slice(from, open ? text.length : close).trim()
     try {
-      const json = JSON.parse(body) as {
+      const call = JSON.parse(body) as {
         name: string
         arguments?: unknown
         parameters?: unknown
       }
       const args =
-        typeof json.arguments === "string"
-          ? JSON.parse(json.arguments)
-          : (json.arguments ?? json.parameters ?? {})
-      calls.push({ name: json.name, args: args as Record<string, unknown> })
+        typeof call.arguments === "string"
+          ? JSON.parse(call.arguments)
+          : (call.arguments ?? call.parameters ?? {})
+      calls.push({ name: call.name, args: args as Record<string, unknown> })
     } catch {
-      for (const { complete: _, ...call } of parsePythonic(body).calls) calls.push(call)
+      // JSON that doesn't parse is no call: its quoted text isn't read for Python-style ones.
+      if (!json) for (const { complete: _, ...call } of parsePythonic(body).calls) calls.push(call)
     }
   }
 }

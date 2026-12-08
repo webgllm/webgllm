@@ -225,3 +225,10 @@ test("a bare LFM2 value ends at its block's end marker", () => {
   }
   assert.deepEqual(stream([bare], { format: "lfm2" }).joined.map((c) => c.arguments), ['{"count":2}', "{}"])
 })
+
+test("a JSON call block missing a brace ends at its </tool_call>, and the next block still reads", () => {
+  const raw = '<tool_call>{"name":"now","arguments":{}</tool_call><tool_call>{"name":"write_note","arguments":{"body":"document now()"}}</tool_call>'
+  assertSame(raw)
+  for (const pieces of [[raw], [...raw], raw.match(/.{1,4}/gs) as Array<string>])
+    assert.deepEqual(stream(pieces).joined.map((c) => [c.name, c.arguments]), [["write_note", '{"body":"document now()"}']])
+})
