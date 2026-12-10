@@ -21,6 +21,8 @@
  * followed plainly (allOf, a choice of several shapes), nothing is fixed.
  */
 
+import { numberBounded, numberBounds, numberByte, numberFits, type NumberBounds } from "./number-bounds.js"
+
 const QUOTE = 34
 const BACKSLASH = 92
 /** Stands for any byte past ASCII. */
@@ -304,6 +306,8 @@ class Position {
    * up to 20 spaces or tabs (its `space` rule), nothing else.
    */
   run: { space: boolean; newlines: number; indent: number } | null = null
+  /** A number the schema bounds, as written so far (see number-bounds.ts). */
+  number: { bounds: NumberBounds; text: string } | null = null
 
   /** With `ordered`, closed objects' keys are held to llama.cpp's order (see keyOrder), and whitespace to llama.cpp's grammar (see spaced, run): generation, not checking. */
   constructor(private readonly root: unknown, readonly ordered = false) {}
@@ -324,6 +328,7 @@ class Position {
     copy.ended = this.ended
     copy.spaced = this.spaced
     copy.run = this.run && { ...this.run }
+    copy.number = this.number && { ...this.number }
     return copy
   }
 
@@ -349,7 +354,7 @@ class Position {
   }
 
   /** The schema of the value that comes next. */
-  private valueSchema(): Record<string, unknown> | null {
+  valueSchema(): Record<string, unknown> | null {
     const top = this.frames[this.frames.length - 1]
     if (!top) return resolve(this.root, this.root)
     if (!top.schema) return null
@@ -365,11 +370,36 @@ class Position {
   /**
    * Takes one byte. True when it can't be written there: a backslash or a
    * byte past ASCII inside a string the schema fixes, a character past the
-   * open string's maxLength, or its closing quote before its minLength.
+   * open string's maxLength, or its closing quote before its minLength;
+   * outside strings, a number that can no longer end inside its bounds, or
+   * the end of one outside them (see number-bounds.ts).
    */
   feed(code: number): boolean {
+    if (this.inString) return this.feedString(code)
+    let outside = false
+    if (this.number) {
+      if (numberByte(code)) {
+        this.number.text += String.fromCharCode(code)
+        outside = !numberFits(this.number.text, this.number.bounds)
+      } else {
+        // The number ends at the byte after it.
+        outside = !numberFits(this.number.text, this.number.bounds, true)
+        this.number = null
+      }
+    } else if (code === 0x2d || (code >= 0x30 && code <= 0x39)) {
+      const bounds = numberBounds(this.valueSchema())
+      if (bounds) {
+        this.number = { bounds, text: String.fromCharCode(code) }
+        outside = !numberFits(this.number.text, bounds)
+      }
+    }
+    return this.feedStructure(code) || outside
+  }
+
+  /** Takes one byte inside a string (see feed). */
+  private feedString(code: number): boolean {
     const top = this.frames[this.frames.length - 1]
-    if (this.inString) {
+    {
       if (this.escaped) {
         this.escaped = false
         if (code === 0x75) {
@@ -440,6 +470,11 @@ class Position {
       }
       return long
     }
+  }
+
+  /** Takes one byte outside strings (see feed). */
+  private feedStructure(code: number): boolean {
+    const top = this.frames[this.frames.length - 1]
     // Whitespace after a value only before the end of what holds it (see spaced): when generating.
     if (this.ordered && isSpace(code)) {
       // llama.cpp's `space`: " " | "\n"{1,2} [ \t]{0,20}.
@@ -536,7 +571,7 @@ export function lengthBounds(schema: unknown, depth = 0): boolean {
   return Object.entries(schema).some(([key, value]) => key !== "enum" && key !== "const" && key !== "default" && key !== "examples" && lengthBounds(value, depth + 1))
 }
 
-/** Follows a generation's tokens and takes out of its masks what a fixed string can't hold, and what a bounded string can't. */
+/** Follows a generation's tokens and takes out of its masks what a fixed string can't hold, what a bounded string can't, and what takes a number out of its bounds. */
 export class FixedStrings {
   private position: Position
 
@@ -546,8 +581,8 @@ export class FixedStrings {
     /** Whether closed objects' keys are held to their order (see keyOrder). */
     ordered = false,
     position?: Position,
-    /** Whether the schema has string lengths, or keys in an order, to hold (see lengthBounds, keyOrder). */
-    private readonly bounded = schema !== undefined && (lengthBounds(schema) || (ordered && orderedKeys(schema)))
+    /** Whether the schema has string lengths, keys in an order, or numbers' bounds to hold (see lengthBounds, keyOrder, numberBounded). */
+    private readonly bounded = schema !== undefined && (lengthBounds(schema) || numberBounded(schema) || (ordered && orderedKeys(schema)))
   ) {
     this.position = position ?? new Position(schema, ordered)
   }
@@ -577,7 +612,9 @@ export class FixedStrings {
     const closing = spacing && p.inString
     // Whitespace runs held to llama.cpp's rule (see Position.run): a token with whitespace in it, outside strings.
     const runs = p.ordered
-    const near = left < this.tokens.longest || ordering
+    // A number the schema bounds, being written or about to be: any token may take it out of its bounds.
+    const numeric = this.bounded && !p.inString && (p.number !== null || numberBounds(p.valueSchema()) !== undefined)
+    const near = left < this.tokens.longest || ordering || numeric
     let out: Uint32Array | undefined
     for (let word = 0; word < mask.length; word++) {
       let bits = mask[word] & ((suspects ? suspects[word] : 0) | (short ? quotes[word] : 0) | (closing ? quotes[word] : 0) | (runs ? (p.inString ? quotes[word] & spaces[word] : spaces[word]) : 0) | (near ? ~0 : 0))
@@ -586,7 +623,7 @@ export class FixedStrings {
         bits ^= bit
         const token = (word << 5) + 31 - Math.clz32(bit)
         // (Near maxLength, a token no longer than what's left can't run past it, unless it's suspect anyway.)
-        if (near && !ordering && lengths[token] <= left && !((suspects ? suspects[word] : 0) & bit) && !(((short || closing) ? quotes[word] : 0) & bit) && !((runs ? spaces[word] : 0) & bit)) continue
+        if (near && !ordering && !numeric && lengths[token] <= left && !((suspects ? suspects[word] : 0) & bit) && !(((short || closing) ? quotes[word] : 0) & bit) && !((runs ? spaces[word] : 0) & bit)) continue
         if (!this.spoils(token)) continue
         out ??= mask.slice()
         out[word] &= ~bit
