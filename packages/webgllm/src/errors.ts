@@ -41,6 +41,24 @@ export function workerFailure(event: { message?: string; filename?: string }): W
   )
 }
 
+/** The most of a reply's text an error carries (see withOutputSoFar). */
+export const OUTPUT_SO_FAR_LIMIT = 500
+
+/**
+ * A reply's failure with what the model had written when it failed: the
+ * text as the worker sent it, markup and all, its last OUTPUT_SO_FAR_LIMIT
+ * characters (where it broke). Without it, an app that shows or logs a
+ * failed call ("The output can't satisfy the JSON Schema's …") can't tell
+ * what the model wrote. Aborts, and failures before any text, are as they
+ * were; a WebGLLMError keeps its code.
+ */
+export function withOutputSoFar(error: unknown, written: string): unknown {
+  if (!written || !(error instanceof Error) || error.name === "AbortError") return error
+  const tail = written.length > OUTPUT_SO_FAR_LIMIT ? `…${written.slice(-OUTPUT_SO_FAR_LIMIT)}` : written
+  const message = `${error.message} Output so far: \`${tail}\``
+  return error instanceof WebGLLMError ? new WebGLLMError(error.code, message, { cause: error }) : new Error(message, { cause: error })
+}
+
 /** A worker's failure: a WebGLLMError when it carries a code, else an Error. */
 export function workerError(message: string, code?: WorkerErrorCode): Error {
   return code ? new WebGLLMError(code, message) : new Error(message)

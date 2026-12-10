@@ -290,7 +290,7 @@ const walk = (c: Constraint, text: string) => {
   return "ok"
 }
 
-test("a value that breaks pattern or bounds fails fast instead of running on", async () => {
+test("a string that breaks its pattern fails fast instead of running on; a number is held to its bounds", async () => {
   const pattern = { type: "object", properties: { code: { type: "string", pattern: "^[A-Z]{3}$" } }, required: ["code"], additionalProperties: false }
   const good = await createConstraint({ schema: pattern, tokenizer })
   assert.equal(walk(good, '{"code": "CDG"}'), "ok")
@@ -310,8 +310,9 @@ test("a value that breaks pattern or bounds fails fast instead of running on", a
   assert.equal(walk(inRange, '{"days": 2}'), "ok")
   assert.equal(inRange.complete, true)
   inRange.dispose()
+  // The walker holds a number to its bounds (see number-bounds.ts): 7 is refused, not taken and failed on.
   const outOfRange = await createConstraint({ schema: days, tokenizer })
-  assert.throws(() => walk(outOfRange, '{"days": 7}'), (e: unknown) => e instanceof StructuredOutputError && e.code === "schema-mismatch")
+  assert.equal(walk(outOfRange, '{"days": 7}'), "refused 7")
   outOfRange.dispose()
 })
 

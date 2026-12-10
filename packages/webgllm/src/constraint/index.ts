@@ -256,8 +256,12 @@ function compactSchema(schema: unknown, compact: Layout): unknown {
  * so a value that has gone wrong can never close and generation runs to the
  * output limit (and those masks take 80 ms to seconds). Masks run on the
  * schema without them; a shadow interpreter with the full schema decides
- * whether a value may end, and fails fast when it can't. Remove this (and
- * the shadow in JsonConstraint) once that issue is fixed upstream.
+ * whether a value may end, and fails fast when it can't. Where the document
+ * walker reads the schema (see fixed-strings.ts), it holds numbers to their
+ * bounds itself (see number-bounds.ts), so the masks never let a number out
+ * of them; the shadow stays for patterns, formats and what it can't read.
+ * Remove this (and the shadow in JsonConstraint) once that issue is fixed
+ * upstream.
  */
 const UNPRUNED = new Set(["pattern", "format", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"])
 const SCHEMA_MAPS = ["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"]
