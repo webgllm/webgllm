@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { createConstraint, tokenAllowed, validateStructuredValue, type Constraint } from "./index.js"
+import { lengthBounds, orderedKeys } from "./fixed-strings.js"
 
 const EOS = 256
 // Every byte as a token, then tokens of several bytes as models have them.
@@ -312,4 +313,12 @@ test("a value may start with a colon, right after the key's or after a space, as
   assert.equal(spaced.complete, true)
   spaced.dispose()
   assert.equal(await validateStructuredValue(schema, { a: ":)", b: "x" }), true)
+})
+
+test("string lengths and key order are found under properties of any name, and not in literals", () => {
+  assert.equal(lengthBounds({ type: "object", properties: { default: { type: "string", maxLength: 3 } } }), true)
+  assert.equal(lengthBounds({ type: "string", examples: [{ maxLength: 3 }] }), false)
+  const closed = { type: "object", properties: { a: { type: "string" }, b: { type: "string" } }, required: ["a", "b"], additionalProperties: false }
+  assert.equal(orderedKeys({ type: "object", properties: { enum: closed } }), true)
+  assert.equal(orderedKeys({ type: "object", const: closed }), false)
 })

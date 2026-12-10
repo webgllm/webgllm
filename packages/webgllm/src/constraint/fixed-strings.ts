@@ -21,6 +21,7 @@
  * followed plainly (allOf, a choice of several shapes), nothing is fixed.
  */
 
+import { someSchema } from "./schema-walk.js"
 import { numberBounded, numberBounds, numberByte, numberFits, type NumberBounds } from "./number-bounds.js"
 
 const QUOTE = 34
@@ -559,21 +560,13 @@ class Position {
 }
 
 /** Whether a schema has a closed object of two or more plain keys anywhere (whose order is held: see keyOrder). */
-export function orderedKeys(schema: unknown, depth = 0): boolean {
-  if (depth > 64) return false
-  if (Array.isArray(schema)) return schema.some((item) => orderedKeys(item, depth + 1))
-  if (!isRecord(schema)) return false
-  if (keyOrder(schema)) return true
-  return Object.entries(schema).some(([key, value]) => key !== "enum" && key !== "const" && key !== "default" && key !== "examples" && orderedKeys(value, depth + 1))
+export function orderedKeys(schema: unknown): boolean {
+  return someSchema(schema, (node) => keyOrder(node) !== undefined)
 }
 
 /** Whether a schema has a minLength or maxLength anywhere. */
-export function lengthBounds(schema: unknown, depth = 0): boolean {
-  if (depth > 64) return false
-  if (Array.isArray(schema)) return schema.some((item) => lengthBounds(item, depth + 1))
-  if (!isRecord(schema)) return false
-  if (typeof schema.minLength === "number" || typeof schema.maxLength === "number") return true
-  return Object.entries(schema).some(([key, value]) => key !== "enum" && key !== "const" && key !== "default" && key !== "examples" && lengthBounds(value, depth + 1))
+export function lengthBounds(schema: unknown): boolean {
+  return someSchema(schema, (node) => typeof node.minLength === "number" || typeof node.maxLength === "number")
 }
 
 /** Follows a generation's tokens and takes out of its masks what a fixed string can't hold, what a bounded string can't, and what takes a number out of its bounds. */

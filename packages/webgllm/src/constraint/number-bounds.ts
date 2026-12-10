@@ -25,6 +25,8 @@
  * takes any spelling, `1e-7` too, and leaves the bounds to the full schema.
  */
 
+import { someSchema } from "./schema-walk.js"
+
 /** A number's bounds, as exact decimals (see Decimal). */
 export type NumberBounds = {
   integer: boolean
@@ -45,8 +47,6 @@ export type NumberBounds = {
 /** n / 10^scale, exact. */
 type Decimal = { n: bigint; scale: number }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  value !== null && typeof value === "object" && !Array.isArray(value)
 
 /** A finite JSON number's exact decimal value (String() writes the shortest one, maybe with an exponent). */
 function decimal(value: number): Decimal | undefined {
@@ -134,12 +134,8 @@ function readBounds(schema: Record<string, unknown>): NumberBounds | undefined {
 }
 
 /** Whether a schema bounds a number anywhere (see numberBounds). */
-export function numberBounded(schema: unknown, depth = 0): boolean {
-  if (depth > 64) return false
-  if (Array.isArray(schema)) return schema.some((item) => numberBounded(item, depth + 1))
-  if (!isRecord(schema)) return false
-  if (numberBounds(schema)) return true
-  return Object.entries(schema).some(([key, value]) => key !== "enum" && key !== "const" && key !== "default" && key !== "examples" && numberBounded(value, depth + 1))
+export function numberBounded(schema: unknown): boolean {
+  return someSchema(schema, (node) => numberBounds(node) !== undefined)
 }
 
 /** The bytes a number is written with, as far as the walker follows it. */

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { createConstraint, tokenAllowed, validateStructuredValue, type Constraint } from "./index.js"
-import { numberBounds, numberFits } from "./number-bounds.js"
+import { numberBounded, numberBounds, numberFits } from "./number-bounds.js"
 
 const EOS = 256
 const encoder = new TextEncoder()
@@ -209,4 +209,18 @@ test("a large bound is quick: intervals are tested as they come", () => {
   assert.ok(performance.now() - started < 500, `${(performance.now() - started).toFixed(0)} ms for 2000 checks`)
   assert.equal(numberFits("-1", huge), false)
   assert.equal(numberFits("1".repeat(310), huge), false)
+})
+
+test("a property named default, enum, const or examples is a schema like any other: its bounds are held", async () => {
+  for (const name of ["default", "enum", "const", "examples"]) {
+    const c = await createConstraint({ schema: { type: "object", properties: { [name]: { type: "integer", minimum: 1 } }, required: [name], additionalProperties: false }, tokenizer })
+    accept(c, `{"${name}": `)
+    assert.equal(allows(c, byte("0")), false, name)
+    accept(c, "1}")
+    assert.equal(c.complete, true)
+    c.dispose()
+  }
+  // A literal that looks like a schema is never read as one.
+  assert.equal(numberBounded({ type: "object", default: { type: "integer", minimum: 1 }, examples: [{ type: "integer", minimum: 1 }] }), false)
+  assert.equal(numberBounded({ $defs: { default: { type: "integer", minimum: 1 } } }), true)
 })
