@@ -494,3 +494,21 @@ export function withCallsInText<M extends { content: unknown; tool_calls?: Array
     return { ...rest, content: m.content + formatLfm2ToolCalls(tool_calls.map((c) => ({ name: c.function.name, args: c.function.arguments }))) } as M
   })
 }
+
+/**
+ * The chat for LFM3's template (`toolFormat` "lfm3", the VL builds too): an
+ * assistant turn that only calls tools gets a space for its text. With no
+ * text the template writes it `<think></think><tool_call>…`, and a turn with
+ * no thinking opens the same `<think></think>` (thinking off, or a zero
+ * budget). After a tool result LFM3 then called a tool again instead of
+ * replying: DeckGen's Gen, after a description change, called again 6 of 6
+ * times, in llama.cpp too. Written `<think></think> <tool_call>…`, it replied
+ * 6 of 6, in both. (`.`, newlines and thinking with no text still looped.)
+ */
+export function withSpaceBeforeCalls<M extends { role: string; content: unknown; tool_calls?: ReadonlyArray<unknown> }>(
+  chat: Array<M>,
+  format: ToolFormat
+): Array<M> {
+  if (format !== "lfm3") return chat
+  return chat.map((m) => (m.role === "assistant" && m.tool_calls?.length && !m.content ? { ...m, content: " " } : m))
+}
