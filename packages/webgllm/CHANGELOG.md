@@ -1,3 +1,19 @@
+## 0.3.19 (2026-12-10)
+
+### 🚀 Features
+
+- a reply that fails carries what the model had written ([9535ec4](https://github.com/webgllm/webgllm/commit/9535ec4))
+
+### 🩹 Fixes
+
+- **constraint:** schemas found by their keywords, so a property named default, enum, const or examples is held too ([97983fe](https://github.com/webgllm/webgllm/commit/97983fe))
+- **constraint:** number bounds held only when generating, from tokens that start a number partway, for nullable types and numeric enums; a failed repair carries its output ([4457c7e](https://github.com/webgllm/webgllm/commit/4457c7e))
+- **constraint:** numbers held to their bounds as they're written, so a bounded number can't fail the call ([3026ecc](https://github.com/webgllm/webgllm/commit/3026ecc))
+
+### ❤️ Thank You
+
+- daveycodez
+
 ## 0.3.18 (2026-12-08)
 
 ### 🚀 Features
