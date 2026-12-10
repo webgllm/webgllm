@@ -48,6 +48,8 @@ export type FixedStringTokens = {
   quoted: Uint32Array
   /** Tokens with a quote: the ones that can open or close a string. */
   quotes: Uint32Array
+  /** Tokens with a digit or a minus: the ones that can start a number. */
+  numerals: Uint32Array
   /** Each token's length in bytes (0 for a special token), and the longest. */
   lengths: Uint16Array
   longest: number
@@ -125,7 +127,7 @@ function read(source: Record<string, unknown>, vocabSize: number): FixedStringTo
     }
   }
   const words = Math.ceil(vocabSize / 32)
-  const escapes = new Uint32Array(words), quoted = new Uint32Array(words), quotes = new Uint32Array(words), spaces = new Uint32Array(words)
+  const escapes = new Uint32Array(words), quoted = new Uint32Array(words), quotes = new Uint32Array(words), spaces = new Uint32Array(words), numerals = new Uint32Array(words)
   const lengths = new Uint16Array(vocabSize)
   let longest = 0
   const single = new Set<number>()
@@ -135,12 +137,14 @@ function read(source: Record<string, unknown>, vocabSize: number): FixedStringTo
     lengths[id] = Math.min(token.length, 0xffff)
     longest = Math.max(longest, token.length)
     if (token.length === 1) single.add(token[0])
-    let escape = false, quote = false, space = false
+    let escape = false, quote = false, space = false, numeral = false
     for (let i = 0; i < token.length; i++) {
       if (token[i] === BACKSLASH || token[i] >= HIGH) escape = true
       else if (token[i] === QUOTE) quote = true
       else if (isSpace(token[i])) space = true
+      else if ((token[i] >= 0x30 && token[i] <= 0x39) || token[i] === 0x2d) numeral = true
     }
+    if (numeral) numerals[id >>> 5] |= 1 << (id & 31)
     if (space) spaces[id >>> 5] |= 1 << (id & 31)
     if (quote) quotes[id >>> 5] |= 1 << (id & 31)
     if (!escape) continue
@@ -148,7 +152,7 @@ function read(source: Record<string, unknown>, vocabSize: number): FixedStringTo
     if (quote) quoted[id >>> 5] |= 1 << (id & 31)
   }
   for (let byte = 0x20; byte <= 0x7e; byte++) if (byte !== BACKSLASH && !single.has(byte)) return null
-  return { codes, escapes, quoted, quotes, spaces, lengths, longest }
+  return { codes, escapes, quoted, quotes, spaces, numerals, lengths, longest }
 }
 
 /** A JSON pointer's target in the schema (`#/$defs/name`), or undefined. */
@@ -377,6 +381,7 @@ class Position {
   feed(code: number): boolean {
     if (this.inString) return this.feedString(code)
     let outside = false
+    // Numbers held to their bounds when generating only: a parsed value is checked in any spelling (see number-bounds.ts).
     if (this.number) {
       if (numberByte(code)) {
         this.number.text += String.fromCharCode(code)
@@ -386,7 +391,7 @@ class Position {
         outside = !numberFits(this.number.text, this.number.bounds, true)
         this.number = null
       }
-    } else if (code === 0x2d || (code >= 0x30 && code <= 0x39)) {
+    } else if (this.ordered && (code === 0x2d || (code >= 0x30 && code <= 0x39))) {
       const bounds = numberBounds(this.valueSchema())
       if (bounds) {
         this.number = { bounds, text: String.fromCharCode(code) }
@@ -582,7 +587,9 @@ export class FixedStrings {
     ordered = false,
     position?: Position,
     /** Whether the schema has string lengths, keys in an order, or numbers' bounds to hold (see lengthBounds, keyOrder, numberBounded). */
-    private readonly bounded = schema !== undefined && (lengthBounds(schema) || numberBounded(schema) || (ordered && orderedKeys(schema)))
+    private readonly bounded = schema !== undefined && (lengthBounds(schema) || (ordered && (numberBounded(schema) || orderedKeys(schema)))),
+    /** Whether the schema has numbers' bounds to hold, when generating (see number-bounds.ts). */
+    private readonly numbers = schema !== undefined && ordered && numberBounded(schema)
   ) {
     this.position = position ?? new Position(schema, ordered)
   }
@@ -595,7 +602,7 @@ export class FixedStrings {
    */
   filter(mask: Uint32Array): Uint32Array {
     const p = this.position
-    const { escapes, quoted, quotes, spaces, lengths } = this.tokens
+    const { escapes, quoted, quotes, spaces, numerals, lengths } = this.tokens
     // Inside a fixed string any escape does. Elsewhere (a free string too) only one
     // that has a quote can get into a fixed string, or into a bounded one and break its bounds.
     const suspects = p.inString && p.fixed ? escapes : this.bounded ? quotes : quoted
@@ -613,17 +620,20 @@ export class FixedStrings {
     // Whitespace runs held to llama.cpp's rule (see Position.run): a token with whitespace in it, outside strings.
     const runs = p.ordered
     // A number the schema bounds, being written or about to be: any token may take it out of its bounds.
-    const numeric = this.bounded && !p.inString && (p.number !== null || numberBounds(p.valueSchema()) !== undefined)
+    const numeric = this.numbers && !p.inString && (p.number !== null || numberBounds(p.valueSchema()) !== undefined)
+    // Elsewhere, a token may still start one partway through its bytes (`[-`, `": 0`): those with a digit or
+    // a minus (inside a string, only those that also close it).
+    const entering = this.numbers && !numeric
     const near = left < this.tokens.longest || ordering || numeric
     let out: Uint32Array | undefined
     for (let word = 0; word < mask.length; word++) {
-      let bits = mask[word] & ((suspects ? suspects[word] : 0) | (short ? quotes[word] : 0) | (closing ? quotes[word] : 0) | (runs ? (p.inString ? quotes[word] & spaces[word] : spaces[word]) : 0) | (near ? ~0 : 0))
+      let bits = mask[word] & ((suspects ? suspects[word] : 0) | (short ? quotes[word] : 0) | (closing ? quotes[word] : 0) | (runs ? (p.inString ? quotes[word] & spaces[word] : spaces[word]) : 0) | (entering ? (p.inString ? quotes[word] & numerals[word] : numerals[word]) : 0) | (near ? ~0 : 0))
       while (bits !== 0) {
         const bit = bits & -bits
         bits ^= bit
         const token = (word << 5) + 31 - Math.clz32(bit)
         // (Near maxLength, a token no longer than what's left can't run past it, unless it's suspect anyway.)
-        if (near && !ordering && !numeric && lengths[token] <= left && !((suspects ? suspects[word] : 0) & bit) && !(((short || closing) ? quotes[word] : 0) & bit) && !((runs ? spaces[word] : 0) & bit)) continue
+        if (near && !ordering && !numeric && lengths[token] <= left && !((suspects ? suspects[word] : 0) & bit) && !(((short || closing) ? quotes[word] : 0) & bit) && !((runs ? spaces[word] : 0) & bit) && !((entering ? numerals[word] : 0) & bit)) continue
         if (!this.spoils(token)) continue
         out ??= mask.slice()
         out[word] &= ~bit
@@ -646,6 +656,6 @@ export class FixedStrings {
   }
 
   clone(): FixedStrings {
-    return new FixedStrings(this.tokens, undefined, false, this.position.clone(), this.bounded)
+    return new FixedStrings(this.tokens, undefined, false, this.position.clone(), this.bounded, this.numbers)
   }
 }

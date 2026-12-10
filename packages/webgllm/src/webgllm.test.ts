@@ -344,6 +344,24 @@ test("tool-call repair: arguments that fail the schema are generated again for t
   assert.equal(completion.usage.prompt_tokens, 2 * STATS.inputTokens)
 })
 
+test("tool-call repair: a repair that fails carries what it had written, streamed or not", async () => {
+  const message = "The output can't satisfy the JSON Schema's pattern, format or numeric constraints."
+  const partial = "<tool_call>\n<function=get_weather>\n<parameter=city>\nPar"
+  for (const stream of [false, true]) {
+    // The first reply's call fails the schema; the repair (held open) writes part of a call, then fails.
+    const { llm: client, workers } = llm({ reply: (request) => (request.toolChoice ? undefined : { tokens: [qwenCall("<parameter=town>\nParis\n</parameter>")] }) })
+    const request = client.chat.completions.create({ model: QWEN, messages: hi, tools: [weatherTool], repair_tool_calls: true, ...(stream && { stream: true as const }) })
+    const result = stream ? request.then((chunks) => collect(chunks as AsyncIterable<ChatCompletionChunk>)) : request
+    let worker: FakeWorker | undefined
+    for (let i = 0; i < 20 && !(worker = workers.of(QWEN))?.generations()[1]; i++) await settle()
+    const repair = worker!.generations()[1]!
+    worker!.emit({ type: "token", id: repair.id, text: partial })
+    worker!.emit({ type: "error", id: repair.id, message, code: "invalid-output" })
+    await assert.rejects(result, (error: unknown) =>
+      error instanceof WebGLLMError && error.code === "invalid-output" && error.message === `${message} Output so far: \`${partial}\``)
+  }
+})
+
 test("tool-call repair: unknown tools and unparsed markup are called again with any tool; off (the default) returns them as written", async () => {
   const forced = (request: { toolChoice?: unknown }) =>
     request.toolChoice ? { tokens: [qwenCall("<parameter=city>\nRome\n</parameter>")] } : undefined

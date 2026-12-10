@@ -493,14 +493,21 @@ class Completions {
         throwIfAborted(signal)
         // The call is read from the repair's reply as any reply's is; its text and thinking aren't shown.
         const reader = createReplyReader({ format: modelMeta(plan.model).toolFormat ?? "lfm3", parseTools: true, parallelToolCalls: false, tools: plan.generate.tools })
+        let written = ""
         const end = await abortable(
           this.pool.generate(plan.model, repairRequest(plan, repair), {
             contextLength: this.llm.contextLength,
-            onToken: (text) => void reader.push(text),
+            onToken: (text) => {
+              written = keepTail(written + text)
+              reader.push(text)
+            },
             ...(signal && { signal })
           }),
           signal
-        )
+        ).catch((error: unknown) => {
+          // What the repair had written: it's the generation that failed.
+          throw withOutputSoFar(error, written)
+        })
         const done = reader.finish(end)
         const [call] = done.calls
         repairs.push(end.stats)

@@ -1,12 +1,12 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { createConstraint, tokenAllowed, type Constraint } from "./index.js"
+import { createConstraint, tokenAllowed, validateStructuredValue, type Constraint } from "./index.js"
 import { numberBounds, numberFits } from "./number-bounds.js"
 
 const EOS = 256
 const encoder = new TextEncoder()
 // Every byte as a token, then tokens of several bytes as models have them.
-const EXTRA = [" 0", "0,", " \"\",", "62", "-1", "1}", "1.5"]
+const EXTRA = [" 0", "0,", " \"\",", "62", "-1", "1}", "1.5", "[-", "[1", '": 0', '": 2', "0}"]
 const tokenizer = {
   tokens: [...Array.from({ length: 257 }, (_, id) => (id === EOS ? [] : [id])), ...EXTRA.map((text) => [...encoder.encode(text)])],
   eos_token_id: EOS,
@@ -76,10 +76,14 @@ test("a number that can still reach its bounds fits; one that can't, or ends out
   assert.equal(fits({ type: "number", minimum: 1e-7 }, "0.0000001", true), true)
 })
 
-test("only numbers the walker can hold have bounds: an integer or number type, no enum or const", () => {
+test("only numbers the walker can hold have bounds: one integer or number type (null beside it too), or numeric values", () => {
   assert.equal(numberBounds({ type: "integer" }), undefined)
   assert.equal(numberBounds({ type: "string", minimum: 1 }), undefined)
-  assert.equal(numberBounds({ type: "integer", minimum: 1, enum: [1, 2] }), undefined)
+  assert.equal(numberBounds({ type: ["integer", "string"], minimum: 1 }), undefined)
+  assert.ok(numberBounds({ type: ["integer", "null"], minimum: 1 }))
+  assert.deepEqual(numberBounds({ type: "integer", minimum: 2, enum: [1, 2, 2.5, "3"] })?.values, ["2"])
+  assert.deepEqual(numberBounds({ enum: ["a", 0.5] })?.values, ["0.5"])
+  assert.equal(numberBounds({ enum: ["a", "b"] }), undefined)
   assert.equal(numberBounds({ type: "number", multipleOf: 0.5 }), undefined, "a number's multipleOf stays with the full schema")
   assert.ok(numberBounds({ type: "integer", multipleOf: 3 }))
 })
@@ -147,4 +151,62 @@ test("a number's bounds in a nullable choice and through a $ref are held too", a
   accept(c, "3}")
   assert.equal(c.complete, true)
   c.dispose()
+})
+
+test("a token that starts a bounded number partway through its bytes is held too", async () => {
+  // LFM3's token 43140 is `[-`: taken first in an array of positive integers, it left no way to go on.
+  const c = await createConstraint({ schema: { type: "array", items: { type: "integer", minimum: 1 } }, tokenizer })
+  assert.equal(allows(c, extra("[-")), false)
+  assert.equal(allows(c, extra("[1")), true)
+  c.dispose()
+  const key = await createConstraint({ schema: { type: "object", properties: { quantity: { type: "integer", minimum: 1 } }, required: ["quantity"], additionalProperties: false }, tokenizer })
+  accept(key, '{"quantity')
+  assert.equal(allows(key, extra('": 0')), false, "the key's closing quote, then the number")
+  assert.equal(allows(key, extra('": 2')), true)
+  key.dispose()
+})
+
+test("a nullable integer, and a numeric enum or const, are held as well", async () => {
+  const nullable = await createConstraint({ schema: { type: "object", properties: { n: { type: ["integer", "null"], minimum: 1 } }, required: ["n"], additionalProperties: false }, tokenizer })
+  accept(nullable, '{"n": ')
+  assert.equal(allows(nullable, byte("0")), false)
+  assert.equal(allows(nullable, byte("n")), true, "null stays")
+  accept(nullable, "2}")
+  assert.equal(nullable.complete, true)
+  nullable.dispose()
+
+  const listed = await createConstraint({ schema: { type: "object", properties: { n: { type: "integer", minimum: 2, enum: [1, 2, 3, 30] } }, required: ["n"], additionalProperties: false }, tokenizer })
+  accept(listed, '{"n": ')
+  assert.equal(allows(listed, byte("0")), false)
+  assert.equal(allows(listed, byte("1")), false, "1 is below the minimum")
+  assert.equal(allows(listed, byte("4")), false)
+  accept(listed, "3")
+  assert.equal(allows(listed, byte("}")), true)
+  assert.equal(allows(listed, extra("0}")), true, "30")
+  assert.equal(allows(listed, byte("1")), false)
+  listed.dispose()
+
+  const constant = await createConstraint({ schema: { type: "array", items: { const: 7 } }, tokenizer })
+  accept(constant, "[")
+  assert.equal(allows(constant, byte("8")), false)
+  accept(constant, "7]")
+  assert.equal(constant.complete, true)
+  constant.dispose()
+})
+
+test("checking a parsed value takes any spelling of a number the schema allows", async () => {
+  // JSON.stringify(0.0000001) is 1e-7: valid, though a bounded number is generated without an exponent.
+  assert.equal(await validateStructuredValue({ type: "number", minimum: 0 }, 0.0000001), true)
+  assert.equal(await validateStructuredValue({ type: "object", properties: { x: { type: "number", maximum: 1 } } }, { x: 1e-7 }), true)
+  assert.equal(await validateStructuredValue({ type: "number", minimum: 0 }, -1e-7), false)
+})
+
+test("a large bound is quick: intervals are tested as they come", () => {
+  const huge = numberBounds({ type: "number", minimum: 0, maximum: 1e308 })!
+  const started = performance.now()
+  for (let i = 0; i < 2000; i++) assert.equal(numberFits("12345", huge), true)
+  // Against hundreds of BigInt intervals a check before (250 ms for one mask of LFM3's).
+  assert.ok(performance.now() - started < 500, `${(performance.now() - started).toFixed(0)} ms for 2000 checks`)
+  assert.equal(numberFits("-1", huge), false)
+  assert.equal(numberFits("1".repeat(310), huge), false)
 })

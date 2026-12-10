@@ -17,7 +17,12 @@
  * fixedStringTokens). Like llama.cpp's grammar for an integer's bounds, a
  * bounded number is written plainly: an optional minus, digits, and for a
  * `number` a fraction; no exponent. Integers are held to an integer
- * multipleOf too; a `number`'s multipleOf is left to the full schema.
+ * multipleOf too; a `number`'s multipleOf is left to the full schema. A
+ * numeric enum or const (which prunableSchema takes out of the masks too)
+ * is held to its values' spellings, those inside the bounds.
+ *
+ * Only when generating: checking a parsed value (validateStructuredValue)
+ * takes any spelling, `1e-7` too, and leaves the bounds to the full schema.
  */
 
 /** A number's bounds, as exact decimals (see Decimal). */
@@ -29,6 +34,12 @@ export type NumberBounds = {
   maxExclusive: boolean
   /** For an integer: a positive whole multipleOf. */
   step?: bigint
+  /** A numeric enum's or const's values inside the bounds, as JSON writes them: the number is one of them. */
+  values?: Array<string>
+  /** Past this many more digits a whole part clears every bound and the step (see numberFits); set with the bounds. */
+  digits?: number
+  /** The bounds at each scale they were tested at (see scaled). */
+  scales?: Map<number, Scaled>
 }
 
 /** n / 10^scale, exact. */
@@ -62,14 +73,28 @@ const at = (a: Decimal, scale: number) => a.n * 10n ** BigInt(scale - a.scale)
 
 /**
  * The bounds a value's schema puts on a number it holds, when the walker can
- * hold them all: an integer or number type, at least one bound, and nothing
- * else on the number the walker would have to know (a numeric enum or const
- * is already exact). Undefined otherwise.
+ * hold them: an integer or number type (alone, or beside null), or a numeric
+ * enum or const, with at least one bound or value to hold. Undefined
+ * otherwise.
  */
 export function numberBounds(schema: Record<string, unknown> | null): NumberBounds | undefined {
-  if (!schema || "enum" in schema || "const" in schema) return undefined
-  const integer = schema.type === "integer"
-  if (!integer && schema.type !== "number") return undefined
+  if (!schema) return undefined
+  // Read once a schema: every token a mask tries at a number reads it again.
+  if (known.has(schema)) return known.get(schema)
+  const bounds = readBounds(schema)
+  known.set(schema, bounds)
+  return bounds
+}
+const known = new WeakMap<object, NumberBounds | undefined>()
+
+function readBounds(schema: Record<string, unknown>): NumberBounds | undefined {
+  const types = typeof schema.type === "string" ? [schema.type] : Array.isArray(schema.type) ? schema.type.filter((type) => type !== "null") : undefined
+  const literals = "const" in schema ? [schema.const] : Array.isArray(schema.enum) ? schema.enum : undefined
+  const numbers = literals?.filter((value): value is number => typeof value === "number" && Number.isFinite(value))
+  // A number there: one type, integer or number, or numbers among the enum's values.
+  if (types && !(types.length === 1 && (types[0] === "integer" || types[0] === "number"))) return undefined
+  if (!types && !numbers?.length) return undefined
+  const integer = types?.[0] === "integer"
   const bounds: NumberBounds = { integer, minExclusive: false, maxExclusive: false }
   const number = (key: string) => (typeof schema[key] === "number" ? decimal(schema[key] as number) : undefined)
   const pick = (inclusive: Decimal | undefined, exclusive: Decimal | undefined, lower: boolean) => {
@@ -95,7 +120,17 @@ export function numberBounds(schema: Record<string, unknown> | null): NumberBoun
   }
   const step = schema.multipleOf
   if (integer && typeof step === "number" && Number.isSafeInteger(step) && step > 0) bounds.step = BigInt(step)
-  return bounds.min || bounds.max || bounds.step ? bounds : undefined
+  if (literals) {
+    // Exactly the values (those of the type, inside the bounds), as JSON writes them; none leaves no number to write.
+    bounds.values = (numbers ?? [])
+      .filter((value) => (!integer || Number.isInteger(value)) && valueFits(decimal(value)!, bounds))
+      .map((value) => JSON.stringify(value))
+    return bounds
+  }
+  if (!bounds.min && !bounds.max && !bounds.step) return undefined
+  const ends = [bounds.min, bounds.max].filter((end): end is Decimal => !!end).map((end) => (end.n < 0n ? -end.n : end.n).toString().length - end.scale)
+  bounds.digits = Math.max(0, ...ends) + (bounds.step ?? 1n).toString().length + 1
+  return bounds
 }
 
 /** Whether a schema bounds a number anywhere (see numberBounds). */
@@ -114,84 +149,88 @@ export const numberByte = (code: number) =>
 /** A plain number's start: an optional minus, then digits (no leading zero), then for a `number` a fraction. */
 const PREFIX = { integer: /^-?(?:0|[1-9]\d*)?$/, number: /^-?(?:(?:0|[1-9]\d*)(?:\.\d*)?)?$/ }
 
-/**
- * An interval of values, as decimals at one scale: lo to hi (undefined for
- * no end), each end in it or not.
- */
-type Interval = { lo?: bigint; loIn: boolean; hi?: bigint; hiIn: boolean }
-
 /** ceil(a / b) and floor(a / b) for b > 0. */
 const ceilDiv = (a: bigint, b: bigint) => (a >= 0n ? (a + b - 1n) / b : -((-a) / b))
 const floorDiv = (a: bigint, b: bigint) => (a >= 0n ? a / b : -((-a + b - 1n) / b))
 
-/** Whether an interval (at `scale`) and the bounds share a value: for an integer, a whole one (and a multiple of its step). */
-function meets(range: Interval, bounds: NumberBounds, scale: number): boolean {
-  let { lo, loIn, hi, hiIn } = range
-  if (bounds.min) {
-    const min = at(bounds.min, scale)
-    if (lo === undefined || min > lo || (min === lo && bounds.minExclusive)) {
-      lo = min
-      loIn = !bounds.minExclusive
-    }
+/** The bounds as decimals at one scale, to test intervals against. */
+type Scaled = { min?: bigint; minIn: boolean; max?: bigint; maxIn: boolean; unit?: bigint }
+function scaled(bounds: NumberBounds, scale: number): Scaled {
+  const known = bounds.scales?.get(scale)
+  if (known) return known
+  const out: Scaled = {
+    min: bounds.min && at(bounds.min, scale),
+    minIn: !bounds.minExclusive,
+    max: bounds.max && at(bounds.max, scale),
+    maxIn: !bounds.maxExclusive,
+    // An integer's values k * step, as decimals at `scale`: k * unit.
+    unit: bounds.integer ? (bounds.step ?? 1n) * 10n ** BigInt(scale) : undefined
   }
-  if (bounds.max) {
-    const max = at(bounds.max, scale)
-    if (hi === undefined || max < hi || (max === hi && bounds.maxExclusive)) {
-      hi = max
-      hiIn = !bounds.maxExclusive
-    }
+  ;(bounds.scales ??= new Map()).set(scale, out)
+  return out
+}
+
+/** Whether lo to hi (undefined for no end; each end in or not) shares a value with the bounds: for an integer, a whole one (a multiple of its step). */
+function meets(b: Scaled, lo: bigint | undefined, loIn: boolean, hi: bigint | undefined, hiIn: boolean): boolean {
+  if (b.min !== undefined && (lo === undefined || b.min > lo || (b.min === lo && !b.minIn))) {
+    lo = b.min
+    loIn = b.minIn
   }
-  if (!bounds.integer) return lo === undefined || hi === undefined || lo < hi || (lo === hi && loIn && hiIn)
-  // Whole numbers k * step, as decimals at `scale`: k * unit.
-  const unit = (bounds.step ?? 1n) * 10n ** BigInt(scale)
-  const first = lo === undefined ? undefined : loIn ? ceilDiv(lo, unit) : floorDiv(lo, unit) + 1n
-  const last = hi === undefined ? undefined : hiIn ? floorDiv(hi, unit) : ceilDiv(hi, unit) - 1n
+  if (b.max !== undefined && (hi === undefined || b.max < hi || (b.max === hi && !b.maxIn))) {
+    hi = b.max
+    hiIn = b.maxIn
+  }
+  if (b.unit === undefined) return lo === undefined || hi === undefined || lo < hi || (lo === hi && loIn && hiIn)
+  const first = lo === undefined ? undefined : loIn ? ceilDiv(lo, b.unit) : floorDiv(lo, b.unit) + 1n
+  const last = hi === undefined ? undefined : hiIn ? floorDiv(hi, b.unit) : ceilDiv(hi, b.unit) - 1n
   return first === undefined || last === undefined || first <= last
+}
+
+/** Whether a value is inside the bounds. */
+function valueFits(value: Decimal, bounds: NumberBounds): boolean {
+  const scale = Math.max(value.scale, bounds.min?.scale ?? 0, bounds.max?.scale ?? 0)
+  const v = at(value, scale)
+  return meets(scaled(bounds, scale), v, true, v, true)
 }
 
 /**
  * Whether a number begun as `text` can still end inside its bounds, written
- * plainly (see PREFIX). With `ended`, whether `text` as it stands is one.
+ * plainly (see PREFIX), or as one of its values. With `ended`, whether `text`
+ * as it stands is one.
  */
 export function numberFits(text: string, bounds: NumberBounds, ended = false): boolean {
+  if (bounds.values) return ended ? bounds.values.includes(text) : bounds.values.some((value) => value.startsWith(text))
   if (!(bounds.integer ? PREFIX.integer : PREFIX.number).test(text)) return false
   const negative = text.startsWith("-")
   const body = negative ? text.slice(1) : text
   const [whole, fraction] = body.split(".") as [string, string | undefined]
-  if (ended) {
-    if (whole === "" || fraction === "") return false
-    const value = parse(text)!
-    const scale = Math.max(value.scale, bounds.min?.scale ?? 0, bounds.max?.scale ?? 0)
-    const v = at(value, scale)
-    return meets({ lo: v, loIn: true, hi: v, hiIn: true }, bounds, scale)
-  }
+  if (ended) return whole !== "" && fraction !== "" && valueFits(parse(text)!, bounds)
   const scale = Math.max(fraction?.length ?? 0, bounds.min?.scale ?? 0, bounds.max?.scale ?? 0)
+  const b = scaled(bounds, scale)
   const one = 10n ** BigInt(scale)
-  // The values the rest can make, as magnitudes: lo to hi.
-  const ranges: Array<Interval> = []
-  if (whole === "") ranges.push({ lo: 0n, loIn: true, hiIn: false })
-  else if (fraction !== undefined) {
+  // The values the rest can make, as magnitudes lo to hi, signed.
+  const fits = (lo: bigint, loIn: boolean, hi: bigint | undefined, hiIn: boolean) =>
+    negative ? meets(b, hi === undefined ? undefined : -hi, hiIn, -lo, loIn) : meets(b, lo, loIn, hi, hiIn)
+  if (whole === "") return fits(0n, true, undefined, false)
+  if (fraction !== undefined) {
     // I.F, then more digits: [I.F, I.F + 10^-|F|).
     const value = at(parse(`${whole}.${fraction}`)!, scale)
-    ranges.push({ lo: value, loIn: true, hi: value + 10n ** BigInt(scale - fraction.length), hiIn: false })
-  } else {
-    const digits = BigInt(whole)
-    if (digits === 0n) {
-      // 0 takes no more digits; a number's fraction makes [0, 1).
-      ranges.push(bounds.integer ? { lo: 0n, loIn: true, hi: 0n, hiIn: true } : { lo: 0n, loIn: true, hi: one, hiIn: false })
-    } else {
-      // k more digits: I * 10^k to (I + 1) * 10^k, the last one in for an integer, out for a number (its fraction).
-      // Past enough digits to clear every bound and the step, a longer one adds nothing new.
-      const ends = [bounds.min, bounds.max].filter((end): end is Decimal => !!end).map((end) => (end.n < 0n ? -end.n : end.n).toString().length - end.scale)
-      const most = Math.max(0, ...ends) + (bounds.step ?? 1n).toString().length + 1
-      for (let k = 0; k <= most; k++) {
-        const size = 10n ** BigInt(k)
-        const lo = digits * size * one
-        ranges.push(bounds.integer ? { lo, loIn: true, hi: lo + (size - 1n) * one, hiIn: true } : { lo, loIn: true, hi: lo + size * one, hiIn: false })
-      }
-    }
+    return fits(value, true, value + 10n ** BigInt(scale - fraction.length), false)
   }
-  return ranges.some((range) =>
-    meets(negative ? { lo: range.hi === undefined ? undefined : -range.hi, loIn: range.hiIn, hi: -range.lo!, hiIn: range.loIn } : range, bounds, scale)
-  )
+  const digits = BigInt(whole)
+  // 0 takes no more digits; a number's fraction makes [0, 1).
+  if (digits === 0n) return bounds.integer ? fits(0n, true, 0n, true) : fits(0n, true, one, false)
+  // k more digits: I * 10^k to (I + 1) * 10^k, the last one in for an integer, out for a number (its fraction).
+  // Each k's interval lies past the last one's: tested as they come, the first that fits ends it, and
+  // once one starts past the bound on that side, none after can fit. Past enough digits to clear every
+  // bound and the step, a longer one adds nothing new.
+  const most = bounds.digits ?? 0
+  const past = negative ? (b.min === undefined ? undefined : -b.min) : b.max
+  let size = 1n
+  for (let k = 0; k <= most; k++, size *= 10n) {
+    const lo = digits * size * one
+    if (past !== undefined && lo > past) return false
+    if (bounds.integer ? fits(lo, true, lo + (size - 1n) * one, true) : fits(lo, true, lo + size * one, false)) return true
+  }
+  return false
 }
