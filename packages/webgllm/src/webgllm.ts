@@ -23,7 +23,7 @@ import type { ParsedToolCall } from "./tool-calls.js"
 import type { FinishReason, RunTimings, TokenLogprob } from "./protocol.js"
 import { defaultWorker, hasWebGl2 } from "./client.js"
 import type { OnToken } from "./client.js"
-import { abortable, abortError, throwIfAborted, WebGLLMError } from "./errors.js"
+import { abortable, abortError, OUTPUT_SO_FAR_LIMIT, throwIfAborted, WebGLLMError, withOutputSoFar } from "./errors.js"
 import { browserStorage, fileKey, storedModelFiles } from "./model-files.js"
 import type { ModelStorage } from "./model-files.js"
 import { defaultMemoryBudget } from "./model-memory.js"
@@ -446,10 +446,12 @@ class Completions {
     const reader = readerFor(plan)
     const deltas: Array<ReplyDelta> = []
     const logprobs: Array<TokenLogprob> = []
+    let written = ""
     const end = await abortable(
       this.pool.generate(plan.model, plan.generate, {
         contextLength: this.llm.contextLength,
         onToken: (text, scored) => {
+          written = keepTail(written + text)
           if (scored) logprobs.push(...scored)
           for (const d of reader.push(text)) if (!("tool_call" in d)) deltas.push(d)
         },
@@ -457,7 +459,9 @@ class Completions {
         ...(options.signal && { signal: options.signal })
       }),
       options.signal
-    )
+    ).catch((error: unknown) => {
+      throw withOutputSoFar(error, written)
+    })
     if (end.logprobs) logprobs.push(...end.logprobs)
     const last = reader.finish(end)
     for (const d of last.deltas) deltas.push(d)
@@ -525,14 +529,18 @@ class Completions {
     const reader = readerFor(plan, true)
     const writer = createChunkWriter(meta, plan.logprobs)
     return streamChunks<ChatCompletionChunk>(options.signal, end, async (emit, signal) => {
+      let written = ""
       const ended = await this.pool.generate(plan.model, plan.generate, {
         contextLength: this.llm.contextLength,
         onToken: (text, scored) => {
+          written = keepTail(written + text)
           writer.logprobs(scored)
           emit(...reader.push(text).map((d) => writer.delta(d)))
         },
         ...(options.onProgress && { onProgress: options.onProgress }),
         signal
+      }).catch((error: unknown) => {
+        throw withOutputSoFar(error, written)
       })
       writer.logprobs(ended.logprobs)
       const last = reader.finish(ended)
@@ -547,6 +555,9 @@ class Completions {
     })
   }
 }
+
+/** A reply's text kept for its errors: a little past what they show, so they can tell it was cut (see withOutputSoFar). */
+const keepTail = (text: string) => (text.length > OUTPUT_SO_FAR_LIMIT * 2 ? text.slice(-OUTPUT_SO_FAR_LIMIT - 1) : text)
 
 /**
  * The chunks `run` emits, as it emits them. `run` starts at once; chunks

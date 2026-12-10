@@ -205,6 +205,41 @@ test("worker errors keep their codes", async () => {
   await assert.rejects(pending, (error: unknown) => error instanceof WebGLLMError && error.code === "context-length-exceeded")
 })
 
+test("a reply that fails carries what the model had written, its end when it's long; its code stays", async () => {
+  const message = "The output can't satisfy the JSON Schema's pattern, format or numeric constraints."
+  const written = ['<|tool_call_start|>[removeCardsByName(cards=[{"cardName": "all", ', '"quantity": 0']
+  // A whole completion.
+  const { llm: client, workers } = llm()
+  const pending = client.chat.completions.create({ model: LFM2, messages: hi })
+  await settle()
+  const worker = workers.of(LFM2)!
+  const id = worker.generations()[0]!.id
+  for (const text of written) worker.emit({ type: "token", id, text })
+  worker.emit({ type: "error", id, message, code: "invalid-output" })
+  await assert.rejects(pending, (error: unknown) =>
+    error instanceof WebGLLMError && error.code === "invalid-output" && error.message === `${message} Output so far: \`${written.join("")}\``)
+
+  // A stream, with more written than an error shows: the end, where it broke.
+  const long = "x".repeat(700) + "<|tool_call_start|>[f(n=0"
+  const stream = await client.chat.completions.create({ model: LFM2, messages: hi, stream: true })
+  const reading = collect(stream)
+  await settle()
+  const next = worker.generations().at(-1)!.id
+  worker.emit({ type: "token", id: next, text: long })
+  worker.emit({ type: "error", id: next, message, code: "invalid-output" })
+  await assert.rejects(reading, (error: unknown) =>
+    error instanceof WebGLLMError && error.code === "invalid-output" && error.message === `${message} Output so far: \`…${long.slice(-500)}\``)
+})
+
+test("a reply that fails before writing anything keeps its message as it is", async () => {
+  const { llm: client, workers } = llm()
+  const pending = client.chat.completions.create({ model: LFM2, messages: hi })
+  await settle()
+  const worker = workers.of(LFM2)!
+  worker.emit({ type: "error", id: worker.generations()[0]!.id, message: "too long", code: "context-length-exceeded" })
+  await assert.rejects(pending, { message: "too long" })
+})
+
 test("bad requests reject before anything loads", async () => {
   const { llm: client, workers } = llm()
   await assert.rejects(client.chat.completions.create({ model: "gpt-4o", messages: hi }), { code: "model-not-supported" })
