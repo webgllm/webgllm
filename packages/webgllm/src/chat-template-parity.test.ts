@@ -3,7 +3,7 @@ import { test } from "node:test"
 import hub from "./test-fixtures/hub.json" with { type: "json" }
 import { loadTokenizer } from "./tokenizer.js"
 import type { ChatMessage, ChatTool } from "./tokenizer.js"
-import { withCallsInText } from "./tool-calls.js"
+import { withCallsInText, withSpaceBeforeCalls } from "./tool-calls.js"
 
 const TEMPLATES = {
   lfm3: "https://huggingface.co/LiquidAI/LFM3-1.7B/resolve/main/chat_template.jinja",
@@ -52,6 +52,22 @@ test("LFM2.5's template writes a past call itself; where a template can't, the c
   assert.match(onnx.applyChatTemplate(withCallsInText(chat, "lfm2")), /<\|tool_call_start\|>\[get_weather\(city="Oslo"\)\]<\|tool_call_end\|>/)
   // Formats whose templates write tool_calls are left as they are.
   assert.equal(withCallsInText(chat, "lfm3"), chat)
+})
+
+test("LFM3: a turn that only calls tools is written with a space before the call, so after the result LFM3 replies", () => {
+  const empty: ChatMessage = { ...call, content: null as never }
+  const said: ChatMessage = { ...call, content: "Checking." }
+  const chat: Array<ChatMessage> = [{ role: "user", content: "Weather?" }, call, { role: "tool", content: "18C", tool_call_id: "c" }, empty, { role: "tool", content: "18C", tool_call_id: "c" }, said, { role: "tool", content: "18C", tool_call_id: "c" }]
+  const lfm3 = withTemplate(TEMPLATES.lfm3)
+  // As the template writes it alone (llama.cpp too): `<think></think><tool_call>`, the way a turn with no thinking opens.
+  assert.match(lfm3.applyChatTemplate(chat), /<think><\/think><tool_call>/)
+  const spaced = lfm3.applyChatTemplate(withSpaceBeforeCalls(chat, "lfm3"), { enableThinking: false, addGenerationPrompt: true })
+  assert.doesNotMatch(spaced, /<think><\/think><tool_call>/)
+  assert.equal(spaced.match(/<think><\/think> <tool_call>/g)?.length, 2, "the empty and the null turn")
+  assert.match(spaced, /<think><\/think>Checking\.<tool_call>/, "text is kept as it is")
+  assert.ok(spaced.endsWith("<|im_start|>assistant\n<think></think>"), "the turn to write is left alone")
+  // Other formats are left as they are.
+  for (const format of ["lfm2", "qwen3.5"] as const) assert.equal(withSpaceBeforeCalls(chat, format), chat)
 })
 
 test("a last assistant message is continued as llama.cpp continues it", () => {
