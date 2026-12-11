@@ -252,6 +252,23 @@ function bracketEnd(body: string, start: number) {
 }
 
 /**
+ * An LFM2 argument that isn't a quoted string (a number, True, a list…):
+ * its JSON as the model wrote it, quotes normalized, as llama.cpp master
+ * writes it (common/chat-peg-parser.cpp normalize_quotes_to_json), so it's
+ * what went out as it streamed (see tool-call-stream.ts); text that isn't
+ * JSON so normalized is read as parseValue reads it.
+ */
+export function pythonArgument(raw: string): { value: unknown; json: string } {
+  const json = normalizeQuotesToJson(raw.trim())
+  try {
+    return { value: JSON.parse(json), json }
+  } catch {
+    const value = parseValue(raw)
+    return { value, json: JSON.stringify(value) }
+  }
+}
+
+/**
  * `[name(a="x", b=2), other()]` → calls. `block`: `body` is an LFM2 block's
  * text to the reply's end, and the block ends at the first end marker
  * outside its values (`end`, -1 for none: the reply ended in the block), so
@@ -271,9 +288,14 @@ function parsePythonic(body: string, block = false) {
     if (!m) return { calls, end: -1 }
     const args: Record<string, unknown> = {}
     const written: Array<string> = []
-    const set = (key: string, value: unknown) => {
+    const set = (key: string, value: unknown, json = JSON.stringify(value)) => {
       args[key] = value
-      written.push(`${JSON.stringify(key)}:${JSON.stringify(value)}`)
+      written.push(`${JSON.stringify(key)}:${json}`)
+    }
+    // A value that isn't a quoted string: as the model wrote it, quotes normalized (see pythonArgument).
+    const setRaw = (key: string, raw: string) => {
+      const read = pythonArgument(raw)
+      set(key, read.value, read.json)
     }
     let i = m.index + m[0].length
     let stop = false
@@ -299,13 +321,13 @@ function parsePythonic(body: string, block = false) {
           stop = true
           break
         }
-        set(key[1], parseValue(body.slice(i, end + 1)))
+        setRaw(key[1], body.slice(i, end + 1))
       } else {
         let rest = /^[^,)]*/.exec(body.slice(i))?.[0] ?? ""
         // In a block, a bare value ends at the block's end marker.
         if (block && rest.includes(PY_END)) rest = rest.slice(0, rest.indexOf(PY_END))
         end = i + rest.length - 1
-        set(key[1], parseValue(rest))
+        setRaw(key[1], rest)
       }
       i = end + 1
       const comma = /^\s*,/.exec(body.slice(i))
@@ -432,10 +454,12 @@ function readXmlBlock(text: string, from: number, cut: boolean, tools: ReadonlyA
     }
     const call: ParsedToolCall = { name, args }
     if (!ended && cut) {
-      // The parameter it was writing, if any: its value so far, as an open string.
+      // The parameter it was writing, if any: its value so far, an open string, or a value that can't be one
+      // as its text was written, quotes normalized (as llama.cpp's mapper writes a partial one).
       if (open) {
         const raw = open.raw.startsWith("\n") ? open.raw.slice(1) : open.raw
-        written.push(`${JSON.stringify(open.key)}:${JSON.stringify(raw).slice(0, -1)}`)
+        const json = !xmlValueTypes(tool, open.key).has("string")
+        written.push(`${JSON.stringify(open.key)}:${json ? normalizeQuotesToJson(raw) : JSON.stringify(raw).slice(0, -1)}`)
       }
       call.partial = `{${written.join(",")}`
     } else {

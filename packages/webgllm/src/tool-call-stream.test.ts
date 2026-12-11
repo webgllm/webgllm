@@ -66,7 +66,7 @@ function assertSame(raw: string, options: Parameters<typeof stream>[1] = {}) {
 const xml = (name: string, params: Array<[string, string]>) =>
   `<tool_call>\n<function=${name}>\n${params.map(([k, v]) => `<parameter=${k}>\n${v}\n</parameter>\n`).join("")}</function>\n</tool_call>`
 
-test("an XML call's string values go out as they're written, other values once whole", () => {
+test("an XML call's values go out as they're written: strings escaped, JSON as written", () => {
   const raw = `Noting.${xml("write_note", [["title", 'Say "hi" </b> \\ {x}'], ["count", "3"], ["tags", '["a", "b"]'], ["body", "line one\nline two\n"]])}`
   const r = stream([...raw])
   assert.equal(r.content, "Noting.")
@@ -92,8 +92,10 @@ test("an XML call cut off by the token limit goes out as far as it was written, 
   const r = stream([...raw], { finish: "length" })
   assert.equal(r.joined[0]?.arguments, '{"title":"Draft","body":"It was a dark and storm')
   assertSame(raw, { finish: "length" })
-  // Cut inside a value that isn't a string: it goes out at the end, as the end reads it.
-  assertSame(xml("write_note", [["title", "x"], ["count", "12"]]).split("12")[0] + "1", { finish: "length" })
+  // Cut inside a value that can't be a string: as far as its text went, as llama.cpp's mapper writes it.
+  const cut = xml("write_note", [["title", "x"], ["count", "12"]]).split("12")[0] + "1"
+  assert.equal(stream([...cut], { finish: "length" }).joined[0]?.arguments, '{"title":"x","count":1')
+  assertSame(cut, { finish: "length" })
 })
 
 test("emoji and escapes split across pieces escape as the whole value does", () => {
@@ -110,12 +112,13 @@ test("an LFM2 call's quoted values go out as they're written", () => {
   assertSame(raw, { format: "lfm2", parallel: false })
 })
 
-test("an LFM2 list or dict value goes out with the reply's end", () => {
-  const raw = `<|tool_call_start|>[write_note(title="Tags", tags=['a', "b"]), now()]<|tool_call_end|>`
+test("an LFM2 list or dict value goes out as it's written, quotes normalized (as llama.cpp streams it)", () => {
+  const raw = `<|tool_call_start|>[write_note(title="Tags", tags=['a', "b", {'k': None}]), now()]<|tool_call_end|>`
   const r = stream([...raw], { format: "lfm2" })
-  // The title streamed; the list and the next call wait for the end.
-  assert.equal(r.live.map((p) => p.function.arguments).join(""), '{"title":"Tags"')
-  assert.deepEqual(r.joined.map((c) => c.arguments), ['{"title":"Tags","tags":["a","b"]}', "{}"])
+  const live = r.live.map((p) => p.function.arguments).join("")
+  assert.ok(live.startsWith('{"title":"Tags","tags":["a", "b", {"k": null}]}'), live)
+  assert.ok(r.live.filter((p) => p.index === 0 && !p.id).length > 10, "piece by piece")
+  assert.deepEqual(r.joined.map((c) => c.arguments), ['{"title":"Tags","tags":["a", "b", {"k": null}]}', "{}"])
   assertSame(raw, { format: "lfm2" })
 })
 
@@ -370,4 +373,14 @@ test("a separator error never ends a JSON block inside a string that closed", ()
 test("a missing comma never ends a JSON block at a marker a later string quotes", () => {
   const raw = `<tool_call>{"name":"write_note","arguments":{"body":"B" "title":"see </tool_call> ${xml("now", []).replaceAll("\n", " ")}"}}</tool_call>`
   for (const pieces of [[raw], [...raw], raw.match(/.{1,4}/gs) as Array<string>]) assert.deepEqual(stream(pieces).joined, [])
+})
+
+test("an XML value that can't be a string goes out as its text is written; one that may be either, whole", () => {
+  const raw = xml("write_note", [["title", "x"], ["tags", '["a", "b"]'], ["count", "12"]])
+  const r = stream([...raw])
+  // "tags" piece by piece as written (spacing kept), before its closing tag.
+  const pieces = r.live.filter((p) => p.index === 0 && !p.id).map((p) => p.function.arguments)
+  assert.ok(pieces.includes('"a') || pieces.includes("a"), JSON.stringify(pieces))
+  assert.deepEqual(r.joined.map((c) => c.arguments), ['{"title":"x","tags":["a", "b"],"count":12}'])
+  assertSame(raw)
 })
