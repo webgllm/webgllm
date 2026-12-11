@@ -54,7 +54,7 @@ export type ChatTool = {
 
 export type ChatTemplateOptions = {
   tools?: Array<ChatTool>
-  /** The template's `enable_thinking`; its default (true) when left out. */
+  /** The template's `enable_thinking`; left out, whether the template supports thinking (llama-server's default). */
   enableThinking?: boolean
   /** Ends the prompt with the assistant's turn opening; false by default. */
   addGenerationPrompt?: boolean
@@ -209,6 +209,12 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
   const template = new Template(chatTemplate)
   // Whether the template writes thoughts in `<think>` tags (llama.cpp finds the same by reading it).
   const thinks = chatTemplate.includes("<think>")
+  const handler = templateHandlerOf(chatTemplate)
+  // llama-server's default `enable_thinking`: whether the template's handler
+  // supports thinking (common_chat_templates_support_enable_thinking). The
+  // LFM2 handler always does; Qwen3-Coder's and the generic one where the
+  // template writes `<think>`.
+  const supportsThinking = handler === "lfm2" || thinks
 
   const added =
     (files.tokenizerJson as { added_tokens?: Array<AddedTokenJson> })
@@ -218,8 +224,7 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
   // Avoid building a second large token-to-id Map just to find its limit.
   const vocabSize = hf.model?.vocab.length ?? 0
 
-  // The named special tokens, as the template sees them: transformers
-  // passes its special_tokens_map (bos_token, image_token, ...).
+  // The named special tokens, from tokenizer_config.json (bos and eos go to the template; see renderChat).
   const named: Record<string, string> = { ...DEFAULT_SPECIAL_TOKENS }
   for (const [key, value] of Object.entries(config)) {
     const name = key.endsWith("_token") ? tokenName(value) : undefined
@@ -366,6 +371,22 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
     return renderChat(messages, rest)
   }
 
+  // The model's bos and eos tokens as the template sees them: llama.cpp
+  // passes the vocabulary's, "" where it has none (Qwen3.5 has no bos).
+  const bosToken = specialTokens.bos === null ? "" : (named.bos_token ?? "")
+  const eosToken = named.eos_token ?? ""
+
+  /*
+   * The template's variables as llama.cpp master sets them
+   * (common_chat_template_direct_apply_impl, common/chat.cpp): the messages,
+   * bos/eos, `enable_thinking` always (its default whether the template
+   * supports thinking), `tools` only when there are some, `datetime` and
+   * `date_string`, then the request's chat_template_kwargs over all of
+   * them, and `add_generation_prompt` only when true. A boolean
+   * `preserve_reasoning` also sets the names templates read it by, and a
+   * `reasoning_effort` also `reasoning_strength` (common/jinja/caps.cpp),
+   * under the kwargs. bos/eos come from the model, not the kwargs.
+   */
   const renderChat = (
     messages: Array<ChatMessage>,
     options: ChatTemplateOptions
@@ -375,22 +396,29 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
       enableThinking,
       addGenerationPrompt,
       preserveThinking,
-      ...extra
+      ...variables
     } = options
-    // Plain JSON, as transformers' templates get from Python: no undefined
-    // values (absent keys instead), no class instances.
-    const context = toJson({
-      ...named,
-      ...extra,
+    const inp: Record<string, unknown> = {
       messages,
-      add_generation_prompt: addGenerationPrompt ?? false,
-      ...(enableThinking !== undefined && { enable_thinking: enableThinking }),
-      ...(preserveThinking !== undefined && {
-        preserve_thinking: preserveThinking
-      })
-    }) as Record<string, unknown>
-    // transformers passes `tools=None` when there are none.
-    context.tools = tools && tools.length > 0 ? toJson(tools) : null
+      bos_token: bosToken,
+      eos_token: eosToken,
+      enable_thinking: enableThinking ?? supportsThinking,
+      ...(tools && tools.length > 0 && { tools }),
+      ...dateVariables(new Date()),
+      ...(preserveThinking !== undefined && { preserve_thinking: preserveThinking }),
+      ...variables
+    }
+    if (addGenerationPrompt) inp.add_generation_prompt = true
+    const aliases: Record<string, unknown> = {}
+    if (typeof inp.preserve_reasoning === "boolean") {
+      const keep = inp.preserve_reasoning
+      Object.assign(aliases, { preserve_thinking: keep, clear_thinking: !keep, truncate_history_thinking: !keep, drop_thinking: !keep })
+    }
+    if (typeof inp.reasoning_effort === "string" && inp.reasoning_effort) {
+      Object.assign(aliases, { reasoning_effort: inp.reasoning_effort, reasoning_strength: inp.reasoning_effort })
+    }
+    // Plain JSON, as the templates get it: no undefined values, no class instances.
+    const context = toJson({ ...aliases, ...inp, bos_token: bosToken, eos_token: eosToken }) as Record<string, unknown>
     return template.render(context)
   }
 
@@ -442,6 +470,37 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
       special_token_ids: [...specialIds]
     }
   }
+}
+
+/**
+ * The handler llama.cpp master picks for a template, from its source
+ * (common_chat_template_detect_params_init, common/chat.cpp), of those that
+ * decide how webgllm's templates are written: LFM2's (`<|tool_list_start|>`
+ * and `<|tool_list_end|>`, common/parsers/lfm2.cpp), LFM2.5's (the same
+ * handler: "List of tools: " without the list tokens), Qwen3-Coder's (XML
+ * calls: LFM3, Qwen3.5; common/parsers/qwen3-coder.cpp), else the generic
+ * one (the autoparser). The handlers llama.cpp checks before these match
+ * templates webgllm doesn't run.
+ */
+export type TemplateHandler = "lfm2" | "qwen3-coder" | "auto"
+
+export function templateHandlerOf(source: string): TemplateHandler {
+  if (source.includes("<|tool_list_start|>") && source.includes("<|tool_list_end|>")) return "lfm2"
+  if (source.includes("List of tools: ") && !source.includes("<|tool_list_start|>")) return "lfm2"
+  if (
+    source.includes("<tool_call>") && source.includes("<function=") && source.includes("<parameter=") &&
+    !source.includes("'<tool_call><function=' ~ tool_call.name ~ '>'")
+  ) return "qwen3-coder"
+  return "auto"
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/** llama.cpp's `datetime` ("%b %d %Y") and `date_string` ("%d %b %Y"), in local time (common_chat_extra_context). */
+export function dateVariables(now: Date): { datetime: string; date_string: string } {
+  const day = String(now.getDate()).padStart(2, "0")
+  const month = MONTHS[now.getMonth()]
+  return { datetime: `${month} ${day} ${now.getFullYear()}`, date_string: `${day} ${month} ${now.getFullYear()}` }
 }
 
 /** A special token's text from tokenizer_config.json (a string or an AddedToken). */

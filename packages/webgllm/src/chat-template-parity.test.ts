@@ -106,3 +106,58 @@ test("XML values read by their parameter's schema: a string stays the text writt
   assert.deepEqual(parseToolCalls(call(p("other", "123")), false, tools)[0]?.args, { other: 123 })
   assert.deepEqual(parseToolCalls(call(p("s", "123")))[0]?.args, { s: 123 })
 })
+
+/** A tokenizer whose template is `source`, over a one-token vocabulary. */
+function withSource(source: string) {
+  const specials = ["<|startoftext|>", "<|im_start|>", "<|im_end|>", "<|pad|>", "<think>", "</think>"]
+  return loadTokenizer({
+    tokenizerJson: {
+      model: { type: "BPE", vocab: { x: 0 }, merges: [], unk_token: "x" },
+      normalizer: null,
+      pre_tokenizer: null,
+      post_processor: null,
+      decoder: null,
+      added_tokens: specials.map((content, i) => ({ id: 10 + i, content, special: true, normalized: false }))
+    },
+    tokenizerConfig: { chat_template: source, bos_token: "<|startoftext|>", eos_token: "<|im_end|>", pad_token: "<|pad|>" }
+  } as never)
+}
+
+const flag = (name: string) => `${name}={% if ${name} is defined %}{% if ${name} is boolean %}{{ '1' if ${name} else '0' }}{% else %}{{ ${name} }}{% endif %}{% else %}-{% endif %};`
+
+test("the template's variables, as llama.cpp master sets them", () => {
+  const names = ["bos_token", "eos_token", "enable_thinking", "add_generation_prompt", "datetime", "date_string", "reasoning_effort", "reasoning_strength", "preserve_thinking", "clear_thinking", "drop_thinking", "truncate_history_thinking", "pad_token"]
+  const source = names.map(flag).join("") + "tools={{ 'set' if tools is defined else '-' }}"
+  const hi: Array<ChatMessage> = [{ role: "user", content: "Hi" }]
+  const read = (text: string) => Object.fromEntries(text.split(";").map((pair) => pair.split("=") as [string, string]))
+  const plain = read(withSource(source).applyChatTemplate(hi))
+  assert.equal(plain.bos_token, "<|startoftext|>")
+  assert.equal(plain.eos_token, "<|im_end|>")
+  assert.equal(plain.pad_token, "-", "only bos and eos")
+  assert.equal(plain.enable_thinking, "0", "no <think> in the template: thinking isn't supported")
+  assert.equal(plain.add_generation_prompt, "-", "only when true")
+  assert.equal(plain.tools, "-", "only when there are tools")
+  assert.match(plain.datetime, /^[A-Z][a-z]{2} \d{2} \d{4}$/)
+  assert.match(plain.date_string, /^\d{2} [A-Z][a-z]{2} \d{4}$/)
+  assert.equal(plain.reasoning_strength, "-")
+  const set = read(withSource(source + "<think>").applyChatTemplate(hi, {
+    addGenerationPrompt: true,
+    tools: [{ type: "function", function: { name: "f" } }],
+    reasoning_effort: "low",
+    preserve_reasoning: false,
+    bos_token: "no",
+    datetime: "today"
+  }))
+  assert.equal(set.enable_thinking, "1", "a template that writes <think> supports thinking")
+  assert.equal(set.add_generation_prompt, "1")
+  assert.equal(set.tools.replace(/<think>$/, ""), "set")
+  assert.equal(set.bos_token, "<|startoftext|>", "bos comes from the model, not the kwargs")
+  assert.equal(set.datetime, "today", "kwargs go over llama.cpp's own variables")
+  assert.deepEqual([set.reasoning_effort, set.reasoning_strength], ["low", "low"])
+  assert.deepEqual([set.preserve_thinking, set.clear_thinking, set.drop_thinking, set.truncate_history_thinking], ["0", "1", "1", "1"])
+})
+
+test("datetime and date_string as llama.cpp formats them", async () => {
+  const { dateVariables } = await import("./tokenizer.js")
+  assert.deepEqual(dateVariables(new Date(2026, 11, 5)), { datetime: "Dec 05 2026", date_string: "05 Dec 2026" })
+})
