@@ -107,11 +107,11 @@ test("XML values read by their parameter's schema: a string stays the text writt
   }]
   const call = (body: string) => `<tool_call>\n<function=f>\n${body}</function>\n</tool_call>`
   const p = (k: string, v: string) => `<parameter=${k}>\n${v}\n</parameter>\n`
-  const [read] = parseToolCalls(call(p("s", "123") + p("n", "123") + p("b", "true") + p("r", "null") + p("maybe", "false")), false, tools)
+  const [read] = parseToolCalls(call(p("s", "123") + p("n", "123") + p("b", "true") + p("r", "null") + p("maybe", "false")), false, tools).calls
   assert.deepEqual(read?.args, { s: "123", n: 123, b: true, r: "null", maybe: "false" })
   // A parameter the tool doesn't declare, or a tool not offered: JSON where it parses, as before.
-  assert.deepEqual(parseToolCalls(call(p("other", "123")), false, tools)[0]?.args, { other: 123 })
-  assert.deepEqual(parseToolCalls(call(p("s", "123")))[0]?.args, { s: 123 })
+  assert.deepEqual(parseToolCalls(call(p("other", "123")), false, tools).calls[0]?.args, { other: 123 })
+  assert.deepEqual(parseToolCalls(call(p("s", "123"))).calls[0]?.args, { s: 123 })
 })
 
 /** A tokenizer whose template is `source`, over a one-token vocabulary. */
@@ -267,7 +267,7 @@ test("XML values as llama.cpp's qwen3-coder parser reads them: by the parameter'
     }
   }]
   const call = (body: string) => `<tool_call>\n<function=f>\n${body}</function>\n</tool_call>`
-  const read = (body: string) => parseToolCalls(call(body), false, tools)[0]!
+  const read = (body: string) => parseToolCalls(call(body), false, tools).calls[0]!
   // A string or others: JSON of the others first (no JSON string), then the text.
   assert.deepEqual(read("<parameter=either>\n12\n</parameter>\n<parameter=any>\n{\"a\": 1}\n</parameter>\n").args, { either: 12, any: { a: 1 } })
   assert.deepEqual(read("<parameter=either>\ntrue\n</parameter>\n<parameter=any>\n\"q\"\n</parameter>\n").args, { either: "true", any: "\"q\"" })

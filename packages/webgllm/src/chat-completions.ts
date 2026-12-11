@@ -554,7 +554,7 @@ export function createReplyReader(options: {
     },
     /**
      * The rest of the reply and its tool calls as parsed, not yet checked
-     * (see settleToolCalls). `malformed` is tool-call markup no call parsed from.
+     * (see settleToolCalls). `malformed` is tool-call markup no call parsed from, or one llama.cpp master rejects.
      */
     finish(end: GenerationEnd): {
       deltas: Array<ReplyDelta>
@@ -572,8 +572,10 @@ export function createReplyReader(options: {
       if (tools) {
         const { text, markup, isTag } = tools.flush()
         if (text) deltas.push({ content: text })
-        calls = markup ? parseToolCalls(markup, cut, options.tools, isTag) : []
-        if (markup && calls.length === 0 && !cut) malformed = markup
+        const parsed = markup ? parseToolCalls(markup, cut, options.tools, isTag, options.parallelToolCalls !== false) : null
+        calls = parsed?.calls ?? []
+        // Markup no call parsed from, or that llama.cpp master's parser rejects (cut off or not): its text.
+        if (markup && ((calls.length === 0 && !cut) || parsed?.rejected)) malformed = markup
       }
       return { deltas, calls, ...(malformed !== undefined && { malformed }), finishReason: end.finishReason }
     },

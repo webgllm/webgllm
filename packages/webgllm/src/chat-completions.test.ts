@@ -423,8 +423,12 @@ test("the reader parses LFM3/Qwen XML tool calls and streams the text before the
 test("the reader parses LFM2 calls, several per reply unless parallel calls are off", () => {
   const raw = '<|tool_call_start|>[get_weather(city="Paris"), get_weather(city="Rome")]<|tool_call_end|>'
   assert.equal(readAll([raw], { parseTools: true, format: "lfm2" }).toolCalls.length, 2)
+  // Without parallel calls llama.cpp master's grammar takes one call (`[` call `]`): its parser rejects two, so they're text.
   const one = readAll([raw], { parseTools: true, format: "lfm2", parallelToolCalls: false })
-  assert.deepEqual(one.toolCalls.map((c) => c.function.arguments), ['{"city":"Paris"}'])
+  assert.deepEqual(one.toolCalls, [])
+  assert.equal(one.content, raw)
+  const single = readAll(['<|tool_call_start|>[get_weather(city="Paris")]<|tool_call_end|>'], { parseTools: true, format: "lfm2", parallelToolCalls: false })
+  assert.deepEqual(single.toolCalls.map((c) => c.function.arguments), ['{"city":"Paris"}'])
 })
 
 test("markup that isn't a tool call stays text; no tools means no parsing", () => {

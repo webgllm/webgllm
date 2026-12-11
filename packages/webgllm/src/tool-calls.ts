@@ -5,7 +5,7 @@
  * - LFM3 and Qwen3.5: `<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n</tool_call>`
  */
 import type { ChatTool } from "./tokenizer.js"
-import { toolSchema, valueTypes } from "./tool-schemas.js"
+import { isString, toolSchema, valueTypes } from "./tool-schemas.js"
 import type { ToolSchema, ValueType } from "./tool-schemas.js"
 
 /**
@@ -339,8 +339,6 @@ export function xmlValueTypes(tool: ToolSchema | undefined, key: string): Set<Va
 
 /** After an argument's value: the next argument (`, name=`), or the call's end. */
 const VALUE_END = /^\s*(?:,\s*[A-Za-z_]\w*\s*=|,?\s*\)|$)/
-/** The same in an LFM2 block, which may also end there (`]<|tool_call_end|>`, the call left open). */
-const BLOCK_VALUE_END = /^\s*(?:,\s*[A-Za-z_]\w*\s*=|,?\s*\)|(?:\]\s*)?<\|tool_call_end\|>|$)/
 /** LFM2's end marker. */
 const PY_END = "<|tool_call_end|>"
 /** After a string inside a list or dict: a separator or the bracket's end. */
@@ -370,144 +368,459 @@ function stringEnd(body: string, start: number, after = VALUE_END, fallback = tr
 }
 
 /**
- * Where an LFM2 list's or dict's text stands, read as llama.cpp master's
- * python_value reads it (common/peg-parser.cpp): inside a string (its
- * quote: a backslash escapes the next character, and the same quote
- * unescaped ends it), and how deep in brackets.
+ * Where a `[…]` or `{…}` starting at `body[start]` ends (its closing
+ * bracket), or -1: strings skipped (a backslash escapes the next
+ * character, and the same quote unescaped ends one).
  */
-export type BracketState = { quote: string | null; escape: boolean; depth: number }
-
-/** Reads `text` from `from` on from `state`: the index past the bracket that closes the value, or -1 where the text ends first. */
-export function scanBrackets(text: string, from: number, state: BracketState) {
-  for (let i = from; i < text.length; i++) {
-    const c = text[i] as string
-    if (state.escape) state.escape = false
-    else if (state.quote !== null) {
-      if (c === "\\") state.escape = true
-      else if (c === state.quote) state.quote = null
-    } else if (c === '"' || c === "'") state.quote = c
-    else if (c === "[" || c === "{") state.depth++
-    else if ((c === "]" || c === "}") && --state.depth === 0) return i + 1
+function bracketEnd(body: string, start: number) {
+  let quote: string | null = null
+  let escape = false
+  let depth = 0
+  for (let i = start; i < body.length; i++) {
+    const c = body[i] as string
+    if (escape) escape = false
+    else if (quote !== null) {
+      if (c === "\\") escape = true
+      else if (c === quote) quote = null
+    } else if (c === '"' || c === "'") quote = c
+    else if (c === "[" || c === "{") depth++
+    else if ((c === "]" || c === "}") && --depth === 0) return i
   }
   return -1
 }
 
-/** Where a `[…]` or `{…}` starting at `body[start]` ends (its closing bracket), strings skipped (see scanBrackets). */
-function bracketEnd(body: string, start: number) {
-  return scanBrackets(body, start, { quote: null, escape: false, depth: 0 }) - 1
+/** C's isspace: whitespace as llama.cpp's space() takes it. */
+const isSpace = (c: string) => c === " " || c === "\n" || c === "\t" || c === "\r" || c === "\v" || c === "\f"
+/** llama.cpp's undeclared call and argument names, [a-zA-Z_][a-zA-Z0-9_.]*: a first character, then the rest. */
+const IDENT_START = /[A-Za-z_]/
+const IDENT_CHAR = /[A-Za-z0-9_.]/
+/** What may still go on a JSON number (json_number's lookahead: one can't end before these). */
+const NUMBER_CHAR = /[0-9.eE+-]/
+const HEX_DIGIT = /[0-9a-fA-F]/
+const VALUE_WORDS = ["True", "False", "None", "true", "false", "null"]
+
+/**
+ * Where a value of llama.cpp's python_or_json_value stands: a string (its
+ * quote, and how far into an escape: 1 after the backslash, 2 to 5 into
+ * `\uXXXX`), a number (how far, see valueChar), True and the like (how many
+ * letters), a list or a dict (what may come next).
+ */
+type ValueFrame =
+  | { k: "string"; quote: string; escape: number }
+  | { k: "number"; at: number }
+  | { k: "word"; word: string; n: number }
+  | { k: "list"; at: "open" | "after" | "comma"; spaced: boolean; absorbed: boolean }
+  | { k: "dict"; at: "open" | "key" | "colon" | "value0" | "value" | "after" | "comma" }
+
+/** An LFM2 call as read so far (see createLfm2Reader). */
+export type Lfm2Call = {
+  name: string
+  /** Its finished arguments: their values, and their JSON as master writes them (`"key":value`). */
+  args: Record<string, unknown>
+  written: Array<string>
+  /** The argument being written: its key (once its `=` is), and its value's text so far. */
+  key: string | null
+  raw: string
+  /** Its `)` was written. */
+  closed: boolean
+}
+
+/** What a piece adds to the calls: a call opened (its arguments start `{`), its arguments' next text, its `)`. */
+export type Lfm2Delta = { call: number; open?: true; text?: string; closed?: true }
+
+/**
+ * Reads an LFM2 block, from past its `<|tool_call_start|>`, piece by piece,
+ * as llama.cpp master's parser reads it (common/parsers/lfm2.cpp: the
+ * block, then the reply's end; python_style_tool_calls with JSON literals
+ * and undeclared calls, common/chat-peg-parser.cpp), and writes each call's
+ * arguments as its mapper does at that point:
+ *
+ * - `[` space call (`,` space call)* space `]` `<|tool_call_end|>`, and
+ *   nothing after it (one call without parallel calls). A call is
+ *   `name(` space `key=value` (`,` space `key=value`)* space `)`.
+ * - A call is one of master's two rules: the declared tool's (its
+ *   parameters only, a declared string's value quoted, at least one
+ *   argument where it has parameters) or the undeclared one (any name and
+ *   key of [a-zA-Z_][a-zA-Z0-9_.]*, any value).
+ * - A value is python_or_json_value: a string in either quote (escapes:
+ *   the quote, `\\`, `/`, b f n r t, `\uXXXX`; nothing else), a JSON number,
+ *   True / False / None / true / false / null, or a list or dict of
+ *   those; a list or dict takes the spaces after it.
+ * - A call goes out once its `(` is written, an argument once its `=` is:
+ *   `"key":` and its value's text so far, normalized as
+ *   normalize_quotes_to_json writes it (an escape not yet whole held back),
+ *   and `}` once the `)` is. Nothing goes out for a name or key not yet
+ *   whole.
+ *
+ * Text master's parser can't read (a quote it doesn't take, a value it
+ * doesn't, a second block, text after the block) makes the reply one it
+ * rejects: `failed`. Each character is read once, and a value's JSON grows
+ * as its text does (see createPartialJson), so the whole reply read at its
+ * end and the stream read piece by piece are the same.
+ */
+export function createLfm2Reader(tools: ReadonlyArray<ChatTool>, parallel = true) {
+  const schemas = tools.map(toolSchema)
+  const calls: Array<Lfm2Call> = []
+  let at: "open" | "space" | "name" | "args" | "key" | "value0" | "value" | "after" | "next" | "called" | "spaced" | "end" | "done" | "failed" = "open"
+  /** A name or key so far, and whether it's an undeclared one so far. */
+  let word = ""
+  let ident = true
+  /** The call's declared tool, and which of master's rules may still read it. */
+  let tool: ToolSchema | undefined
+  let byName = false
+  let byTool = false
+  const stack: Array<ValueFrame> = []
+  /** After a value: a list or dict, which takes the spaces after it; spaces written after any other. */
+  let absorb = false
+  let spaced = false
+  let ended = 0
+  // The stream: what the piece adds, the value's JSON as its text grows, and the end of what went out that may still change.
+  let deltas: Array<Lfm2Delta> = []
+  let pending = ""
+  let partial = createPartialJson()
+  let sentRest = ""
+  const lost: Array<boolean> = []
+
+  const emit = (text: string) => {
+    const i = calls.length - 1
+    if (text && !lost[i]) deltas.push({ call: i, text })
+  }
+  /** Sends what the value's text read since adds to its JSON. */
+  const flush = () => {
+    if (!pending) return
+    partial.add(pending)
+    pending = ""
+    const read = partial.read(false)
+    const more = read && read.added + read.rest
+    if (more === null || !more.startsWith(sentRest)) {
+      // (Text a later character reads otherwise: the end sends the arguments as it reads them, see createReplyReader.)
+      lost[calls.length - 1] = true
+      return
+    }
+    emit(more.slice(sentRest.length))
+    sentRest = (read as { rest: string }).rest
+  }
+  const addRaw = (c: string) => {
+    const call = calls[calls.length - 1] as Lfm2Call
+    call.raw += c
+    pending += c
+  }
+  /** The value is whole: its JSON, normalized from its text as master writes it. */
+  const finish = () => {
+    flush()
+    const call = calls[calls.length - 1] as Lfm2Call
+    const json = normalizeQuotesToJson(call.raw)
+    let value: unknown = json
+    try {
+      value = JSON.parse(json)
+    } catch {
+      // (Master's bytes go out as they are.)
+    }
+    call.args[call.key as string] = value
+    call.written.push(`${JSON.stringify(call.key)}:${json}`)
+    call.key = null
+    call.raw = ""
+  }
+  const fail = () => {
+    at = "failed"
+    stack.length = 0
+  }
+
+  /** Starts a value at `c`; false where none starts so. */
+  const startValue = (c: string) => {
+    if (c === "{") stack.push({ k: "dict", at: "open" })
+    else if (c === "[") stack.push({ k: "list", at: "open", spaced: false, absorbed: false })
+    else if (c === '"' || c === "'") stack.push({ k: "string", quote: c, escape: 0 })
+    else if (c === "-") stack.push({ k: "number", at: 0 })
+    else if (c >= "0" && c <= "9") stack.push({ k: "number", at: c === "0" ? 1 : 2 })
+    else {
+      const w = VALUE_WORDS.find((v) => v[0] === c)
+      if (!w) return false
+      stack.push({ k: "word", word: w, n: 1 })
+    }
+    return true
+  }
+
+  /**
+   * One character of the value: "more" (taken), "taken" (taken, and the
+   * value's whole), "before" (the value was whole before it: a number's
+   * end), or "no". A number is json_number: `-`? (`0` | [1-9][0-9]*)
+   * (`.` [0-9]+)? ([eE] [+-]? [0-9]+)?, and can't end before what may go on one.
+   */
+  const valueChar = (c: string): "more" | "taken" | "before" | "no" => {
+    for (;;) {
+      const f = stack[stack.length - 1] as ValueFrame
+      let done = false
+      let taken = true
+      switch (f.k) {
+        case "string":
+          if (f.escape === 1) {
+            if (c === f.quote || "\\/bfnrt".includes(c)) f.escape = 0
+            else if (c === "u") f.escape = 2
+            else return "no"
+          } else if (f.escape > 1) {
+            if (!HEX_DIGIT.test(c)) return "no"
+            f.escape = f.escape === 5 ? 0 : f.escape + 1
+          } else if (c === "\\") f.escape = 1
+          else if (c === f.quote) done = true
+          break
+        case "number": {
+          // 0 after `-`, 1 after a leading 0, 2 in the integer, 3 after `.`, 4 in the fraction, 5 after e, 6 after its sign, 7 in the exponent.
+          const digit = c >= "0" && c <= "9"
+          const e = c === "e" || c === "E"
+          const s = f.at
+          const next =
+            s === 0 ? (c === "0" ? 1 : digit ? 2 : -1)
+            : s === 1 ? (c === "." ? 3 : e ? 5 : -1)
+            : s === 2 ? (digit ? 2 : c === "." ? 3 : e ? 5 : -1)
+            : s === 3 ? (digit ? 4 : -1)
+            : s === 4 ? (digit ? 4 : e ? 5 : -1)
+            : s === 5 ? (c === "+" || c === "-" ? 6 : digit ? 7 : -1)
+            : digit ? 7 : -1
+          if (next >= 0) f.at = next
+          else if (NUMBER_CHAR.test(c) || !(s === 1 || s === 2 || s === 4 || s === 7)) return "no"
+          else {
+            done = true
+            taken = false
+          }
+          break
+        }
+        case "word":
+          if (c !== f.word[f.n]) return "no"
+          if (++f.n === f.word.length) done = true
+          break
+        case "list":
+          if (f.at === "after") {
+            // Elements: value (`,` space value)*, so a comma comes right after a value (or the spaces a list or dict took).
+            if (isSpace(c)) f.spaced ||= !f.absorbed
+            else if (c === "," && !f.spaced) f.at = "comma"
+            else if (c === "]") done = true
+            else return "no"
+          } else if (isSpace(c)) {
+            // (Spaces after `[` or a comma.)
+          } else if (f.at === "open" && c === "]") done = true
+          else if (!startValue(c)) return "no"
+          break
+        case "dict":
+          if (f.at === "after") {
+            if (c === ",") f.at = "comma"
+            else if (c === "}") done = true
+            else if (!isSpace(c)) return "no"
+          } else if (f.at === "colon") {
+            if (c === ":") f.at = "value0"
+            else if (!isSpace(c)) return "no"
+          } else if (isSpace(c)) {
+            // (Spaces after `{`, a comma or the colon.)
+          } else if (f.at === "open" && c === "}") done = true
+          else if (f.at === "value0") {
+            if (!startValue(c)) return "no"
+            f.at = "value"
+          } else if (c === '"' || c === "'") {
+            stack.push({ k: "string", quote: c, escape: 0 })
+            f.at = "key"
+          } else return "no"
+          break
+      }
+      if (!done) return "more"
+      stack.pop()
+      const container = f.k === "list" || f.k === "dict"
+      const parent = stack[stack.length - 1]
+      if (!parent) {
+        absorb = container
+        return taken ? "taken" : "before"
+      }
+      if (parent.k === "list") {
+        parent.at = "after"
+        parent.spaced = false
+        parent.absorbed = container
+      } else if (parent.k === "dict") parent.at = parent.at === "key" ? "colon" : "after"
+      if (taken) return "more"
+      // (The character that ended a number is its parent's.)
+    }
+  }
+
+  const closeCall = () => {
+    const call = calls[calls.length - 1] as Lfm2Call
+    // Master's declared rule takes a tool with parameters only with an argument.
+    if (!byName && tool && tool.properties.length > 0 && call.written.length === 0) return fail()
+    emit("}")
+    call.closed = true
+    deltas.push({ call: calls.length - 1, closed: true })
+    at = "called"
+  }
+
+  const read = (c: string) => {
+    for (;;) {
+      switch (at) {
+        case "open":
+          if (c === "[") at = "space"
+          else fail()
+          return
+        case "space":
+          if (isSpace(c)) return
+          at = "name"
+          word = ""
+          ident = true
+          continue
+        case "name": {
+          if (c === "(") {
+            tool = schemas.find((s) => s.name === word)
+            byName = ident && word.length > 0
+            byTool = tool !== undefined
+            if (!byName && !byTool) return fail()
+            calls.push({ name: word, args: {}, written: [], key: null, raw: "", closed: false })
+            deltas.push({ call: calls.length - 1, open: true })
+            at = "args"
+            return
+          }
+          ident &&= (word ? IDENT_CHAR : IDENT_START).test(c)
+          word += c
+          if (!ident && !schemas.some((s) => s.name.startsWith(word))) fail()
+          return
+        }
+        case "args":
+          if (isSpace(c)) return
+          if (c === ")") return closeCall()
+          at = "key"
+          word = ""
+          ident = true
+          continue
+        case "next":
+          if (isSpace(c)) return
+          at = "key"
+          word = ""
+          ident = true
+          continue
+        case "key": {
+          if (c === "=") {
+            byName &&= ident && word.length > 0
+            byTool &&= tool !== undefined && tool.properties.some(([k]) => k === word)
+            if (!byName && !byTool) return fail()
+            const call = calls[calls.length - 1] as Lfm2Call
+            emit(`${call.written.length ? "," : ""}${JSON.stringify(word)}:`)
+            call.key = word
+            call.raw = ""
+            partial = createPartialJson()
+            sentRest = ""
+            at = "value0"
+            return
+          }
+          ident &&= (word ? IDENT_CHAR : IDENT_START).test(c)
+          word += c
+          if (!(byName && ident) && !(byTool && tool?.properties.some(([k]) => k.startsWith(word)))) fail()
+          return
+        }
+        case "value0": {
+          const call = calls[calls.length - 1] as Lfm2Call
+          const schema = tool?.properties.find(([k]) => k === call.key)?.[1]
+          // A declared string's value is quoted in the declared rule.
+          if (byTool && tool && isString(tool, schema) && c !== '"' && c !== "'") byTool = false
+          if ((!byName && !byTool) || !startValue(c)) return fail()
+          addRaw(c)
+          at = "value"
+          return
+        }
+        case "value": {
+          const r = valueChar(c)
+          if (r === "no") return fail()
+          if (r !== "before") addRaw(c)
+          if (r === "more") return
+          at = "after"
+          spaced = false
+          // A list or dict takes the spaces after it: it's whole at what comes next.
+          if (!absorb) finish()
+          if (r === "taken") return
+          continue
+        }
+        case "after":
+          if (isSpace(c)) {
+            if (absorb) addRaw(c)
+            else spaced = true
+            return
+          }
+          if (c === "," && !spaced) {
+            if (absorb) finish()
+            at = "next"
+            return
+          }
+          if (c === ")") {
+            if (absorb) finish()
+            return closeCall()
+          }
+          return fail()
+        case "called":
+          if (c === "," && parallel) at = "space"
+          else if (isSpace(c)) at = "spaced"
+          else if (c === "]") at = "end"
+          else fail()
+          return
+        case "spaced":
+          if (c === "]") at = "end"
+          else if (!isSpace(c)) fail()
+          return
+        case "end":
+          if (c !== PY_END[ended]) return fail()
+          if (++ended === PY_END.length) at = "done"
+          return
+        case "done":
+          // The block is the reply's end.
+          return fail()
+        case "failed":
+          return
+      }
+    }
+  }
+
+  return {
+    /** Reads `piece`: what it adds to the calls. */
+    push(piece: string): Array<Lfm2Delta> {
+      deltas = []
+      for (let i = 0; i < piece.length && at !== "failed"; i++) read(piece[i] as string)
+      if (at === "value" || (at === "after" && absorb)) flush()
+      return at === "failed" ? [] : deltas
+    },
+    calls: calls as ReadonlyArray<Lfm2Call>,
+    /** Master's parser rejects the reply. */
+    get failed() {
+      return at === "failed"
+    }
+  }
+}
+
+/** An LFM2 call as master's mapper writes it where the text read ends (see createLfm2Reader). */
+function lfm2Call(call: Lfm2Call): ParsedToolCall {
+  if (call.closed) return { name: call.name, args: call.args, json: `{${call.written.join(",")}}` }
+  const open = call.key === null ? [] : [`${JSON.stringify(call.key)}:${partialJson(call.raw, false)}`]
+  return { name: call.name, args: call.args, partial: `{${[...call.written, ...open].join(",")}` }
 }
 
 /**
- * After a Python string's closing quote: the next argument, the call's end,
- * or the block's (BLOCK_VALUE_END, without the text's end, which only the
- * reply's end can tell).
+ * A Python-style argument that isn't a quoted string (a number, True, a
+ * list…): its JSON as the model wrote it, quotes normalized (see
+ * normalizeQuotesToJson); a bare value that isn't JSON so normalized is
+ * read as parseValue reads it.
  */
-const STRING_END = /\s*(?:,\s*[A-Za-z_]\w*\s*=|,?\s*\)|(?:\]\s*)?<\|tool_call_end\|>)/y
-/** What may still become the next argument or the call's end, to the text's end. */
-const STRING_END_START = /\s*(?:,\s*(?:[A-Za-z_]\w*\s*)?)?$/y
-/** What may come before the block's end marker after a string. */
-const BEFORE_MARKER = /\s*(?:\]\s*)?/y
-
-/**
- * An LFM2 block's quoted value as far as `text` tells it, from `from` (past
- * its opening quote): its text, escapes decoded, and where reading stopped
- * (`closed`: at its closing quote, one followed by what can come after a
- * string; otherwise before what may still read otherwise: an escape not yet
- * whole, a surrogate pair's first half, a quote that may yet close it).
- */
-export function readPythonString(text: string, from: number, quote: string): { text: string; end: number; closed: boolean } {
-  const m = text
-  let out = ""
-  let i = from
-  // Where the last character read starts: a high surrogate waits there for its pair.
-  let last = i
-  let at = i
-  let closed = false
-  while (i < m.length) {
-    const c = m[i] as string
-    at = i
-    if (c === "\\") {
-      const e = m[i + 1]
-      if (e === undefined) break
-      const hex = m.slice(i + 2, i + 6)
-      if (e === "u" && /^[0-9a-fA-F]{4}$/.test(hex)) {
-        out += String.fromCharCode(parseInt(hex, 16))
-        last = at
-        i += 6
-        continue
-      }
-      // `\u` and the start of four hex digits may still be one character.
-      if (e === "u" && i + 2 + hex.length === m.length && /^[0-9a-fA-F]{0,3}$/.test(hex)) break
-      out += e === "n" ? "\n" : e === "t" ? "\t" : e === "r" ? "\r" : e
-      last = at
-      i += 2
-      continue
-    }
-    if (c === quote) {
-      // The quote closes the string when what follows can come after one (stringEnd's rule).
-      STRING_END.lastIndex = i + 1
-      if (STRING_END.test(m)) {
-        closed = true
-        break
-      }
-      STRING_END_START.lastIndex = i + 1
-      BEFORE_MARKER.lastIndex = i + 1
-      BEFORE_MARKER.test(m)
-      const tail = m.length - BEFORE_MARKER.lastIndex < PY_END.length ? m.slice(BEFORE_MARKER.lastIndex) : null
-      if (STRING_END_START.test(m) || (tail !== null && PY_END.startsWith(tail))) break
-    }
-    out += c
-    last = at
-    i++
-  }
-  if (!closed && /[\uD800-\uDBFF]$/.test(out)) {
-    out = out.slice(0, -1)
-    i = last
-  }
-  return { text: out, end: i, closed }
-}
-
-/**
- * An LFM2 argument that isn't a quoted string (a number, True, a list…):
- * its JSON as the model wrote it, quotes normalized, as llama.cpp master
- * writes it (common/chat-peg-parser.cpp normalize_quotes_to_json), so it's
- * what went out as it streamed (see tool-call-stream.ts); a bare value
- * that isn't JSON so normalized is read as parseValue reads it.
- */
-export function pythonArgument(raw: string): { value: unknown; json: string } {
+function pythonArgument(raw: string): { value: unknown; json: string } {
   const json = normalizeQuotesToJson(raw.trim())
   try {
     return { value: JSON.parse(json), json }
   } catch {
     const value = parseValue(raw)
-    // A list or dict is always written as master writes it, even where that isn't JSON (`"it\\'s"`).
+    // A list or dict is always written as normalized, even where that isn't JSON (`"it\\'s"`).
     return { value, json: /^\s*[[{]/.test(raw) ? json : JSON.stringify(value) }
   }
 }
 
 /**
- * `[name(a="x", b=2), other()]` → calls. `block`: `body` is an LFM2 block's
- * text to the reply's end, and the block ends at the first end marker
- * outside its values (`end`, -1 for none: the reply ended in the block), so
- * a value may hold one, as the grammar lets it. `complete`: the call's
- * closing parenthesis was written. A list or dict the body ends in ends the
- * calls there. In a block, the call the reply ends in (out of tokens or at
- * a stop string, which llama.cpp master reads alike) is `partial` as
- * master's mapper writes one (common/chat-peg-parser.cpp): its finished
- * arguments, then `"key":` once `key=` is written and the value's text so
- * far (a string as it streamed, open; anything else quotes normalized, as
- * written, an escape not yet whole held back), unclosed.
+ * Python-style calls in a `<tool_call>` block, `[name(a="x", b=2), other()]`
+ * → calls (LFM2's own blocks are read by createLfm2Reader). A list or dict
+ * the body ends in ends the calls there.
  */
-function parsePythonic(body: string, block = false) {
-  const calls: Array<ParsedToolCall & { complete: boolean }> = []
+function parsePythonic(body: string) {
+  const calls: Array<ParsedToolCall> = []
   const callStart = /([A-Za-z_][\w.-]*)\(/g
   let m: RegExpExecArray | null
-  for (;;) {
-    const from = callStart.lastIndex
-    m = callStart.exec(body)
-    const marker = block ? body.indexOf(PY_END, from) : -1
-    if (marker >= 0 && (!m || m.index > marker)) return { calls, end: marker }
-    if (!m) return { calls, end: -1 }
+  while ((m = callStart.exec(body))) {
     const args: Record<string, unknown> = {}
     const written: Array<string> = []
     const set = (key: string, value: unknown, json = JSON.stringify(value)) => {
@@ -521,8 +834,6 @@ function parsePythonic(body: string, block = false) {
     }
     let i = m.index + m[0].length
     let stop = false
-    /** A list or dict the reply ended inside: its key and JSON so far. */
-    let open: string | null = null
     for (;;) {
       const key = /^\s*([A-Za-z_]\w*)\s*=\s*/.exec(body.slice(i))
       if (!key) break
@@ -530,18 +841,8 @@ function parsePythonic(body: string, block = false) {
       const first = body[i]
       let end: number
       if (first === '"' || first === "'") {
-        end = block ? stringEnd(body, i, BLOCK_VALUE_END, false) : stringEnd(body, i)
-        if (end < 0 && block) {
-          // The reply ended in it: open as it went out, or closed at a quote that may still close it (as master
-          // ends a string at its first unescaped quote).
-          const read = readPythonString(body, i + 1, first)
-          if (body[read.end] !== first) {
-            open = `${JSON.stringify(key[1])}:"${JSON.stringify(read.text).slice(1, -1)}`
-            stop = true
-            break
-          }
-          end = read.end
-        } else if (end < 0) {
+        end = stringEnd(body, i)
+        if (end < 0) {
           i = body.length
           stop = true
           break
@@ -550,24 +851,13 @@ function parsePythonic(body: string, block = false) {
       } else if (first === "[" || first === "{") {
         end = bracketEnd(body, i)
         if (end < 0) {
-          // In a block: the reply ended in it. Its text so far (see partialJson), as llama.cpp master's mapper
-          // writes a partial value.
-          if (block) open = `${JSON.stringify(key[1])}:${partialJson(body.slice(i), false)}`
           stop = true
           break
         }
         setRaw(key[1], body.slice(i, end + 1))
       } else {
-        let rest = /^[^,)]*/.exec(body.slice(i))?.[0] ?? ""
-        // In a block, a bare value ends at the block's end marker.
-        if (block && rest.includes(PY_END)) rest = rest.slice(0, rest.indexOf(PY_END))
+        const rest = /^[^,)]*/.exec(body.slice(i))?.[0] ?? ""
         end = i + rest.length - 1
-        if (block && end + 1 === body.length) {
-          // The reply ended in it (or before it): as far as it was written.
-          open = `${JSON.stringify(key[1])}:${normalizeQuotesToJson(rest.trimEnd())}`
-          stop = true
-          break
-        }
         setRaw(key[1], rest)
       }
       i = end + 1
@@ -575,21 +865,15 @@ function parsePythonic(body: string, block = false) {
       if (!comma) break
       i += comma[0].length
     }
-    const complete = !stop && /^\s*\)/.test(body.slice(i))
-    // (One the reply ended in stays as far as it was written, unclosed, as llama.cpp master sends it.)
-    if (open !== null) calls.push({ name: m[1], args, partial: `{${[...written, open].join(",")}`, complete })
-    else if (block && !complete && body.indexOf(PY_END, i) < 0) calls.push({ name: m[1], args, partial: `{${written.join(",")}`, complete })
-    else calls.push({ name: m[1], args, json: `{${written.join(",")}}`, complete })
-    if (stop) return { calls, end: -1 }
-    // The next call starts after this one's closing parenthesis, unless its block ends first.
+    calls.push({ name: m[1] as string, args, json: `{${written.join(",")}}` })
+    if (stop) break
+    // The next call starts after this one's closing parenthesis.
     const close = body.indexOf(")", i)
-    const blockEnd = block ? body.indexOf(PY_END, i) : -1
-    if (blockEnd >= 0 && (close < 0 || blockEnd < close)) return { calls, end: blockEnd }
-    if (close < 0) return { calls, end: -1 }
+    if (close < 0) break
     callStart.lastIndex = close + 1
   }
+  return calls
 }
-
 
 /** Where a JSON call block's `</tool_call>` starts: the first outside its strings, or -1 where the text ends first. */
 function jsonBlockEnd(text: string, from: number, isTag?: IsTag) {
@@ -748,20 +1032,31 @@ function readXmlBlock(text: string, from: number, cut: boolean, tools: ReadonlyA
  * master writes one (LFM3's and LFM2's markup), or left out where its
  * format can't say what of it was written (a JSON block; the calls before
  * it stand). `tools`, the offered ones, decide how XML values read
- * (see readXmlBlock).
+ * (see readXmlBlock), and which LFM2 calls are declared.
+ *
+ * An LFM2 block is the reply's end, read as master reads it (see
+ * createLfm2Reader; a stop string or the token limit ends it alike, and
+ * `parallel` off takes one call): where master's parser rejects the
+ * reply, `rejected`, and no calls.
  */
-export function parseToolCalls(text: string, cut = false, tools: ReadonlyArray<ChatTool> = [], isTag?: IsTag): Array<ParsedToolCall> {
+export function parseToolCalls(
+  text: string,
+  cut = false,
+  tools: ReadonlyArray<ChatTool> = [],
+  isTag?: IsTag,
+  parallel = true
+): { calls: Array<ParsedToolCall>; rejected: boolean } {
   const calls: Array<ParsedToolCall> = []
   let pos = 0
   for (;;) {
     const start = firstOf(text, pos, ["<tool_call>", "<|tool_call_start|>"], isTag)
-    if (!start) return calls
+    if (!start) return { calls, rejected: false }
     const from = start.at + start.needle.length
     if (start.needle === "<|tool_call_start|>") {
-      const block = parsePythonic(text.slice(from), true)
-      pos = block.end < 0 ? text.length : from + block.end + PY_END.length
-      for (const { complete: _, ...call } of block.calls) calls.push(call)
-      continue
+      const block = createLfm2Reader(tools, parallel)
+      block.push(text.slice(from))
+      if (block.failed) return { calls: [], rejected: true }
+      return { calls: [...calls, ...block.calls.map(lfm2Call)], rejected: false }
     }
     const xml = readXmlBlock(text, from, cut, tools, isTag)
     if (xml) {
@@ -793,7 +1088,7 @@ export function parseToolCalls(text: string, cut = false, tools: ReadonlyArray<C
       calls.push({ name: call.name, args: args as Record<string, unknown> })
     } catch {
       // JSON that doesn't parse is no call: its quoted text isn't read for Python-style ones.
-      if (!json) for (const { complete: _, ...call } of parsePythonic(body).calls) calls.push(call)
+      if (!json) calls.push(...parsePythonic(body))
     }
   }
 }

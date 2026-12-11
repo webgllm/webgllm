@@ -4,25 +4,24 @@
  * (see tool-calls.ts for the formats), so an app can show a call's input as
  * it's generated.
  *
- * A call goes out (its id and name, and `{`) once its name is written; then
- * its arguments' JSON piece by piece, as parseToolCalls will read them and
- * as llama.cpp master streams them (common/chat-peg-parser.cpp's mapper): a
- * value that is a string (a parameter that may only be one, in LFM3's XML; a
- * quoted value, in LFM2's Python style) as each character is written; a
- * value that can't be a string (a JSON parameter in XML; a list or a dict
- * in LFM2's calls) as its text is written, quotes normalized
- * (normalize_quotes_to_json); an XML parameter that may be either, and an
- * LFM2 bare value (a number, True), whole once it ends (only then is it
- * known what it reads as). What it can't yet be
- * sure of it holds back (a possible closing tag, an escape not yet whole,
- * trailing spaces). Everything sent is the start of the call's arguments as
- * the reply's end reads them, and the rest goes out then (see
- * createReplyReader).
+ * A call goes out (its id and name, and `{`) once its name is written (an
+ * LFM2 call once its `(` is); then its arguments' JSON piece by piece, as
+ * parseToolCalls will read them and as llama.cpp master streams them
+ * (common/chat-peg-parser.cpp's mapper). In LFM3's XML: a parameter that
+ * may only be a string as each character is written; one that can't be a
+ * string as its text is written, quotes normalized
+ * (normalize_quotes_to_json); one that may be either whole once it ends
+ * (only then is it known what it reads as). In LFM2's Python style every
+ * value as its text is written, quotes normalized, as createLfm2Reader
+ * reads the block. What it can't yet be sure of it holds back (a possible
+ * closing tag, an escape not yet whole, trailing spaces). Everything sent
+ * is the start of the call's arguments as the reply's end reads them, and
+ * the rest goes out then (see createReplyReader); a reply master's parser
+ * rejects keeps what went out, as master streams it before its error.
  */
 import type { ChatCompletionChunkToolCall } from "./openai.js"
 import type { ChatTool } from "./tokenizer.js"
-import { createPartialJson, firstOf, heldText, PARAMETER_CLOSE, pythonArgument, readPythonString, readXmlValue, scanBrackets, xmlValueTypes } from "./tool-calls.js"
-import type { BracketState } from "./tool-calls.js"
+import { createLfm2Reader, createPartialJson, firstOf, heldText, PARAMETER_CLOSE, readXmlValue, xmlValueTypes } from "./tool-calls.js"
 import { toolSchema } from "./tool-schemas.js"
 
 /** A call as it has gone out so far. `closed`: all its arguments have. */
@@ -31,7 +30,6 @@ export type StreamedCall = { id: string; name: string; arguments: string; closed
 const XML_START = "<tool_call>"
 const XML_END = "</tool_call>"
 const PY_START = "<|tool_call_start|>"
-const PY_END = "<|tool_call_end|>"
 const FUNCTION_END = "</function>"
 
 type State =
@@ -39,12 +37,7 @@ type State =
   | { at: "block"; functions: number }
   | { at: "function" }
   | { at: "parameter"; key: string; mode: "string" | "json" | "whole"; start: number; sent: number }
-  | { at: "value"; bracket: boolean; sent: number }
-  | { at: "list" }
-  | { at: "arguments" }
-  | { at: "string"; quote: string; sent: number }
-  | { at: "between" }
-  | { at: "after" }
+  | { at: "lfm2"; reader: ReturnType<typeof createLfm2Reader>; first: number }
   | { at: "done" }
 
 /** The string's JSON escaping, without its quotes. */
@@ -95,13 +88,10 @@ export function createToolCallStreamer(options: {
   /** The value's JSON as its text is written (see createPartialJson), and the end of what went out that may still change. */
   let partial = createPartialJson()
   let rawRest = ""
-  /** Where an LFM2 list's or dict's text stands (see scanBrackets). */
-  let brackets: BracketState = { quote: null, escape: false, depth: 0 }
   const startRaw = () => {
     raw = rawSent = rawRest = ""
     rawLost = false
     partial = createPartialJson()
-    brackets = { quote: null, escape: false, depth: 0 }
   }
   /** Sends what more of the value's JSON `json` (all of it so far) adds to what went out. */
   const sendRaw = (json: string) => {
@@ -116,14 +106,14 @@ export function createToolCallStreamer(options: {
   }
   /**
    * Adds `text` to the value and sends what its JSON so far adds (an escape
-   * not yet whole and trailing spaces held back, outside an LFM2 quote), as
+   * not yet whole and trailing spaces held back), as
    * sendRaw would send it, reading only the new text.
    */
   const addRaw = (text: string) => {
     raw += text
     if (rawLost) return
     partial.add(text)
-    const read = partial.read(brackets.quote === null)
+    const read = partial.read(true)
     // (What went out is the value's JSON for good, then `rawRest`.)
     const more = read && read.added + read.rest
     if (more === null || !more.startsWith(rawRest)) {
@@ -163,6 +153,20 @@ export function createToolCallStreamer(options: {
     const offered = options.tools.find((t) => t.function.name === calls[calls.length - 1]?.name)
     return xmlValueTypes(offered && toolSchema(offered), key)
   }
+  /** Reads LFM2 markup into the block's calls: what goes out of them, as the reader writes it. */
+  const lfm2 = (text: string) => {
+    if (state.at !== "lfm2") return
+    const first = state.first
+    for (const delta of state.reader.push(text)) {
+      if (delta.open) {
+        if (!open((state.reader.calls[delta.call] as { name: string }).name)) return
+      } else if (delta.closed) {
+        const call = calls[first + delta.call]
+        if (call) call.closed = true
+      } else if (calls.length === first + delta.call + 1) send(delta.text as string)
+    }
+  }
+
   /** One step of reading `m`; false when it needs more text. */
   const step = (): boolean => {
     switch (state.at) {
@@ -173,8 +177,14 @@ export function createToolCallStreamer(options: {
           return false
         }
         pos = found.at + found.needle.length
-        state = found.needle === XML_START ? { at: "block", functions: 0 } : { at: "list" }
-        return true
+        if (found.needle === XML_START) state = { at: "block", functions: 0 }
+        else {
+          // LFM2's block is read as llama.cpp master reads it, and is the reply's end (see createLfm2Reader).
+          state = { at: "lfm2", reader: createLfm2Reader(options.tools, options.parallel), first: calls.length }
+          lfm2(m.slice(pos))
+          pos = m.length
+        }
+        return state.at === "block"
       }
 
       // LFM3's XML.
@@ -279,131 +289,7 @@ export function createToolCallStreamer(options: {
         return false
       }
 
-      // LFM2's Python style.
-      case "list": {
-        // The block ends at its end marker outside a call's values (parseToolCalls).
-        const name = /([A-Za-z_][\w.-]*)\(/g
-        name.lastIndex = pos
-        const found = name.exec(m)
-        const marker = m.indexOf(PY_END, pos)
-        if (marker >= 0 && (!found || found.index > marker)) {
-          pos = marker + PY_END.length
-          state = { at: "out" }
-          return true
-        }
-        if (!found) {
-          // The end marker, or a name, may still be being written at the end.
-          let start = m.length
-          while (start > pos && /[\w.-]/.test(m[start - 1] as string)) start--
-          pos = Math.min(start, held(m, pos, [PY_END]))
-          return false
-        }
-        pos = found.index + found[0].length
-        if (!open(found[1] as string)) return false
-        state = { at: "arguments" }
-        return true
-      }
-      case "arguments": {
-        const rest = m.slice(pos)
-        const key = /^\s*([A-Za-z_]\w*)\s*=\s*/.exec(rest)
-        if (!key) {
-          // What can still become a key.
-          if (/^\s*(?:[A-Za-z_]\w*\s*)?$/.test(rest)) return false
-          // No argument here: the call ends.
-          close()
-          state = { at: "after" }
-          return true
-        }
-        // The value's first character is still to come.
-        if (key[0].length === rest.length) return false
-        const at = pos + key[0].length
-        const c = m[at]
-        if (c === '"' || c === "'") {
-          send(`${comma()}${JSON.stringify(key[1])}:"`)
-          pos = at + 1
-          state = { at: "string", quote: c, sent: at + 1 }
-          return true
-        }
-        // Any other value goes out as it's written (see the header).
-        send(`${comma()}${JSON.stringify(key[1])}:`)
-        startRaw()
-        pos = at
-        state = { at: "value", bracket: c === "[" || c === "{", sent: at }
-        return true
-      }
-      case "value": {
-        // A list or a dict ends at its closing bracket, outside its strings; any other value at a comma, the
-        // call's `)` or the block's end marker (see parseToolCalls).
-        let end = -1
-        if (state.bracket) end = scanBrackets(m, state.sent, brackets)
-        else
-          for (let i = state.sent; i < m.length; i++)
-            if (m[i] === "," || m[i] === ")" || m.startsWith(PY_END, i)) {
-              end = i
-              break
-            }
-        if (end < 0) {
-          // A bare value (a number, True…) goes out once it ends: what it reads as is known then.
-          const upTo = state.bracket ? m.length : held(m, state.sent, [PY_END])
-          if (state.bracket) addRaw(m.slice(state.sent, upTo))
-          else raw += m.slice(state.sent, upTo)
-          state.sent = upTo
-          return false
-        }
-        raw += m.slice(state.sent, end)
-        // (Its JSON as the end reads it, see pythonArgument.)
-        brackets.quote = null
-        sendRaw(pythonArgument(raw).json)
-        pos = end
-        state = { at: "between" }
-        return true
-      }
-      case "string": {
-        // (Read as the end reads it, see readPythonString.)
-        const read = readPythonString(m, state.sent, state.quote)
-        send(escaped(read.text))
-        state.sent = read.end
-        if (!read.closed) return false
-        send('"')
-        pos = read.end + 1
-        state = { at: "between" }
-        return true
-      }
-      case "between": {
-        // After a value: a comma and the next argument, or the call's end.
-        const rest = m.slice(pos)
-        const separator = /^\s*,/.exec(rest)
-        if (separator) {
-          pos += separator[0].length
-          state = { at: "arguments" }
-          return true
-        }
-        if (/^\s*$/.test(rest)) return false
-        close()
-        state = { at: "after" }
-        return true
-      }
-      case "after": {
-        // The next call starts after this one's closing parenthesis, unless its block ends first.
-        const paren = m.indexOf(")", pos)
-        const marker = m.indexOf(PY_END, pos)
-        if (marker >= 0 && (paren < 0 || marker < paren)) {
-          pos = marker + PY_END.length
-          state = { at: "out" }
-          return true
-        }
-        if (paren < 0) {
-          pos = held(m, pos, [PY_END])
-          return false
-        }
-        pos = paren + 1
-        if (!options.parallel) {
-          state = { at: "done" }
-          return false
-        }
-        state = { at: "list" }
-        return true
-      }
+      case "lfm2":
       case "done":
         return false
     }
@@ -413,6 +299,10 @@ export function createToolCallStreamer(options: {
     /** The call markup so far (from its first marker): the deltas it adds. */
     push(piece: string, tags: ReadonlyArray<number> = []): Array<ChatCompletionChunkToolCall> {
       out = []
+      if (state.at === "lfm2") {
+        lfm2(piece)
+        return out
+      }
       for (const t of tags) tagAt.add(base + m.length + t)
       m += piece
       while (step());
@@ -423,7 +313,6 @@ export function createToolCallStreamer(options: {
       }
       // A value's text before what went out of it isn't needed again.
       if (state.at === "parameter" && state.mode !== "whole") state.start = state.sent
-      if (state.at === "string" || state.at === "value") pos = state.sent
       const keep = state.at === "parameter" ? Math.min(pos, state.start) : pos
       if (keep > 0) {
         base += keep
