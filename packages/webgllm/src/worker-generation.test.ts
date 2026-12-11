@@ -1678,7 +1678,7 @@ test("a token with no text in a thought (a control token) is none of its tokens:
         }
 })
 
-test("a long reply's work per token stays the same however long it gets: LFM2, LFM3 and Qwen3.5's prompt, stop sequences or none, a budget or none", async () => {
+test("a long reply's work per token stays the same however long it gets: LFM2, LFM3 and Qwen3.5's prompt, stop sequences or none, a budget or none, a thought opening with a long run of whitespace", async () => {
   // (A reply four times as long takes about four times as long, nowhere near sixteen: nothing looks at the whole reply
   // per token. Each is timed twice, the faster kept.)
   const formats = [
@@ -1686,9 +1686,11 @@ test("a long reply's work per token stays the same however long it gets: LFM2, L
     { name: "LFM3", model: "LiquidAI/LFM3-1.7B-GGUF", prompt: [2, 20, THINK], opens: [] },
     { name: "Qwen3.5's prompt", model: "LiquidAI/LFM3-1.7B-GGUF", prompt: [2, 20, THINK, id("\n\n")], opens: [] }
   ]
-  const time = async (format: (typeof formats)[number], n: number, stops: boolean, budget: boolean) => {
+  const time = async (format: (typeof formats)[number], n: number, stops: boolean, budget: boolean, blank = false) => {
     const half = n / 2
-    const reply = [...format.opens, ...Array.from({ length: half }, (_, i) => (i % 3 === 2 ? id("<") : i % 2 ? id(" hm") : id("a"))), THINK_END,
+    // (blank: a thought that opens with a long run of whitespace, held until text shows it isn't all there is.)
+    const thought = (i: number) => (blank ? (i < half - 1 ? id("\n\n") : id("a")) : i % 3 === 2 ? id("<") : i % 2 ? id(" hm") : id("a"))
+    const reply = [...format.opens, ...Array.from({ length: half }, (_, i) => thought(i)), THINK_END,
       ...Array.from({ length: half }, (_, i) => (i % 3 === 2 ? id("</") : i % 2 ? id(" world") : id("Hello")))]
     let best = Infinity
     for (let k = 0; k < 2; k++) {
@@ -1708,6 +1710,11 @@ test("a long reply's work per token stays the same however long it gets: LFM2, L
         const long = await time(format, 50_000, stops, budget)
         assert.ok(long / short < 9, `${format.name} stops ${stops} budget ${budget}: ${short.toFixed(0)} ms for 12,500 tokens, ${long.toFixed(0)} ms for 50,000`)
       }
+  for (const format of formats) {
+    const short = await time(format, 12_500, false, false, true)
+    const long = await time(format, 50_000, false, false, true)
+    assert.ok(long / short < 9, `${format.name}, a thought opening with whitespace: ${short.toFixed(0)} ms for 12,500 tokens, ${long.toFixed(0)} ms for 50,000`)
+  }
 })
 
 test("property: the budget is in a thought exactly while the page's reader is, and past it exactly when the reader is, at every token (LFM2 and LFM3 opening their own thought or given one, a prompt that closed it, Qwen3.5's prompt; tags as special tokens or text in any bytes, in place or out of it; characters split across tokens; control tokens; thinking off or a budget), on every sampling path, speculative or not", async () => {

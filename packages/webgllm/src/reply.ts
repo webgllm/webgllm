@@ -407,7 +407,8 @@ function textSplitter(watch: SplitterWatch = {}) {
     if (!thought) {
       if (!blank) blankFrom = from
       blank += text
-      if (!blank.trim()) return
+      // What's held is all whitespace, so only the new text can end it: no rescan of the whole run.
+      if (!text.trim()) return
       text = blank
       from = blankFrom
       blank = ""
