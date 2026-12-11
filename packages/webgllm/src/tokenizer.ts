@@ -112,10 +112,11 @@ export type StreamDecoder = {
    */
   push: (id: number) => string
   /**
-   * As push, saying also whether the piece ends with a special token's text
-   * (`special`: that text), where the decoder renders special tokens: the
-   * reply readers can tell a tag's token from the same text written in
-   * ordinary tokens.
+   * As push, saying also whether the piece ends with a chat format's tag
+   * token (one of `preservedTokens`, special or not; `special`: its text):
+   * the reply readers can tell a tag's token from the same text written in
+   * ordinary tokens, as llama.cpp's p.token does, which matches control and
+   * user-defined tokens alike.
    */
   pushPiece: (id: number) => { text: string; special?: string }
   /** Returns whatever is held back (an unfinished character as U+FFFD). */
@@ -391,7 +392,10 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
       push,
       pushPiece(id: number) {
         const text = push(id)
-        const special = preserving && specialIds.has(id) && rendered(id) ? hf.id_to_token(id) : undefined
+        // A chat format's tag, by its token: a preserved token, special or not (LFM3's `<tool_call>`, `</tool_call>`,
+        // `<think>` and `</think>` are added tokens that aren't special), as llama.cpp's p.token matches control and
+        // user-defined tokens alike (common/peg-parser.cpp common_peg_tokens).
+        const special = preserving && preservedTokens.has(id) ? hf.id_to_token(id) : undefined
         return special !== undefined && text.endsWith(special) ? { text, special } : { text }
       },
       flush() {

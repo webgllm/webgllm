@@ -3,7 +3,7 @@ import { test } from "node:test"
 import { WebGLLMError } from "./errors.js"
 import { FakeWorker, fakeStorage, fakeWorkers, settle, STATS } from "./fake-worker.test.js"
 import type { FakeOptions } from "./fake-worker.test.js"
-import type { ChatCompletionChunk, LoadProgress } from "./openai.js"
+import type { ChatCompletion, ChatCompletionChunk, LoadProgress } from "./openai.js"
 import { internals, WebGLLM } from "./webgllm.js"
 import { fileKey, storedModelFiles } from "./model-files.js"
 import { modelMeta, rememberModel } from "./model-meta.js"
@@ -825,4 +825,29 @@ test("tool-call repair cut off by the token limit stays cut off, and a repair th
   assert.equal(still.workers.of(QWEN)!.generations().length, 2, "repaired once")
   assert.equal(b.choices[0]?.message.tool_calls?.[0]?.function.arguments, '{"town":"Paris"}', "the call as the model wrote it")
   assert.equal(b.choices[0]?.finish_reason, "tool_calls")
+})
+
+test("a call's tags as the worker posts them (special offsets) reach the reader, streamed or not; the same text without them is content", async () => {
+  // LFM3 with thinking off: the prompt ends <think></think>, the reply starts with the <tool_call> token.
+  const posts = [{ text: "<tool_call>", special: [0] }, { text: "\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n" }, { text: "</tool_call>", special: [0] }]
+  const tools = [{ type: "function" as const, function: { name: "get_weather", parameters: { type: "object", properties: { city: { type: "string" } }, required: ["city"] } } }]
+  const run = async (stream: boolean, tagged: boolean) => {
+    const { llm: client, workers } = llm()
+    const pending = client.chat.completions.create({ model: QWEN, messages: hi, tools, reasoning_effort: "none", ...(stream && { stream: true as const }) })
+    await settle()
+    const worker = workers.of(QWEN)!
+    const id = worker.generations()[0]!.id
+    const reading = stream ? pending.then((s) => collect(s as AsyncIterable<ChatCompletionChunk>)) : pending
+    for (const post of posts) worker.emit({ type: "token", id, text: post.text, special: tagged ? post.special ?? [] : [] })
+    worker.finish(id)
+    return reading
+  }
+  const whole = (await run(false, true)) as ChatCompletion
+  assert.equal(whole.choices[0]?.message.content, null)
+  assert.deepEqual(whole.choices[0]?.message.tool_calls?.map((c) => c.function), [{ name: "get_weather", arguments: '{"city":"Paris"}' }])
+  assert.deepEqual(joinedCalls((await run(true, true)) as Array<ChatCompletionChunk>).map((c) => [c.name, c.arguments]), [["get_weather", '{"city":"Paris"}']])
+  // Written in ordinary tokens: text, as llama.cpp's p.token reads it.
+  const text = (await run(false, false)) as ChatCompletion
+  assert.equal(text.choices[0]?.message.content, posts.map((p) => p.text).join(""))
+  assert.equal(text.choices[0]?.message.tool_calls, undefined)
 })

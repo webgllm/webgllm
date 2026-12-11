@@ -12,6 +12,8 @@ import type { WorkerRequest, WorkerResponse } from "./protocol.js"
 import type { Constraint } from "./constraint/index.js"
 import { PrefixStore } from "./prefix-store.js"
 import { splitThinking } from "./reply.js"
+import { loadTokenizer } from "./tokenizer.js"
+import { createReplyReader } from "./chat-completions.js"
 import { resolveSampling } from "./model-sampling.js"
 import { seededUniforms } from "./seeded-random.js"
 
@@ -810,4 +812,48 @@ test("the XML format's call marker is its special token alone: written in ordina
   }
   const all = text(held.messages)
   assert.deepEqual(starts, [all.indexOf("<tool_call>"), all.indexOf("</tool_call>")])
+})
+
+/**
+ * A real tokenizer over this file's ids, its tags added tokens that aren't
+ * special, as in LFM3's tokenizer.json (`<tool_call>` is `"special": false`).
+ */
+function lfm3LikeTokenizer() {
+  const special = new Set([EOS, 2, END_OF_TEXT])
+  const names: Record<number, string> = { [EOS]: "<|im_end|>", 2: "<|im_start|>", [END_OF_TEXT]: "<|endoftext|>", 8: "<|pad|>" }
+  const all = { ...TEXT, ...names }
+  return loadTokenizer({
+    tokenizerJson: {
+      model: { type: "BPE", vocab: { x: 63 }, merges: [], unk_token: "x" },
+      normalizer: null, pre_tokenizer: null, post_processor: null, decoder: { type: "Fuse" },
+      added_tokens: Object.entries(all).map(([i, content]) => ({ id: Number(i), content, special: special.has(Number(i)) || Number(i) === 8, normalized: false }))
+    },
+    tokenizerConfig: { chat_template: "{% for m in messages %}{{ m.content }}{% endfor %}<think></think><tool_call></tool_call>", eos_token: "<|im_end|>", pad_token: "<|pad|>" }
+  } as never)
+}
+
+test("LFM3's tags, added tokens that aren't special, reach the page's reader as tags: thinking off or on, streamed or not", async () => {
+  const real = lfm3LikeTokenizer()
+  assert.equal(real.isSpecial(TOOL_CALL), false, "as in LFM3's tokenizer.json")
+  const read = (messages: WorkerResponse[], streamToolCalls: boolean) => {
+    const reader = createReplyReader({ format: "lfm3", parseTools: true, tools: [weather], streamToolCalls, newId: () => "c" })
+    const deltas = messages.flatMap((m) => (m.type === "token" ? reader.push(m.text, m.special) : []))
+    const end = reader.finish({ finishReason: "stop" })
+    const all = [...deltas, ...end.deltas]
+    return {
+      content: all.map((d) => ("content" in d ? d.content : "")).join(""),
+      reasoning: all.map((d) => ("reasoning_content" in d ? d.reasoning_content : "")).join(""),
+      calls: end.calls.map((c) => [c.name, c.args])
+    }
+  }
+  // Thinking off: the prompt ends <think></think>, and the reply is the call.
+  const off = scripted([...CALL], { prompt: [2, 20, THINK, THINK_END] })
+  off.model.tokenizer.createStreamDecoder = real.createStreamDecoder
+  await off.generate(request({ tools: [weather], thinking: false }))
+  for (const stream of [false, true]) assert.deepEqual(read(off.messages, stream), { content: "", reasoning: "", calls: [["get_weather", { city: "Oslo" }]] })
+  // Thinking on: the prompt opens the thought.
+  const on = scripted([id("a"), THINK_END, ...CALL], { prompt: [2, 20, THINK] })
+  on.model.tokenizer.createStreamDecoder = real.createStreamDecoder
+  await on.generate(request({ tools: [weather], thinking: true }))
+  for (const stream of [false, true]) assert.deepEqual(read(on.messages, stream), { content: "", reasoning: "a", calls: [["get_weather", { city: "Oslo" }]] })
 })
