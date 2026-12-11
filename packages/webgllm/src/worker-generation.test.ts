@@ -1462,6 +1462,31 @@ test("the thinking tokens are the tokens of the thought the reader shows: none f
   }
 })
 
+test("a reply that ends in an unfinished character: its tokens with bytes are the thought's \"\uFFFD\", a control token with no text among them isn't; LFM2, LFM3 and Qwen3.5's prompt, on every sampling path, speculative or not", async () => {
+  // (A character's first byte alone, 0xF0: the decoder shows "\uFFFD" for it at the reply's end, three bytes for one.)
+  const F0 = 10 + words.length
+  BYTES[F0] = Uint8Array.of(0xf0)
+  try {
+    for (const c of [
+      { model: LFM2_MODEL, prompt: [2, 20, 21], opens: [THINK] },
+      { model: "LiquidAI/LFM3-1.7B-GGUF", prompt: [2, 20, THINK], opens: [] },
+      { model: "LiquidAI/LFM3-1.7B-GGUF", prompt: [2, 20, THINK, id("\n\n")], opens: [] }
+    ])
+      for (const reply of [[F0], [2, F0], [id("a"), 2, F0], [id("a"), F0, 8]])
+        for (const path of PATHS)
+          for (const speculative of [false, true]) {
+            const label = `${c.model} prompt ${c.prompt} reply ${reply}, ${path.label}, speculative ${speculative}`
+            const all = [...c.opens, ...reply]
+            const s = scripted([], { ranked: [...all.map((t) => [t]), [EOS]], prompt: [...c.prompt, ...all, ...c.prompt], drafting: speculative })
+            await s.generate(request({ model: c.model, thinking: true, maxTokens: all.length, speculative, ...path.extra }))
+            assert.equal(s.messages.find((m) => m.type === "error"), undefined, label)
+            assert.equal(done(s.messages).stats.thinkingTokens, reply.filter((t) => t !== 2 && t !== 8).length, label)
+          }
+  } finally {
+    delete BYTES[F0]
+  }
+})
+
 test("property: a thought of characters of one to four bytes, whitespace and none, split into tokens at any byte (a character across tokens too), control tokens with no text among them, closed or not: the thinking tokens are the tokens with bytes in the thought the reader shows, past the XML format's left-out whitespace too; LFM2, LFM3 and Qwen3.5's prompt, budget or none, on every sampling path, speculative or not", async () => {
   const random = seededUniforms(23)
   const FREE = 10 + words.length

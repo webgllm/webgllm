@@ -438,8 +438,8 @@ export function splitThinking(text: string, o: { format?: ToolFormat; tags?: Rea
  * Where in a reply's text the tokens a decoded piece holds the bytes of are: the piece's text starts at `at`, and
  * `parts` are the tokens' places and byte counts, in order (tokens that decoded to nothing yet, a character's first
  * bytes, then the one that completed it). A token spans the characters any of its bytes are in; one of no bytes sits
- * where its place in the bytes is. Where the bytes don't add up to the text's (a decoder that changed them), each
- * spans the whole piece.
+ * where its place in the bytes is. Where the bytes don't add up to the text's (a decoder that changed them, as an
+ * unfinished character's become "\uFFFD"), each with bytes spans the whole piece.
  */
 export function placeTokens(text: string, at: number, parts: ReadonlyArray<{ place: { from: number; to: number }; bytes: number }>) {
   // Each character's first byte and its place in the text.
@@ -456,7 +456,7 @@ export function placeTokens(text: string, at: number, parts: ReadonlyArray<{ pla
   }
   chars.push(c)
   if (parts.reduce((n, p) => n + p.bytes, 0) !== b) {
-    for (const { place } of parts) Object.assign(place, { from: at, to: at + text.length })
+    for (const { place, bytes: n } of parts) Object.assign(place, { from: at, to: n === 0 ? at : at + text.length })
     return
   }
   /** The character a byte is in (the text's end past it). */
