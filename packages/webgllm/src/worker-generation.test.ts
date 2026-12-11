@@ -75,7 +75,7 @@ const { makeGenerate } = await import(pathToFileURL(outfile).href)
 const EOS = 1, END_OF_TEXT = 7, THINK = 3, THINK_END = 4, TOOL_CALL = 5, TOOL_CALL_END = 6
 const TEXT: Record<number, string> = { [THINK]: "<think>", [THINK_END]: "</think>", [TOOL_CALL]: "<tool_call>", [TOOL_CALL_END]: "</tool_call>" }
 const words = ["Hello", " world", ".", " STOP", " more", "{", "\"city\"", ":", "\"Oslo\"", "}", " hm", "\n\n", "a", "b", "c", "d", "<thi", "nk>", "</thi",
-  "\n<function=get_weather>\n", "<parameter=city>\n", "Oslo", "\n</parameter>\n", "</function>\n", "nk>{", "<tool_c", "all>"]
+  "\n<function=get_weather>\n", "<parameter=city>\n", "Oslo", "\n</parameter>\n", "</function>\n", "nk>{", "<tool_c", "all>", "\""]
 words.forEach((w, i) => { TEXT[10 + i] = w })
 const id = (w: string) => 10 + words.indexOf(w)
 const GENERATION = "\u0000generation prompt"
@@ -119,7 +119,9 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
     gpu: { compiled: { count: 0, times: new Map() }, bytes: 0, presentationAdvice: { relaxation: true }, validatedPresentation: undefined,
       calibratePromptPacing: () => undefined },
     tuned: { submissionOverlap: 0 },
-    setAllowedTokens(mask: Uint32Array | null) { masks.push(mask); current = mask }, setAllowedTokenRows() {},
+    setAllowedTokens(mask: Uint32Array | null) { masks.push(mask); current = mask },
+    // (An answer's rows each have their mask: the first row's is the one a token drawn alone is held to.)
+    setAllowedTokenRows(rows: readonly Uint32Array[]) { masks.push(rows[0] ?? null); current = rows[0] ?? null },
     dropGuess() {}, keepGuess() {}, accept(kept: number) { if (batchStart >= 0) position = batchStart + kept }, reset() {}, canResume() { return false },
     rewind() { position = 0; return 0 }, rewindPosition() { return 0 }, snapshotPosition() { return undefined }, snapshot() { return undefined },
     batchSizes(count: number) { return [count] },
@@ -144,7 +146,7 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
       const token = scriptedToken ?? EOS
       // A model draws only what its mask allows: a script that goes past it is a wrong test. (Past its end, the
       // end of the reply is only what's left to draw.)
-      if (scriptedToken !== undefined) assert.ok(allows(current, token), `the mask refuses the scripted ${JSON.stringify(TEXT[token] ?? token)}`)
+      if (scriptedToken !== undefined) assert.ok(allows(current, token), `the mask refuses the scripted ${JSON.stringify(TEXT[token] ?? token)} at pick ${stepMasks.length - 1}`)
       return Int32Array.of(token)
     },
     // Every logit read back: the scripted token at 4, the one after it in the script at 2, the rest at 0.
@@ -182,6 +184,8 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
     isEndOfGeneration: (t: number) => t === EOS || t === END_OF_TEXT,
     writesParallelToolCalls: () => true,
     isSpecial: (t: number) => t < 10,
+    // The chat format's preserved tokens: its think tags and call markers.
+    preservedTokens: new Set([THINK, THINK_END, TOOL_CALL, TOOL_CALL_END]),
     tokenToId: (token: string) => Object.entries(TEXT).find(([, text]) => text === token)?.[0] as number | undefined,
     constraintTokenizer: {},
     decode: (ids: ArrayLike<number>) => Array.from(ids, (t) => TEXT[t] ?? "").join(""),
@@ -856,4 +860,66 @@ test("LFM3's tags, added tokens that aren't special, reach the page's reader as 
   on.model.tokenizer.createStreamDecoder = real.createStreamDecoder
   await on.generate(request({ tools: [weather], thinking: true }))
   for (const stream of [false, true]) assert.deepEqual(read(on.messages, stream), { content: "", reasoning: "a", calls: [["get_weather", { city: "Oslo" }]] })
+})
+
+test("a structured answer's reasoning can't end in the XML format's call marker (llama.cpp's grammar excludes it): the answer is the JSON alone", async () => {
+  // llama.cpp master's qwen3-coder handler with a response_format: the reasoning runs until `</think>` or `<tool_call>`,
+  // and its grammar's body excludes both tokens; only `</think>` closes it, so `<tool_call>` is never drawn there.
+  const real = lfm3LikeTokenizer()
+  const schema = { type: "object", properties: { city: { type: "string" } }, required: ["city"] }
+  // The model would rather write the call marker in its thought than close it; the prompt's "b a <tool_call> {" drafts it too.
+  const prompt = [2, 20, id("b"), id("a"), TOOL_CALL, id("{"), 2, 20, THINK]
+  const ranked = [[id("b")], [id("a")], [TOOL_CALL, THINK_END], ...json.map((t) => [t])]
+  for (const speculative of [false, true]) {
+    const j = jsonConstraint(id("}"))
+    const s = scripted([], { ranked, drafting: speculative, constraint: () => j.constraint, prompt })
+    s.model.tokenizer.createStreamDecoder = real.createStreamDecoder
+    await s.generate(request({ outputSchema: schema, thinking: true, speculative }))
+    const label = `speculative ${speculative}`
+    assert.ok(s.stepMasks.length > 0 && s.stepMasks.every((m) => !allows(m, TOOL_CALL)), label)
+    assert.deepEqual(j.accepted, [...json, EOS], label)
+    assert.equal(done(s.messages).finishReason, "stop", label)
+    // The public response as the client reads it (no tools parsed beside a schema), streamed or not.
+    for (const streamToolCalls of [false, true]) {
+      const reader = createReplyReader({ format: "lfm3", parseTools: false, streamToolCalls })
+      const deltas = s.messages.flatMap((m) => (m.type === "token" ? reader.push(m.text, m.special) : []))
+      const all = [...deltas, ...reader.finish({ finishReason: "stop" }).deltas]
+      const content = all.map((d) => ("content" in d ? d.content : "")).join("")
+      assert.deepEqual(JSON.parse(content), { city: "Oslo" }, label)
+      assert.equal(all.map((d) => ("reasoning_content" in d ? d.reasoning_content : "")).join(""), "ba", label)
+    }
+  }
+})
+
+test("a structured answer never draws the tags llama.cpp's grammar names as tokens; `</tool_call>`, which it doesn't name, is the JSON's text", async () => {
+  // llama.cpp master: a token a grammar names (qwen3-coder's response-format grammar names `<think>`, `</think>` and
+  // `<tool_call>` in its reasoning, thinking on or off) never matches the grammar's characters (llama_grammar_reject_step,
+  // `tok.opaque`), so a JSON string can't hold one; `</tool_call>` isn't named, so its text (token_to_piece) is characters.
+  const real = lfm3LikeTokenizer()
+  const schema = { type: "object", properties: { city: { type: "string" } }, required: ["city"] }
+  for (const thinking of [false, true])
+    for (const withTools of [false, true]) {
+      const label = `thinking ${thinking}, tools ${withTools}`
+      // An answer's grammar that takes any token, so only the tags' refusal decides; it's complete at its "}".
+      let last = -1
+      const anything = { vocabSize: 64, eosTokenId: EOS, get complete() { return last === id("}") }, computeMask: () => new Uint32Array(2).fill(0xffffffff),
+        accept: (t: number) => { if (t !== EOS) last = t }, clone() { return this }, dispose: () => {} } as unknown as Constraint
+      // The model would rather write each tag in the answer's string, `</tool_call>` last.
+      const ranked = [...(thinking ? [[id("a")], [THINK_END]] : []), [id("{")], [id("\"city\"")], [id(":")], [id("\"")], [THINK, THINK_END, TOOL_CALL, TOOL_CALL_END], [id("\"")], [id("}")]]
+      const s = scripted([], { ranked, constraint: () => anything, prompt: thinking ? [2, 20, THINK] : [2, 20, THINK, THINK_END] })
+      s.model.tokenizer.createStreamDecoder = real.createStreamDecoder
+      await s.generate(request({ outputSchema: schema, thinking, ...(withTools && { tools: [weather] }) }))
+      const answer = s.stepMasks.slice(thinking ? 2 : 0)
+      assert.ok(answer.length > 0 && answer.every((m) => !allows(m, THINK) && !allows(m, THINK_END) && !allows(m, TOOL_CALL) && allows(m, TOOL_CALL_END)), label)
+      assert.equal(done(s.messages).finishReason, "stop", label)
+      for (const streamToolCalls of [false, true]) {
+        const reader = createReplyReader({ format: "lfm3", parseTools: false, tools: withTools ? [weather] : [], streamToolCalls })
+        const deltas = s.messages.flatMap((m) => (m.type === "token" ? reader.push(m.text, m.special) : []))
+        const end = reader.finish({ finishReason: "stop" })
+        const all = [...deltas, ...end.deltas]
+        assert.deepEqual(JSON.parse(all.map((d) => ("content" in d ? d.content : "")).join("")), { city: "</tool_call>" }, label)
+        assert.equal(all.map((d) => ("reasoning_content" in d ? d.reasoning_content : "")).join(""), thinking ? "a" : "", label)
+        assert.equal(end.calls.length, 0, label)
+      }
+    }
 })
