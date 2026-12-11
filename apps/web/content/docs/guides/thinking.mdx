@@ -33,7 +33,7 @@ As in llama.cpp, a model whose chat template supports thinking thinks by default
 
 ## Thinking budget
 
-`reasoning_budget_tokens` (or `thinking_budget_tokens`) caps the thinking, as llama.cpp's do. -1, or leaving it out, means no cap. When the thought reaches the budget, the model's `</think>` is written for it and the model answers. A budget doesn't turn thinking on, and it's skipped for a model that doesn't think.
+`reasoning_budget_tokens` (or `thinking_budget_tokens`) caps the thinking, as llama.cpp's do. -1, or leaving it out, means no cap. When the thought reaches the budget, the model's `</think>` is written for it and the model answers. In the XML tool format (LFM3, Qwen3.5) a call's `<tool_call>` ends the thought too, as llama.cpp's end tags have it, so nothing of the budget's is written into a call. A budget doesn't turn thinking on, and it's skipped for a model that doesn't think.
 
 `reasoning_budget_message`, as in llama.cpp, is written into the thought before that `</think>` when the budget runs out (for example `"\n\nTime to answer now.\n"`). Its tokens don't count against the budget, and like the close they wait for a whole character. Special tokens' text in it is read as those tokens, so a `</think>` inside it ends the thought there. Unset or empty, the close is written alone; with thinking off it isn't used.
 

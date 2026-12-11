@@ -1170,3 +1170,33 @@ test("reasoning_budget_message: at the budget its tokens are forced, then </thin
   await off.generate(request({ thinking: false, thinkingBudgetMessage: "\n\nd" }))
   assert.equal(text(off.messages), "<think></think>Hello")
 })
+
+test("in the XML format a call's opening marker ends the budget's thought, as llama.cpp's end tags hold it: nothing forced lands in the call's arguments, message or none, on every sampling path, speculative or not", async () => {
+  // llama.cpp master's qwen3-coder handler: thinking_end_tags = { "</think>", "<tool_call>" } (common/parsers/qwen3-coder.cpp),
+  // the reasoning budget's end sequences (tools/server/server-common.cpp, reasoning_budget_end_tags), so the
+  // budget is done at `<tool_call>` and never forces its message or `</think>` into the call.
+  const real = lfm3LikeTokenizer()
+  for (const message of [undefined, " more"])
+    for (const tags of ["special", "LFM3's added tokens"] as const)
+      for (const path of PATHS)
+        for (const speculative of [false, true]) {
+          const label = `message ${JSON.stringify(message)}, ${tags}, ${path.label}, speculative ${speculative}`
+          // A budget of 3 runs out at the city's value: <tool_call>, the function, the parameter.
+          const s = scripted([], { ranked: CALL.map((t) => [t]), prompt: [2, 20, THINK], drafting: speculative })
+          if (tags !== "special") {
+            s.model.tokenizer.isSpecial = real.isSpecial
+            s.model.tokenizer.createStreamDecoder = real.createStreamDecoder
+          }
+          const encode = s.model.tokenizer.encode
+          s.model.tokenizer.encode = ((t: string) => (t === " more" ? [id(" more")] : encode(t))) as typeof encode
+          await s.generate(request({ thinking: true, thinkingBudgetTokens: 3, ...(message && { thinkingBudgetMessage: message }), speculative, tools: [weather], ...path.extra }))
+          assert.equal(s.messages.find((m) => m.type === "error"), undefined, label)
+          assert.equal(text(s.messages), "<think>" + callText, label)
+          const reader = createReplyReader({ format: "lfm3", parseTools: true, tools: [weather], streamToolCalls: false, newId: () => "c" })
+          for (const m of s.messages) if (m.type === "token") reader.push(m.text, m.special)
+          assert.deepEqual(reader.finish({ finishReason: "stop" }).calls.map((c) => [c.name, c.args]), [["get_weather", { city: "Oslo" }]], label)
+          // The call isn't thought: the budget counted nothing, and never ran out.
+          assert.equal(done(s.messages).stats.thinkingTokens, 0, label)
+          assert.equal(done(s.messages).stats.thinkingBudgetExhausted, false, label)
+        }
+})

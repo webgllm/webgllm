@@ -1278,7 +1278,11 @@ async function generate(request: GenerateRequest) {
     (t) => tokenizer.isSpecial(t) || tokenizer.isEndOfGeneration(t) ? noBytes : tokenizer.tokenBytes(t),
     // A message before the forced close, tokenized as llama.cpp's server does it (common_tokenize: no BOS, special
     // tokens' text read as those tokens). Not with thinking off, whose budget of 0 is webgllm's own.
-    request.thinking === false || !request.thinkingBudgetMessage ? [] : tokenizer.encode(request.thinkingBudgetMessage, { addSpecialTokens: false })
+    request.thinking === false || !request.thinkingBudgetMessage ? [] : tokenizer.encode(request.thinkingBudgetMessage, { addSpecialTokens: false }),
+    // In the XML format a call's opening marker ends the thought for the reply reader and the call's grammar, and
+    // for the budget too, as llama.cpp master's end tags have it (common/parsers/qwen3-coder.cpp: thinking_end_tags
+    // { "</think>", "<tool_call>" }): nothing is forced into the call's arguments. LFM2's end tag is `</think>` alone.
+    format !== "lfm2" && tokenizer.specialTokens.toolCall !== null ? [tokenizer.specialTokens.toolCall] : []
   )
   // LFM2.5 Thinking writes its opening marker itself; its template ends at
   // assistant\n. Seed that expected marker so the answer grammar never suppresses reasoning.
