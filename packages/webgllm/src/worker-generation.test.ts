@@ -1426,3 +1426,22 @@ test("property: LFM2's tags written at any token splits, thinking off or a budge
     }
   }
 })
+
+test("a continued thought's reasoning in the prompt spends the budget, as llama.cpp master's prefill counts it: LFM2 and the XML format, message or none, on every sampling path, speculative or not", async () => {
+  // llama.cpp master feeds the generation prompt to its budget (common/sampling.cpp), and a continued message's
+  // reasoning is in it (common/parsers/lfm2.cpp: generation_prompt = ... + THINK_START + reasoning_content): with
+  // two of its tokens there, a budget of 3 forces the close after one more.
+  const chat = [{ role: "user" as const, content: "Hi" }, { role: "assistant" as const, content: "", reasoning_content: "ab" }]
+  for (const model of [LFM2_MODEL, "LiquidAI/LFM3-1.7B-GGUF"])
+    for (const message of [undefined, " more"])
+      for (const path of PATHS)
+        for (const speculative of [false, true]) {
+          const label = `${model}, message ${JSON.stringify(message)}, ${path.label}, speculative ${speculative}`
+          const ranked = [[id("c")], [id("d")], [id("c")], [id("d")], [id("Hello")], [id(" world")]]
+          const s = withMessage(scripted([], { ranked, prompt: [2, 20, 2, 20, THINK, id("a"), id("b")], drafting: speculative }))
+          await s.generate(request({ model, chat, thinking: true, thinkingBudgetTokens: 3, ...(message && { thinkingBudgetMessage: message }), speculative, ...path.extra }))
+          assert.equal(s.messages.find((m) => m.type === "error"), undefined, label)
+          assert.equal(text(s.messages), `<think>c${message ?? ""}</think>cdHello world`.replace("cdHello", message ? "dHello" : "cdHello"), label)
+          assert.equal(done(s.messages).stats.thinkingTokens, 1, label)
+        }
+})

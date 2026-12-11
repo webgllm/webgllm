@@ -26,6 +26,8 @@ export class ThinkingBudget {
    */
   private readonly forced: readonly number[]
   private tokens = 0
+  /** The thought's tokens the generation prompt holds (a continued message's reasoning), which spend the budget too. */
+  private prefilled = 0
   private exhausted = false
 
   constructor(
@@ -80,6 +82,8 @@ export class ThinkingBudget {
       if (this.state === "forcing" && !this.ends(token) && token !== this.forced[this.at]) continue
       this.accept(token)
     }
+    // (As llama.cpp's prefill spends it: the reply's thought has what's left, whichever way its tokens are counted.)
+    if (this.state === "counting" || this.state === "waiting") this.prefilled = this.limit - this.remaining
   }
 
   /**
@@ -125,9 +129,9 @@ export class ThinkingBudget {
   /** The thought's tokens so far, as the reader counts them: at the budget, after a whole UTF-8 character, the forcing. */
   private count(token: number, thoughtTokens: number) {
     this.tokens = thoughtTokens
-    this.remaining = this.limit - thoughtTokens
+    this.remaining = this.limit - this.prefilled - thoughtTokens
     if (this.remaining > 0) return
-    // (No thought's token yet: the budget of 0 at the opening forces at once.)
+    // (No thought's token of the reply yet: a budget the opening, or the prompt, has spent forces at once.)
     if (this.tokens === 0 || utf8Complete(this.bytesOf(token))) this.force()
     else this.state = "waiting"
   }
