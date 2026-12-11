@@ -82,6 +82,18 @@ export class ThinkingBudget {
     }
   }
 
+  /**
+   * A thought the reply opened in text: LFM2's tags are text, and its reply
+   * reader opens a thought at a `<think>` written in any tokens
+   * (common/parsers/lfm2.cpp, p.literal), so the budget starts there as at
+   * the token. A deliberate deviation from llama.cpp master, whose budget
+   * starts at the `<think>` token alone: a thought opened in text ran
+   * unbounded there while its parser read it as reasoning.
+   */
+  open() {
+    if (this.state === "idle") this.startCounting()
+  }
+
   /** A token of the reply. Only emitted tokens count; rejected drafts and pipeline guesses never do. */
   observe(token: number) {
     if ((this.state === "counting" || this.state === "waiting") && !this.ends(token)) this.tokens++

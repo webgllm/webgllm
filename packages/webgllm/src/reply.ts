@@ -19,6 +19,7 @@ function partialTag(text: string, tag: string) {
 
 const utf8 = new TextEncoder()
 const CLOSE_BYTES = utf8.encode(THINK_CLOSE)
+const OPEN_BYTES = utf8.encode(THINK_OPEN)
 
 /** Where `needle` first starts in `bytes`, or -1. */
 function indexOfBytes(bytes: Uint8Array, needle: Uint8Array) {
@@ -63,6 +64,33 @@ export function closesWithText(key: object, size: number, bytesOf: (id: number) 
     const close = indexOfBytes(all, CLOSE_BYTES)
     if (close >= 0 && !all.subarray(close + CLOSE_BYTES.length).every(blank)) refused.push(id)
   }
+  return (known.refused[held] = refused)
+}
+
+/** By vocabulary: the tokens with a `>` (the only ones that can end an open) and their bytes, and the answers by `held`. */
+const openingRefused = new WeakMap<object, { candidates: Array<[number, Uint8Array]>; refused: Array<Array<number>> }>()
+
+/**
+ * The tokens that, after a reply whose text so far is the first `held`
+ * bytes of a `<think>` written as text, would complete it: what LFM2's
+ * reply reader opens a thought at (see createThinkingTracker's `opening`).
+ * The vocabulary (`key`) is read once, for its tokens with a `>`.
+ */
+export function opensWithText(key: object, size: number, bytesOf: (id: number) => Uint8Array | undefined, held: number): Array<number> {
+  let known = openingRefused.get(key)
+  if (!known) {
+    const candidates: Array<[number, Uint8Array]> = []
+    for (let id = 0; id < size; id++) {
+      const b = bytesOf(id)
+      if (b?.includes(0x3e)) candidates.push([id, b])
+    }
+    openingRefused.set(key, (known = { candidates, refused: [] }))
+  }
+  const found = known.refused[held]
+  if (found) return found
+  const rest = OPEN_BYTES.subarray(held)
+  const refused: Array<number> = []
+  for (const [id, b] of known.candidates) if (b.length >= rest.length && rest.every((c, j) => b[j] === c)) refused.push(id)
   return (known.refused[held] = refused)
 }
 
@@ -152,6 +180,13 @@ export function createThinkingTracker(o: { startsInThinking: boolean; tags?: "to
     /** Inside a thought, how many bytes of a `</think>` written as text its end holds (0 outside one). */
     get closing() {
       return thinking ? tail.length : 0
+    },
+    /**
+     * While the reply's text can still open a thought written as text (LFM2's tags, not the XML format's tokens):
+     * how many bytes of a `<think>` it holds (0 before any text); else null.
+     */
+    get opening() {
+      return o.tags !== "token" && canThink ? lead.length : null
     },
     /** The thought's tokens so far (a reply that ends in a thought: all its text is). */
     get tokens() {

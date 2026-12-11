@@ -28,7 +28,7 @@ As in llama.cpp, a model whose chat template supports thinking thinks by default
 - `reasoning_effort` `"none"` or `"off"` turns thinking off, whatever the model. Any other level only goes to the chat template, as `reasoning_effort` and `reasoning_strength`, and a level the template doesn't take is refused.
 - `chat_template_kwargs` passes more variables to the chat template, as in llama.cpp. Its `enable_thinking` (a boolean) turns thinking on or off, unless the effort is `"none"` or `"off"`.
 - `LiquidAI/LFM2.5-1.2B-Thinking-GGUF` always thinks.
-- Thinking off is off: it's a budget of 0 (see below), so a `<think>` the model would write anyway (LFM3 sometimes writes one after its template's empty `<think></think>`) is refused, and the reply has no `reasoning_content`. Where a template leaves the thought out with thinking off, a `<think>` the model writes is closed at once. A `reasoning_budget_tokens` sent with thinking off changes nothing. llama.cpp differs here on purpose: it runs no budget with thinking off and puts such a thought in `content`.
+- Thinking off is off: it's a budget of 0 (see below), so a `<think>` the model would write anyway (LFM3 sometimes writes one after its template's empty `<think></think>`) is refused, and the reply has no `reasoning_content`. Where a template leaves the thought out with thinking off, a `<think>` the model writes is closed at once (with LFM2, whose tags are text, one written in ordinary tokens too). A `reasoning_budget_tokens` sent with thinking off changes nothing. llama.cpp differs here on purpose: it runs no budget with thinking off and puts such a thought in `content`.
 - `models.list()` says which models think (`supports.thinking`).
 
 ## Thinking budget
