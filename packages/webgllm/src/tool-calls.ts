@@ -10,9 +10,10 @@ import type { ToolSchema, ValueType } from "./tool-schemas.js"
 
 /**
  * A call as parsed. `partial`: the call was cut off (the reply ran out of
- * tokens inside it), and this is its arguments' JSON as far as they were
- * written, as llama.cpp sends a cut-off call: the parameters finished, then
- * the open one's value as an open string, `{` for none yet.
+ * tokens inside it, or a stop string ended it inside a JSON value), and
+ * this is its arguments' JSON as far as they were written, as llama.cpp
+ * sends a cut-off call: the parameters finished, then the open one's value
+ * as an open string or as its JSON so far, `{` for none yet.
  */
 export type ParsedToolCall = {
   name: string
@@ -387,12 +388,31 @@ export function pythonArgument(raw: string): { value: unknown; json: string } {
 }
 
 /**
+ * The quote an LFM2 list's or dict's text ends inside, if any, as
+ * tool-call-stream.ts tracks it while the value streams: a quote opens one,
+ * the same quote closes it, a backslash inside escapes the next character.
+ */
+function quoteAtEnd(text: string) {
+  let quote: string | null = null
+  let escape = false
+  for (const c of text) {
+    if (escape) escape = false
+    else if (quote !== null) {
+      if (c === "\\") escape = true
+      else if (c === quote) quote = null
+    } else if (c === '"' || c === "'") quote = c
+  }
+  return quote
+}
+
+/**
  * `[name(a="x", b=2), other()]` → calls. `block`: `body` is an LFM2 block's
  * text to the reply's end, and the block ends at the first end marker
  * outside its values (`end`, -1 for none: the reply ended in the block), so
  * a value may hold one, as the grammar lets it; a string the reply ends in
  * is its value as written. `complete`: the call's closing parenthesis was
- * written. A list or dict the body ends in ends the calls there.
+ * written. A list or dict the body ends in ends the calls there (in a
+ * block, the call is `partial`: its text so far, as it streamed).
  */
 function parsePythonic(body: string, block = false) {
   const calls: Array<ParsedToolCall & { complete: boolean }> = []
@@ -417,6 +437,8 @@ function parsePythonic(body: string, block = false) {
     }
     let i = m.index + m[0].length
     let stop = false
+    /** A list or dict the reply ended inside: its key and JSON so far. */
+    let open: string | null = null
     for (;;) {
       const key = /^\s*([A-Za-z_]\w*)\s*=\s*/.exec(body.slice(i))
       if (!key) break
@@ -436,6 +458,12 @@ function parsePythonic(body: string, block = false) {
       } else if (first === "[" || first === "{") {
         end = bracketEnd(body, i)
         if (end < 0) {
+          // In a block: the reply ended in it. Its text as it streamed (see partialJson), as llama.cpp master's
+          // mapper writes a partial value: trailing spaces held back outside a quote.
+          if (block) {
+            const raw = body.slice(i)
+            open = `${JSON.stringify(key[1])}:${partialJson(raw, quoteAtEnd(raw) === null)}`
+          }
           stop = true
           break
         }
@@ -452,7 +480,10 @@ function parsePythonic(body: string, block = false) {
       if (!comma) break
       i += comma[0].length
     }
-    calls.push({ name: m[1], args, json: `{${written.join(",")}}`, complete: !stop && /^\s*\)/.test(body.slice(i)) })
+    const complete = !stop && /^\s*\)/.test(body.slice(i))
+    // (One the reply ended inside a list or dict of stays as it went out, unclosed, as llama.cpp master sends it.)
+    if (open !== null) calls.push({ name: m[1], args, partial: `{${[...written, open].join(",")}`, complete })
+    else calls.push({ name: m[1], args, json: `{${written.join(",")}}`, complete })
     if (stop) return { calls, end: -1 }
     // The next call starts after this one's closing parenthesis, unless its block ends first.
     const close = body.indexOf(")", i)
@@ -503,26 +534,36 @@ export function firstOf(text: string, from: number, needles: ReadonlyArray<strin
  * → calls, and where the block ends (past `</tool_call>`, or the text's
  * end). Null where it isn't XML (no `<function=` before its end).
  *
- * A parameter's value runs to its `\n</parameter>\n`, as llama.cpp's
- * parser reads it, so it may hold any other tag (an unconstrained value
- * without that newline ends at its `</parameter>`). It's read by the
+ * A parameter's value runs to its `\n</parameter>\n`, as llama.cpp
+ * master's parser reads it (until("\n</parameter>\n")), so it may hold any
+ * other tag, `</parameter>` without its newlines too. It's read by the
  * parameter's types (see readXmlValue). A reply that ends inside a value:
  * with `cut` (out of tokens), the call is the one it cut off (see
- * ParsedToolCall.partial); otherwise the value is what was written.
+ * ParsedToolCall.partial), and so is one a stop string ended inside a JSON
+ * value, as llama.cpp master reads both; a stop inside a string value
+ * leaves the value what was written. Either way the arguments start with
+ * what tool-call-stream.ts sent as it was written.
  */
 const FUNCTION_TAG = /<function=([^>\n]+)>/y
 const PARAMETER_TAG = /<parameter=([^>\n]+)>/y
 const JSON_BLOCK = /\s*\{/y
 export const PARAMETER_CLOSE = "\n</parameter>\n"
 
-/** Where a parameter's value starting at `start` ends, and where the text after its closing tag starts; null where neither is written. */
-export function parameterEnd(text: string, start: number) {
-  const close = text.indexOf(PARAMETER_CLOSE, start)
-  if (close >= 0) return { end: close, after: close + PARAMETER_CLOSE.length }
-  const loose = text.indexOf("</parameter>", start)
-  if (loose < 0) return null
-  const end = text[loose - 1] === "\n" && loose > start ? loose - 1 : loose
-  return { end, after: loose + "</parameter>".length }
+/** Where the longest end of `text` (from `from`) that could start one of `needles` begins. */
+export function heldText(text: string, from: number, needles: ReadonlyArray<string>) {
+  if (!needles.length) return text.length
+  const longest = Math.max(...needles.map((n) => n.length))
+  for (let n = Math.min(text.length - from, longest - 1); n > 0; n--) {
+    const end = text.slice(text.length - n)
+    if (needles.some((needle) => needle.startsWith(end))) return text.length - n
+  }
+  return text.length
+}
+
+/** A JSON value the reply ended inside: its text as it streamed (see partialJson), without a closing tag's start. */
+function openJsonValue(raw: string) {
+  const text = raw.startsWith("\n") ? raw.slice(1) : raw
+  return partialJson(text.slice(0, heldText(text, 0, [PARAMETER_CLOSE])))
 }
 
 function readXmlBlock(text: string, from: number, cut: boolean, tools: ReadonlyArray<ChatTool>, isTag?: IsTag) {
@@ -570,25 +611,25 @@ function readXmlBlock(text: string, from: number, cut: boolean, tools: ReadonlyA
       }
       const key = param[1].trim()
       const start = part.at + param[0].length
-      const close = parameterEnd(text, start)
-      if (!close) {
+      const close = text.indexOf(PARAMETER_CLOSE, start)
+      if (close < 0) {
         open = { key, raw: text.slice(start) }
         pos = text.length
         break
       }
-      const read = readXmlValue(text.slice(start, close.end), xmlValueTypes(tool, key))
+      const read = readXmlValue(text.slice(start, close), xmlValueTypes(tool, key))
       args[key] = read.value
       written.push(`${JSON.stringify(key)}:${read.json}`)
-      pos = close.after
+      pos = close + PARAMETER_CLOSE.length
     }
     const call: ParsedToolCall = { name, args }
-    if (!ended && cut) {
+    const openJson = open !== null && !xmlValueTypes(tool, open.key).has("string")
+    if (!ended && (cut || openJson)) {
       // The parameter it was writing, if any: its value so far, an open string, or a value that can't be one
-      // as its text was written, quotes normalized (as llama.cpp's mapper writes a partial one).
+      // as its text streamed, quotes normalized (as llama.cpp's mapper writes a partial one).
       if (open) {
         const raw = open.raw.startsWith("\n") ? open.raw.slice(1) : open.raw
-        const json = !xmlValueTypes(tool, open.key).has("string")
-        written.push(`${JSON.stringify(open.key)}:${json ? normalizeQuotesToJson(raw) : JSON.stringify(raw).slice(0, -1)}`)
+        written.push(`${JSON.stringify(open.key)}:${openJson ? openJsonValue(open.raw) : JSON.stringify(raw).slice(0, -1)}`)
       }
       call.partial = `{${written.join(",")}`
     } else {

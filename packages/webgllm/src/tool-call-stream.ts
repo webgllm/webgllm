@@ -21,7 +21,7 @@
  */
 import type { ChatCompletionChunkToolCall } from "./openai.js"
 import type { ChatTool } from "./tokenizer.js"
-import { createPartialJson, firstOf, PARAMETER_CLOSE, pythonArgument, readXmlValue, xmlValueTypes } from "./tool-calls.js"
+import { createPartialJson, firstOf, heldText, PARAMETER_CLOSE, pythonArgument, readXmlValue, xmlValueTypes } from "./tool-calls.js"
 import { toolSchema } from "./tool-schemas.js"
 
 /** A call as it has gone out so far. `closed`: all its arguments have. */
@@ -59,17 +59,6 @@ type State =
 
 /** The string's JSON escaping, without its quotes. */
 const escaped = (text: string) => JSON.stringify(text).slice(1, -1)
-
-/** Where the longest end of `text` (from `from`) that could start one of `needles` begins. */
-function heldText(text: string, from: number, needles: ReadonlyArray<string>) {
-  if (!needles.length) return text.length
-  const longest = Math.max(...needles.map((n) => n.length))
-  for (let n = Math.min(text.length - from, longest - 1); n > 0; n--) {
-    const end = text.slice(text.length - n)
-    if (needles.some((needle) => needle.startsWith(end))) return text.length - n
-  }
-  return text.length
-}
 
 /** One less where `end` would split a surrogate pair (its halves escape apart). */
 const whole = (text: string, end: number) => (end > 0 && /[\uD800-\uDBFF]/.test(text[end - 1] ?? "") ? end - 1 : end)

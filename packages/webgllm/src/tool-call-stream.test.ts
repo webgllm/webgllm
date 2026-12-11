@@ -19,7 +19,14 @@ const tools: Array<ChatTool> = [
       }
     }
   },
-  { type: "function", function: { name: "now", parameters: { type: "object", properties: {} } } }
+  { type: "function", function: { name: "now", parameters: { type: "object", properties: {} } } },
+  {
+    type: "function",
+    function: {
+      name: "save",
+      parameters: { type: "object", properties: { title: { type: "string" }, tags: { type: "array" }, count: { type: "integer" }, meta: { type: "object" }, any: {} } }
+    }
+  }
 ]
 
 const ids = () => {
@@ -442,4 +449,40 @@ test("a long JSON argument streams in time linear in its length, as the whole re
   assert.deepEqual(r.joined.map((c) => c.arguments), [json])
   // (Reading all the text so far on every piece took about 7.6 s here; linear, about 0.02 s.)
   assert.ok(ms < 2000, `${ms} ms`)
+})
+
+test("wherever a stop string ends a call, what streamed is the arguments the end reads, as llama.cpp master reads them", () => {
+  // A stop inside a JSON value leaves it as it streamed, unclosed, as master's mapper writes a partial value.
+  const array = '<tool_call>\n<function=write_note>\n<parameter=tags>\n["al'
+  assert.deepEqual(stream([...array]).joined.map((c) => c.arguments), ['{"tags":["al'])
+  const list = "<|tool_call_start|>[write_note(title=\"T\", tags=['a', 'b"
+  assert.deepEqual(stream([...list], { format: "lfm2" }).joined.map((c) => c.arguments), ['{"title":"T","tags":["a", "b'])
+  // `</parameter>` without its newlines is the value's text, as master reads it (until "\n</parameter>\n").
+  const compact = "<tool_call>\n<function=write_note>\n<parameter=title>\nHello</parameter></function>\n</tool_call>"
+  assert.deepEqual(stream([...compact]).joined.map((c) => c.arguments), ['{"title":"Hello</parameter></function>\\n</tool_call>"}'])
+  const whole: Array<[string, "lfm2" | "lfm3"]> = [
+    [
+      xml("save", [
+        ["title", 'A "t" \\ </parameter> x'],
+        ["tags", '["a\\"b\\u00e9", -1.5e+3, true, null, {"k": [1, {}], "q": null}, [], "\\\\"]'],
+        ["count", "-12"],
+        ["meta", '{"x": {"y": false}, "z": "w"}'],
+        ["any", "[1, 2]"]
+      ]),
+      "lfm3"
+    ],
+    [`<|tool_call_start|>[save(title="A, b", tags=['x "y"', True, None, {'k': [1, 2.5]}, 'it\\'s  '], count=3), now()]<|tool_call_end|>`, "lfm2"]
+  ]
+  const failures: Array<string> = []
+  const cases: Array<[string, "lfm2" | "lfm3"]> = [[array, "lfm3"], [list, "lfm2"], [compact, "lfm3"]]
+  for (const [raw, format] of whole) for (let i = 1; i <= raw.length; i++) cases.push([raw.slice(0, i), format])
+  for (const [raw, format] of cases)
+    for (const pieces of [[raw], [...raw], raw.match(/[\s\S]{1,4}/g) as Array<string>]) {
+      const r = stream(pieces, { format })
+      const joined = r.joined.map((c) => c.arguments)
+      if (JSON.stringify(joined) !== JSON.stringify(r.whole.map((c) => c.function.arguments))) failures.push(`${JSON.stringify(raw.slice(-24))}: ${joined.join(" ")}`)
+    }
+  assert.deepEqual(failures, [])
+  // Whole, the calls parse.
+  for (const [raw, format] of whole) for (const c of stream([raw], { format }).joined) assert.doesNotThrow(() => JSON.parse(c.arguments), c.arguments)
 })
