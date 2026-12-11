@@ -1134,3 +1134,39 @@ test("a </think> accepted from a draft refuses <think> in the rows after it too,
       if (speculative && path.label !== "CPU") assert.ok((done(s.messages).stats.draftsKept ?? 0) > 0, `${label}: the close came from a draft`)
     }
 })
+
+test("reasoning_budget_message: at the budget its tokens are forced, then </think>, as llama.cpp forces them; they don't count; budget 0 and N, every sampling path, speculative or not", async () => {
+  // llama.cpp master: reasoning_budget_forced = tokenize(message, parse_special) + the end tag (tools/server/server-schema.cpp).
+  const messages: Record<string, number[]> = { "\n\nd": [id("\n\n"), id("d")], "d</think>": [id("d"), THINK_END] }
+  const cases = [
+    { limit: 2, message: "\n\nd", ranked: [[id("a")], [id("b")], [id("c")], [id("c")], [id("c")], [id("Hello")], [id(" world")]], want: "<think>ab\n\nd</think>Hello world", thinking: 2 },
+    { limit: 0, message: "\n\nd", ranked: [[id("c")], [id("c")], [id("c")], [id("Hello")], [id(" world")]], want: "<think>\n\nd</think>Hello world", thinking: 0 },
+    // A message holding the end tag ends the forcing there, as llama.cpp's end matcher does.
+    { limit: 1, message: "d</think>", ranked: [[id("a")], [id("c")], [id("c")], [id("Hello")], [id(" world")]], want: "<think>ad</think>Hello world", thinking: 1 }
+  ]
+  for (const c of cases)
+    for (const path of PATHS)
+      for (const speculative of [false, true]) {
+        const label = `budget ${c.limit}, ${JSON.stringify(c.message)}, ${path.label}, speculative ${speculative}`
+        const s = scripted([], { ranked: c.ranked, prompt: [2, 20, THINK], drafting: speculative })
+        const encode = s.model.tokenizer.encode
+        const asked: Array<[string, unknown]> = []
+        s.model.tokenizer.encode = ((text: string, options?: unknown) => {
+          if (text in messages) { asked.push([text, options]); return messages[text]! }
+          return encode(text)
+        }) as typeof encode
+        await s.generate(request({ thinking: true, thinkingBudgetTokens: c.limit, thinkingBudgetMessage: c.message, speculative, ...path.extra }))
+        assert.equal(text(s.messages), c.want, label)
+        assert.deepEqual(asked, [[c.message, { addSpecialTokens: false }]], label)
+        const { stats } = done(s.messages)
+        assert.equal(stats.thinkingTokens, c.thinking, label)
+        assert.equal(stats.thinkingBudgetExhausted, true, label)
+      }
+  // A thought the model closes before the budget forces nothing; thinking off (webgllm's own budget of 0) takes no message.
+  const early = scripted([id("a"), THINK_END, id("Hello")], { prompt: [2, 20, THINK] })
+  await early.generate(request({ thinking: true, thinkingBudgetTokens: 4, thinkingBudgetMessage: "\n\nd" }))
+  assert.equal(text(early.messages), "<think>a</think>Hello")
+  const off = scripted([], { ranked: [[THINK], [id("a")], [id("Hello")]], prompt: [2, 20, 21] })
+  await off.generate(request({ thinking: false, thinkingBudgetMessage: "\n\nd" }))
+  assert.equal(text(off.messages), "<think></think>Hello")
+})

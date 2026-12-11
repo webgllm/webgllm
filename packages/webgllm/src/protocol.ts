@@ -183,6 +183,11 @@ export type WorkerRequest =
        * `<think>` is refused for the rest of the reply. With `thinking: false`, 0 whatever is set.
        */
       thinkingBudgetTokens?: number
+      /**
+       * Written into the thinking before its closing tag when the budget runs out (llama.cpp's
+       * `reasoning_budget_message`, tokenized with special tokens' text read as those tokens). Not with `thinking: false`.
+       */
+      thinkingBudgetMessage?: string
       /** JSON Schema enforced during answer token selection. */
       outputSchema?: object
       /** What the request and the model's table set: the worker resolves the rest (see model-sampling.ts). */

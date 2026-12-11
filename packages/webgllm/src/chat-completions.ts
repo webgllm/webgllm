@@ -281,6 +281,17 @@ function budgetOf(body: Record<string, unknown>): number | undefined {
 }
 
 /**
+ * llama.cpp's `reasoning_budget_message`: written before the closing tag
+ * when the budget runs out (tools/server/server-schema.cpp); empty is none.
+ */
+function budgetMessageOf(body: Record<string, unknown>): string | undefined {
+  const message = body.reasoning_budget_message
+  if (message === undefined || message === null) return undefined
+  if (typeof message !== "string") throw new TypeError("reasoning_budget_message must be a string.")
+  return message || undefined
+}
+
+/**
  * OpenAI's `reasoning_effort`, as llama-server reads it: any string. "none"
  * or "off" turns thinking off; the rest only go to the template (see the
  * tokenizer's reasoningEffort).
@@ -418,6 +429,7 @@ export function planCompletion(params: ChatCompletionCreateParams): CompletionPl
 
   const effort = effortOf(body)
   const budgetTokens = budgetOf(body)
+  const budgetMessage = budgetMessageOf(body)
   const kwargs = templateKwargsOf(body)
   // As llama-server sets enable_thinking: the kwargs' (llama.cpp's
   // --reasoning default aside), which effort "none" or "off" turns off,
@@ -464,6 +476,7 @@ export function planCompletion(params: ChatCompletionCreateParams): CompletionPl
     // With thinking switched off the worker applies a budget of 0, which refuses a `<think>` of the model's own
     // (a deliberate deviation from llama.cpp, see the handler): a request's budget has nothing to cap.
     ...(budget !== undefined && thinking !== false && { thinkingBudgetTokens: budget }),
+    ...(budget !== undefined && thinking !== false && budgetMessage !== undefined && { thinkingBudgetMessage: budgetMessage }),
     ...(outputSchema && { outputSchema }),
     ...(maxTokens !== undefined && { maxTokens }),
     ...(stops.length && { stop: stops }),
@@ -742,7 +755,7 @@ export async function planRepairs(
  * thought in the reply being repaired.
  */
 export function repairRequest(plan: CompletionPlan, repair: ToolRepair): GenerateFields {
-  const { thinkingBudgetTokens: _budget, ...rest } = plan.generate
+  const { thinkingBudgetTokens: _budget, thinkingBudgetMessage: _message, ...rest } = plan.generate
   const meta = modelMeta(plan.model)
   // Every tool stays in the prompt, as in the request; the note names only those the repair may call.
   const names = callableTools(plan.generate.tools, plan.generate.toolChoice).map((t) => t.function.name).join(", ")

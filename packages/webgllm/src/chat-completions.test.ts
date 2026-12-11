@@ -134,6 +134,12 @@ test("the thinking budget: llama.cpp's reasoning_budget_tokens or thinking_budge
   const off = planCompletion({ model: QWEN, messages: hi, reasoning_effort: "none", reasoning_budget_tokens: 64 }).generate
   assert.equal(off.thinking, false)
   assert.equal("thinkingBudgetTokens" in off, false)
+  // llama.cpp's reasoning_budget_message, with a budget: empty is none; not with thinking off.
+  assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning_budget_tokens: 64, reasoning_budget_message: "Time to answer." }).generate.thinkingBudgetMessage, "Time to answer.")
+  assert.equal("thinkingBudgetMessage" in planCompletion({ model: QWEN, messages: hi, reasoning_budget_tokens: 64, reasoning_budget_message: "" }).generate, false)
+  assert.equal("thinkingBudgetMessage" in planCompletion({ model: QWEN, messages: hi, reasoning_budget_message: "Time to answer." }).generate, false)
+  assert.equal("thinkingBudgetMessage" in planCompletion({ model: QWEN, messages: hi, reasoning_effort: "none", reasoning_budget_tokens: 64, reasoning_budget_message: "Time to answer." }).generate, false)
+  assert.throws(() => planCompletion({ model: QWEN, messages: hi, reasoning_budget_tokens: 64, reasoning_budget_message: 1 as never }), TypeError)
   assert.equal("thinkingBudgetTokens" in planCompletion({ model: QWEN, messages: hi, reasoning_budget_tokens: -1 }).generate, false)
   assert.equal("thinkingBudgetTokens" in planCompletion({ model: LFM2, messages: hi, reasoning_budget_tokens: 64 }).generate, false)
   // OpenRouter's reasoning object isn't llama.cpp's: ignored, as there.

@@ -119,6 +119,30 @@ describe("thinking budget, as llama.cpp's reasoning-budget sampler", () => {
     assert.equal(none.ended, true)
   })
 
+  test("a message's tokens are forced before </think>, uncounted, after a whole UTF-8 character (llama.cpp's reasoning_budget_message)", () => {
+    const message = [77, 78]
+    const b = createThinkingBudget(2, markers, () => [THINK], bytesOf, message)!
+    b.observe(65)
+    b.observe(200) // an unfinished character: the forcing waits
+    assert.equal(b.forcedToken, null)
+    b.observe(201) // continuation bytes alone: still unfinished, as llama.cpp judges a piece
+    assert.equal(b.forcedToken, null)
+    b.observe(66)
+    assert.deepEqual(drain(b), [77, 78, THINK_END])
+    assert.equal(b.ended, true)
+    assert.deepEqual(b.stats, { thinkingTokens: 4, thinkingBudgetTokens: 2, thinkingBudgetExhausted: true })
+    // Zero after <think>: the message at the first token.
+    const zero = createThinkingBudget(0, markers, () => [1, THINK], bytesOf, message)!
+    assert.deepEqual(drain(zero), [77, 78, THINK_END])
+    // After Qwen3.5's <think>\n the newline takes the first forced place, as in llama.cpp (force_pos counts it).
+    const qwen = createThinkingBudget(0, markers, () => [1, THINK, NL], bytesOf, message)!
+    assert.deepEqual(drain(qwen), [78, THINK_END])
+    // An end tag in the message ends the forcing there.
+    const tagged = createThinkingBudget(0, markers, () => [THINK], bytesOf, [77, THINK_END])!
+    assert.deepEqual(drain(tagged), [77, THINK_END])
+    assert.equal(tagged.ended, true)
+  })
+
   test("a speculative batch stops acceptance immediately at the cap", () => {
     const b = budget(2)
     b.observe(65)

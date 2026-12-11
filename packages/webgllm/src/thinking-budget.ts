@@ -19,7 +19,10 @@ export class ThinkingBudget {
   private remaining: number
   /** The next of `forced` to force. */
   private at = 0
-  /** What's forced at the budget: the chat format's end tag alone, as llama.cpp's server passes it. */
+  /**
+   * What's forced at the budget: a message's tokens, then the chat format's end tag, as llama.cpp's server
+   * passes them (reasoning_budget_forced, tools/server/server-schema.cpp). The forced tokens don't count.
+   */
   private readonly forced: readonly number[]
   private tokens = 0
   private exhausted = false
@@ -29,10 +32,12 @@ export class ThinkingBudget {
     private readonly think: number,
     private readonly thinkEnd: number,
     /** A token's text with special tokens' left out (common_token_to_piece, special off): for the UTF-8 check. */
-    private readonly bytesOf: (token: number) => Uint8Array
+    private readonly bytesOf: (token: number) => Uint8Array,
+    /** The message's tokens, forced before the end tag (llama.cpp's reasoning_budget_message). */
+    message: readonly number[] = []
   ) {
     this.remaining = limit
-    this.forced = [thinkEnd]
+    this.forced = [...message, thinkEnd]
   }
 
   /**
@@ -102,7 +107,7 @@ export class ThinkingBudget {
         return
       }
       case "forcing":
-        // (An end tag already in the prompt, as in "<think></think>", ends the forcing too.)
+        // (An end tag already in the prompt, as in "<think></think>", ends the forcing too; so does one a message holds.)
         this.at++
         if (token === this.thinkEnd || this.at >= this.forced.length) this.state = "done"
     }
@@ -139,7 +144,9 @@ export function createThinkingBudget(
   limit: number | undefined,
   markers: { think: number | null; thinkEnd: number | null },
   prefill: () => Iterable<number>,
-  bytesOf: (token: number) => Uint8Array
+  bytesOf: (token: number) => Uint8Array,
+  /** Forced before the end tag at the budget (llama.cpp's reasoning_budget_message, tokenized). */
+  message: readonly number[] = []
 ): ThinkingBudget | null {
   if (limit === undefined) return null
   if (!Number.isSafeInteger(limit) || limit < 0) {
@@ -153,7 +160,7 @@ export function createThinkingBudget(
   ) {
     throw new Error("A thinking budget requires distinct single-token <think> and </think> markers.")
   }
-  const budget = new ThinkingBudget(limit, think, thinkEnd, bytesOf)
+  const budget = new ThinkingBudget(limit, think, thinkEnd, bytesOf, message)
   budget.prefill(prefill())
   return budget
 }

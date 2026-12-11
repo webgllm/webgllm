@@ -1275,7 +1275,10 @@ async function generate(request: GenerateRequest) {
     thinkingBudgetTokens,
     tokenizer.specialTokens,
     () => raw ? [] : generationPromptTokens(tokenizer, chat, { ...(tools && { tools }), ...templateOptions }),
-    (t) => tokenizer.isSpecial(t) || tokenizer.isEndOfGeneration(t) ? noBytes : tokenizer.tokenBytes(t)
+    (t) => tokenizer.isSpecial(t) || tokenizer.isEndOfGeneration(t) ? noBytes : tokenizer.tokenBytes(t),
+    // A message before the forced close, tokenized as llama.cpp's server does it (common_tokenize: no BOS, special
+    // tokens' text read as those tokens). Not with thinking off, whose budget of 0 is webgllm's own.
+    request.thinking === false || !request.thinkingBudgetMessage ? [] : tokenizer.encode(request.thinkingBudgetMessage, { addSpecialTokens: false })
   )
   // LFM2.5 Thinking writes its opening marker itself; its template ends at
   // assistant\n. Seed that expected marker so the answer grammar never suppresses reasoning.

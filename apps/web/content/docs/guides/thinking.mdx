@@ -35,6 +35,8 @@ As in llama.cpp, a model whose chat template supports thinking thinks by default
 
 `reasoning_budget_tokens` (or `thinking_budget_tokens`) caps the thinking, as llama.cpp's do. -1, or leaving it out, means no cap. When the thought reaches the budget, the model's `</think>` is written for it and the model answers. A budget doesn't turn thinking on, and it's skipped for a model that doesn't think.
 
+`reasoning_budget_message`, as in llama.cpp, is written into the thought before that `</think>` when the budget runs out (for example `"\n\nTime to answer now.\n"`). Its tokens don't count against the budget, and like the close they wait for a whole character. Special tokens' text in it is read as those tokens, so a `</think>` inside it ends the thought there. Unset or empty, the close is written alone; with thinking off it isn't used.
+
 With a budget, a reply thinks once. After the thought has ended, whether the budget closed it or the model did, `<think>` is refused for the rest of the reply (as a logit bias of -Infinity would refuse it), so the answer never holds a second thought as raw tags. llama.cpp differs here on purpose: its budget starts again at a new `<think>`, and its chat parser reads only a leading thought as reasoning, so that second thought lands in `content`, `<think>` and `</think>` included (LFM3 does this after a small budget's cut, before calling a tool). Without a budget, thinking on, nothing is refused, as in llama.cpp. This needs a template whose think tags are single tokens, as the budget does.
 
 OpenAI's API has no field for a budget. OpenRouter's `reasoning` object (`effort`, `max_tokens`) is ignored, as llama.cpp's chat completions ignore it: use `reasoning_effort` and `reasoning_budget_tokens`.
