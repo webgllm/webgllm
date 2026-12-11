@@ -857,3 +857,32 @@ test("LFM3's tags, added tokens that aren't special, reach the page's reader as 
   await on.generate(request({ tools: [weather], thinking: true }))
   for (const stream of [false, true]) assert.deepEqual(read(on.messages, stream), { content: "", reasoning: "a", calls: [["get_weather", { city: "Oslo" }]] })
 })
+
+test("a structured answer's reasoning can't end in the XML format's call marker (llama.cpp's grammar excludes it): the answer is the JSON alone", async () => {
+  // llama.cpp master's qwen3-coder handler with a response_format: the reasoning runs until `</think>` or `<tool_call>`,
+  // and its grammar's body excludes both tokens; only `</think>` closes it, so `<tool_call>` is never drawn there.
+  const real = lfm3LikeTokenizer()
+  const schema = { type: "object", properties: { city: { type: "string" } }, required: ["city"] }
+  // The model would rather write the call marker in its thought than close it; the prompt's "b a <tool_call> {" drafts it too.
+  const prompt = [2, 20, id("b"), id("a"), TOOL_CALL, id("{"), 2, 20, THINK]
+  const ranked = [[id("b")], [id("a")], [TOOL_CALL, THINK_END], ...json.map((t) => [t])]
+  for (const speculative of [false, true]) {
+    const j = jsonConstraint(id("}"))
+    const s = scripted([], { ranked, drafting: speculative, constraint: () => j.constraint, prompt })
+    s.model.tokenizer.createStreamDecoder = real.createStreamDecoder
+    await s.generate(request({ outputSchema: schema, thinking: true, speculative }))
+    const label = `speculative ${speculative}`
+    assert.ok(s.stepMasks.length > 0 && s.stepMasks.every((m) => !allows(m, TOOL_CALL)), label)
+    assert.deepEqual(j.accepted, [...json, EOS], label)
+    assert.equal(done(s.messages).finishReason, "stop", label)
+    // The public response as the client reads it (no tools parsed beside a schema), streamed or not.
+    for (const streamToolCalls of [false, true]) {
+      const reader = createReplyReader({ format: "lfm3", parseTools: false, streamToolCalls })
+      const deltas = s.messages.flatMap((m) => (m.type === "token" ? reader.push(m.text, m.special) : []))
+      const all = [...deltas, ...reader.finish({ finishReason: "stop" }).deltas]
+      const content = all.map((d) => ("content" in d ? d.content : "")).join("")
+      assert.deepEqual(JSON.parse(content), { city: "Oslo" }, label)
+      assert.equal(all.map((d) => ("reasoning_content" in d ? d.reasoning_content : "")).join(""), "ba", label)
+    }
+  }
+})

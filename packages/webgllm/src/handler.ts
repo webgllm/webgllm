@@ -1662,10 +1662,13 @@ async function generate(request: GenerateRequest) {
   const callOpens = format !== "lfm2" ? "<tool_call>" : undefined
   // (The XML format's tags are special tokens alone, as llama.cpp's qwen3-coder parser matches them; LFM2's are text.)
   const thought = createThinkingTracker({ startsInThinking, ...(callOpens && { callOpens, tags: "token" as const }) })
-  // In a structured answer's reasoning: the tokens that would close it as text and go on with answer text,
-  // which the schema would never see (see closesWithText); LFM2's tags are text (p.literal, common/parsers/lfm2.cpp).
-  // (LFM2 only: the XML format's `</think>` is its special token alone, so text never closes the reasoning there.)
-  const closingRefused = () => callOpens ? [] : closesWithText(tokenizer, vocab, (t) => tokenizer.isSpecial(t) ? undefined : tokenizer.tokenBytes(t), thought.closing)
+  // In a structured answer's reasoning: the tokens that would close it and go on with answer text the schema
+  // would never see. LFM2's: a close written as text with text after it (see closesWithText); its tags are text
+  // (p.literal, common/parsers/lfm2.cpp). The XML format's: its call marker, which ends a thought there but isn't
+  // the answer's JSON; llama.cpp master's qwen3-coder response-format grammar excludes it from the reasoning
+  // (p.until(think_end | p.token("<tool_call>"))), so only `</think>` closes it. (Its `</think>` is its token alone.)
+  const callMarker = callOpens && tokenizer.specialTokens.toolCall !== null ? [tokenizer.specialTokens.toolCall] : []
+  const closingRefused = () => callOpens ? callMarker : closesWithText(tokenizer, vocab, (t) => tokenizer.isSpecial(t) ? undefined : tokenizer.tokenBytes(t), thought.closing)
   const updateAllowed = () => {
     // JSON literals are governed by their grammar. A tool call's mask, where one is being written, decides alone.
     const call = grammar?.mask() ?? null
