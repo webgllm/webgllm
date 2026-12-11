@@ -138,11 +138,34 @@ test("an LFM2 list or dict value goes out as it's written, quotes normalized (as
   assertSame(raw, { format: "lfm2" })
 })
 
-test("an LFM2 call cut off by the token limit stays as far as it went out", () => {
-  const raw = `<|tool_call_start|>[write_note(title="Half a tit`
-  const r = stream([...raw], { format: "lfm2", finish: "length" })
-  assert.deepEqual(r.toolCalls.map((c) => c.function), [{ name: "write_note", arguments: '{"title":"Half a tit' }])
-  assert.deepEqual(r.joined.map((c) => c.arguments), ['{"title":"Half a tit'])
+test("an LFM2 call cut off by the token limit is as far as it was written, as llama.cpp master writes it", () => {
+  // (Each as master 62e9a6c's lfm2 parser reads the reply, cut there.)
+  const start = "<|tool_call_start|>["
+  for (const [cut, args] of [
+    ['write_note(title="Half a tit', '{"title":"Half a tit'],
+    ["write_note(", "{"],
+    ["write_note(tit", "{"],
+    ["write_note(title=", '{"title":'],
+    ['write_note(title="A, b", t', '{"title":"A, b"'],
+    ["write_note(count=-1.", '{"count":-1.'],
+    ["write_note(count=Tr", '{"count":tr'],
+    ['write_note(tags=["a", ', '{"tags":["a", '],
+    ['write_note(tags=["a\\u00', '{"tags":["a'],
+    ['write_note(title="a\\u00', '{"title":"a'],
+    ['write_note(tags=["a]b", "c\\"]d"]', '{"tags":["a]b", "c\\"]d"]'],
+    ['write_note(title="x")', '{"title":"x"}']
+  ]) {
+    const raw = start + cut
+    for (const pieces of [[raw], [...raw]]) {
+      const r = stream(pieces, { format: "lfm2", finish: "length" })
+      assert.deepEqual(r.joined.map((c) => c.arguments), [args], raw)
+      assert.deepEqual(r.whole.map((c) => c.function.arguments), [args], raw)
+    }
+  }
+  // A list's `\'` in a double-quoted string: as master's normalize_quotes_to_json writes it, by both readers.
+  const quoted = `${start}write_note(tags=["it\\'s"])]<|tool_call_end|>`
+  assert.deepEqual(stream([...quoted], { format: "lfm2" }).joined.map((c) => c.arguments), [`{"tags":["it\\'s"]}`])
+  assertSame(quoted, { format: "lfm2" })
 })
 
 test("a call block that isn't XML or Python style isn't streamed", () => {
@@ -410,6 +433,20 @@ test("a JSON value's text normalizes piece by piece as it would whole, at every 
     while (slashes < end && text[end - 1 - slashes] === "\\") slashes++
     if (slashes % 2) end--
     if (end > 0 && /[\uD800-\uDBFF]/.test(text[end - 1] as string)) end--
+    // A string's `\u` escape whose digits the text ends before: held back too, as llama.cpp master's parser holds it.
+    let single = false
+    let double = false
+    for (let i = 0; i < end; i++) {
+      const c = text[i]
+      if (c === "\\" && (single || double) && i + 1 < end) {
+        if (text[i + 1] === "u" && end - (i + 2) < 4 && /^[0-9a-fA-F]*$/.test(text.slice(i + 2, end))) {
+          end = i
+          break
+        }
+        i++
+      } else if (c === '"' && !single) double = !double
+      else if (c === "'" && !double) single = !single
+    }
     return normalizeQuotesToJson(text.slice(0, end))
   }
   const alphabet = ['"', "'", "\\", " ", "\n", "T", "r", "u", "e", "N", "o", "n", "F", "a", "l", "s", "x", "1", ",", "[", "]", "{", "}", ":", "\uD83C", "\uDF89", "\u0001"]
@@ -451,7 +488,7 @@ test("a long JSON argument streams in time linear in its length, as the whole re
   assert.ok(ms < 2000, `${ms} ms`)
 })
 
-test("wherever a stop string ends a call, what streamed is the arguments the end reads, as llama.cpp master reads them", () => {
+test("wherever a stop string or the token limit ends a call, what streamed is the arguments the end reads", () => {
   // A stop inside a JSON value leaves it as it streamed, unclosed, as master's mapper writes a partial value.
   const array = '<tool_call>\n<function=write_note>\n<parameter=tags>\n["al'
   assert.deepEqual(stream([...array]).joined.map((c) => c.arguments), ['{"tags":["al'])
@@ -471,16 +508,19 @@ test("wherever a stop string ends a call, what streamed is the arguments the end
       ]),
       "lfm3"
     ],
-    [`<|tool_call_start|>[save(title="A, b", tags=['x "y"', True, None, {'k': [1, 2.5]}, 'it\\'s  '], count=3), now()]<|tool_call_end|>`, "lfm2"]
+    [`<|tool_call_start|>[save(title="A, b", tags=['x "y"', True, None, {'k': [1, 2.5]}, 'it\\'s  '], count=3), now()]<|tool_call_end|>`, "lfm2"],
+    [`<|tool_call_start|>[write_note(tags=["a]b", "c\\"]d", 'e\\'}f', "\\u00e9\\\\"], count=-2, title='x'), now(), save(meta={"k": {'z': [None, False]}}, any=[1, "2"])]<|tool_call_end|>`, "lfm2"],
+    [`<|tool_call_start|>[save(any=True, count=12, title="caf\\u00e9 \\n x")]<|tool_call_end|>`, "lfm2"]
   ]
   const failures: Array<string> = []
   const cases: Array<[string, "lfm2" | "lfm3"]> = [[array, "lfm3"], [list, "lfm2"], [compact, "lfm3"]]
   for (const [raw, format] of whole) for (let i = 1; i <= raw.length; i++) cases.push([raw.slice(0, i), format])
   for (const [raw, format] of cases)
+    for (const finish of ["stop", "length"] as const)
     for (const pieces of [[raw], [...raw], raw.match(/[\s\S]{1,4}/g) as Array<string>]) {
-      const r = stream(pieces, { format })
+      const r = stream(pieces, { format, finish })
       const joined = r.joined.map((c) => c.arguments)
-      if (JSON.stringify(joined) !== JSON.stringify(r.whole.map((c) => c.function.arguments))) failures.push(`${JSON.stringify(raw.slice(-24))}: ${joined.join(" ")}`)
+      if (JSON.stringify(joined) !== JSON.stringify(r.whole.map((c) => c.function.arguments))) failures.push(`${finish} ${JSON.stringify(raw.slice(-24))}: ${joined.join(" ")}`)
     }
   assert.deepEqual(failures, [])
   // Whole, the calls parse.

@@ -21,7 +21,8 @@
  */
 import type { ChatCompletionChunkToolCall } from "./openai.js"
 import type { ChatTool } from "./tokenizer.js"
-import { createPartialJson, firstOf, heldText, PARAMETER_CLOSE, pythonArgument, readXmlValue, xmlValueTypes } from "./tool-calls.js"
+import { createPartialJson, firstOf, heldText, PARAMETER_CLOSE, pythonArgument, readPythonString, readXmlValue, scanBrackets, xmlValueTypes } from "./tool-calls.js"
+import type { BracketState } from "./tool-calls.js"
 import { toolSchema } from "./tool-schemas.js"
 
 /** A call as it has gone out so far. `closed`: all its arguments have. */
@@ -32,17 +33,6 @@ const XML_END = "</tool_call>"
 const PY_START = "<|tool_call_start|>"
 const PY_END = "<|tool_call_end|>"
 const FUNCTION_END = "</function>"
-
-/**
- * After a Python string's closing quote: the next argument, the call's end,
- * or the block's (tool-calls.ts's BLOCK_VALUE_END, without the text's end,
- * which only the reply's end can tell).
- */
-const STRING_END = /\s*(?:,\s*[A-Za-z_]\w*\s*=|,?\s*\)|(?:\]\s*)?<\|tool_call_end\|>)/y
-/** What may still become the next argument or the call's end, to the text's end. */
-const STRING_END_START = /\s*(?:,\s*(?:[A-Za-z_]\w*\s*)?)?$/y
-/** What may come before the block's end marker after a string. */
-const BEFORE_MARKER = /\s*(?:\]\s*)?/y
 
 type State =
   | { at: "out" }
@@ -105,17 +95,13 @@ export function createToolCallStreamer(options: {
   /** The value's JSON as its text is written (see createPartialJson), and the end of what went out that may still change. */
   let partial = createPartialJson()
   let rawRest = ""
-  /** Where an LFM2 value's text stands: inside a quote, after a backslash, how deep in brackets. */
-  let quote: string | null = null
-  let escape = false
-  let depth = 0
+  /** Where an LFM2 list's or dict's text stands (see scanBrackets). */
+  let brackets: BracketState = { quote: null, escape: false, depth: 0 }
   const startRaw = () => {
     raw = rawSent = rawRest = ""
     rawLost = false
     partial = createPartialJson()
-    quote = null
-    escape = false
-    depth = 0
+    brackets = { quote: null, escape: false, depth: 0 }
   }
   /** Sends what more of the value's JSON `json` (all of it so far) adds to what went out. */
   const sendRaw = (json: string) => {
@@ -137,7 +123,7 @@ export function createToolCallStreamer(options: {
     raw += text
     if (rawLost) return
     partial.add(text)
-    const read = partial.read(quote === null)
+    const read = partial.read(brackets.quote === null)
     // (What went out is the value's JSON for good, then `rawRest`.)
     const more = read && read.added + read.rest
     if (more === null || !more.startsWith(rawRest)) {
@@ -348,26 +334,14 @@ export function createToolCallStreamer(options: {
       case "value": {
         // A list or a dict ends at its closing bracket, outside its strings; any other value at a comma, the
         // call's `)` or the block's end marker (see parseToolCalls).
-        let i = state.sent
         let end = -1
-        for (; i < m.length; i++) {
-          const c = m[i] as string
-          if (state.bracket) {
-            if (escape) escape = false
-            else if (quote !== null) {
-              if (c === "\\") escape = true
-              else if (c === quote) quote = null
-            } else if (c === '"' || c === "'") quote = c
-            else if (c === "[" || c === "{") depth++
-            else if ((c === "]" || c === "}") && --depth === 0) {
-              end = i + 1
+        if (state.bracket) end = scanBrackets(m, state.sent, brackets)
+        else
+          for (let i = state.sent; i < m.length; i++)
+            if (m[i] === "," || m[i] === ")" || m.startsWith(PY_END, i)) {
+              end = i
               break
             }
-          } else if (c === "," || c === ")" || m.startsWith(PY_END, i)) {
-            end = i
-            break
-          }
-        }
         if (end < 0) {
           // A bare value (a number, True…) goes out once it ends: what it reads as is known then.
           const upTo = state.bracket ? m.length : held(m, state.sent, [PY_END])
@@ -378,65 +352,20 @@ export function createToolCallStreamer(options: {
         }
         raw += m.slice(state.sent, end)
         // (Its JSON as the end reads it, see pythonArgument.)
-        quote = null
+        brackets.quote = null
         sendRaw(pythonArgument(raw).json)
         pos = end
         state = { at: "between" }
         return true
       }
       case "string": {
-        let text = ""
-        let i = state.sent
-        // Where the last character read starts: a high surrogate waits there for its pair.
-        let last = i
-        let at = i
-        let closed = false
-        while (i < m.length) {
-          const c = m[i] as string
-          at = i
-          if (c === "\\") {
-            const e = m[i + 1]
-            if (e === undefined) break
-            const hex = m.slice(i + 2, i + 6)
-            if (e === "u" && /^[0-9a-fA-F]{4}$/.test(hex)) {
-              text += String.fromCharCode(parseInt(hex, 16))
-              last = at
-              i += 6
-              continue
-            }
-            // `\u` and the start of four hex digits may still be one character.
-            if (e === "u" && i + 2 + hex.length === m.length && /^[0-9a-fA-F]{0,3}$/.test(hex)) break
-            text += e === "n" ? "\n" : e === "t" ? "\t" : e === "r" ? "\r" : e
-            last = at
-            i += 2
-            continue
-          }
-          if (c === state.quote) {
-            // The quote closes the string when what follows can come after one (tool-calls.ts's stringEnd).
-            STRING_END.lastIndex = i + 1
-            if (STRING_END.test(m)) {
-              closed = true
-              break
-            }
-            STRING_END_START.lastIndex = i + 1
-            BEFORE_MARKER.lastIndex = i + 1
-            BEFORE_MARKER.test(m)
-            const tail = m.length - BEFORE_MARKER.lastIndex < PY_END.length ? m.slice(BEFORE_MARKER.lastIndex) : null
-            if (STRING_END_START.test(m) || (tail !== null && PY_END.startsWith(tail))) break
-          }
-          text += c
-          last = at
-          i++
-        }
-        if (!closed && /[\uD800-\uDBFF]$/.test(text)) {
-          text = text.slice(0, -1)
-          i = last
-        }
-        send(escaped(text))
-        state.sent = i
-        if (!closed) return false
+        // (Read as the end reads it, see readPythonString.)
+        const read = readPythonString(m, state.sent, state.quote)
+        send(escaped(read.text))
+        state.sent = read.end
+        if (!read.closed) return false
         send('"')
-        pos = i + 1
+        pos = read.end + 1
         state = { at: "between" }
         return true
       }
