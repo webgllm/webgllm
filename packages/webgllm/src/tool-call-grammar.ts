@@ -122,6 +122,8 @@ type State =
   | { k: "alt"; options: Array<State> }
   /** A JSON value held to `schema`, token by token (see ToolCallGrammar.sub). */
   | { k: "json"; schema: object; next: Next }
+  /** The text before a required XML call: where in it the text so far may be (see preamble), sorted. */
+  | { k: "pre"; nodes: Array<number>; end: Next }
   /** One of some special tokens. */
   | { k: "special"; ids: Array<number>; next: (id: number) => State }
   /** The call is closed. */
@@ -135,13 +137,15 @@ const alt = (options: Array<State>): State => {
   const flat = options.flatMap((o) => (o.k === "alt" ? o.options : [o]))
   return flat.length === 1 ? flat[0]! : { k: "alt", options: flat }
 }
-const BYTE_LEVEL = new Set(["pick", "until", "quoted", "fn"])
+const BYTE_LEVEL = new Set(["pick", "until", "quoted", "fn", "pre"])
 const byteLevel = (s: State): boolean => BYTE_LEVEL.has(s.k) || (s.k === "alt" && s.options.some(byteLevel))
 /** The special tokens that may come next in `s`. */
-const specialsOf = (s: State): Array<number> => s.k === "special" ? s.ids : s.k === "alt" ? s.options.flatMap(specialsOf) : []
+const specialsOf = (s: State): Array<number> =>
+  s.k === "special" ? s.ids : s.k === "alt" ? s.options.flatMap(specialsOf) : s.k === "pre" && s.nodes.includes(PRE_DONE) ? specialsOf(s.end()) : []
 /** The state after special token `id`, or null. */
 function stepSpecial(s: State, id: number): State | null {
   if (s.k === "special") return s.ids.includes(id) ? s.next(id) : null
+  if (s.k === "pre") return s.nodes.includes(PRE_DONE) ? stepSpecial(s.end(), id) : null
   if (s.k === "alt") for (const o of s.options) {
     const next = stepSpecial(o, id)
     if (next) return next
@@ -186,6 +190,13 @@ function step(s: State, b: number): State | null {
       return b === s.q ? s.next() : s
     case "fn":
       return s.on(b)
+    case "pre": {
+      const nodes: Array<number> = []
+      for (const node of s.nodes) stepNode(node, b, nodes)
+      if (!nodes.length) return null
+      if (nodes.length === 1 && nodes[0] === PRE_DONE) return s.end()
+      return { k: "pre", nodes: nodes.sort((x, y) => x - y), end: s.end }
+    }
     case "alt": {
       const alive: Array<State> = []
       for (const o of s.options) {
@@ -507,21 +518,191 @@ const identifier = (next: Next): State => {
  * upstream and tracked in https://github.com/webgllm/webgllm/issues/37; llama.cpp master lets any text
  * come first, and a model that would rather answer kept writing until its token limit. (Characters
  * are counted, not bytes.)
+ *
+ * Written out as its own small automaton, not built from `space` and `fn`, so that a step's mask
+ * is read from facts about each token worked out once per vocabulary (see preambleBits) instead
+ * of a walk of the whole vocabulary at each new position in the line. Its nodes:
+ * - the whitespace before the line and the whitespace after it, as `space` writes it: its start,
+ *   after its first newline, and `k` spaces or tabs into the indent (PRE_SPACE + 2 + k);
+ * - the line, `n` characters in with `cont` bytes of the last one to go (PRE_LINE + n * 4 + cont);
+ * - PRE_DONE: the call's opening marker may come next.
  */
 function preamble(call: Next): State {
-  const line = (n: number, next: Next, cont = 0): State => {
-    if (cont > 0) return fn((b) => (b >= 0x80 && b < 0xc0 ? line(n, next, cont - 1) : null))
-    if (n >= 256) return next()
-    return alt([next(), fn((b) => {
-      if (b === 0x0a || b === 0x3c) return null
-      if (b < 0x80) return line(n + 1, next)
-      if (b >= 0xc0 && b < 0xe0) return line(n + 1, next, 1)
-      if (b >= 0xe0 && b < 0xf0) return line(n + 1, next, 2)
-      if (b >= 0xf0 && b < 0xf8) return line(n + 1, next, 3)
-      return null
-    })])
+  return { k: "pre", nodes: closeNode(PRE_SPACE1, []).sort((x, y) => x - y), end: call }
+}
+const PRE_SPACE = 23
+const PRE_SPACE1 = 0, PRE_SPACE2 = PRE_SPACE, PRE_LINE = 2 * PRE_SPACE, PRE_DONE = PRE_LINE + 257 * 4
+const MAX_LINE = 256
+const lineNode = (n: number, cont: number) => PRE_LINE + n * 4 + cont
+
+/** Adds `node` and the nodes it reaches without a byte to `out`. */
+function closeNode(node: number, out: Array<number>): Array<number> {
+  if (out.includes(node)) return out
+  if (node === PRE_DONE) {
+    out.push(node)
+    return out
   }
-  return space(() => line(0, () => space(call)))
+  if (node >= PRE_LINE) {
+    const n = (node - PRE_LINE) >> 2, cont = (node - PRE_LINE) & 3
+    // The line may end where a character does; at 256 characters it does.
+    if (cont === 0 && n >= MAX_LINE) return closeNode(PRE_SPACE2, out)
+    out.push(node)
+    return cont === 0 ? closeNode(PRE_SPACE2, out) : out
+  }
+  const part = node < PRE_SPACE2 ? PRE_SPACE1 : PRE_SPACE2, j = node - part
+  const after = part === PRE_SPACE1 ? lineNode(0, 0) : PRE_DONE
+  // Whitespace may be nothing, and may end after any newline or indent; at 20 spaces or tabs it does.
+  if (j >= 2 + 20) return closeNode(after, out)
+  out.push(node)
+  return closeNode(j === 1 ? part + 2 : after, out)
+}
+
+/** Adds the nodes `node` goes to on byte `b` to `out`. */
+function stepNode(node: number, b: number, out: Array<number>) {
+  if (node === PRE_DONE) return
+  if (node >= PRE_LINE) {
+    const n = (node - PRE_LINE) >> 2, cont = (node - PRE_LINE) & 3
+    if (cont > 0) {
+      if (b >= 0x80 && b < 0xc0) closeNode(lineNode(n, cont - 1), out)
+      return
+    }
+    // A character, but not a newline or `<`: its first byte, and how many follow.
+    if (b === 0x0a || b === 0x3c) return
+    const more = b < 0x80 ? 0 : b >= 0xc0 && b < 0xe0 ? 1 : b >= 0xe0 && b < 0xf0 ? 2 : b >= 0xf0 && b < 0xf8 ? 3 : -1
+    if (more >= 0) closeNode(lineNode(n + 1, more), out)
+    return
+  }
+  const part = node < PRE_SPACE2 ? PRE_SPACE1 : PRE_SPACE2, j = node - part
+  if (j === 0) {
+    if (b === 0x20) closeNode(part === PRE_SPACE1 ? lineNode(0, 0) : PRE_DONE, out)
+    else if (b === 0x0a) closeNode(part + 1, out)
+  } else if (j === 1) {
+    if (b === 0x0a) closeNode(part + 2, out)
+  } else if (b === 0x20 || b === 0x09) closeNode(node + 1, out)
+}
+
+/** The nodes after `bytes` from `nodes` (empty: none). */
+function runNodes(nodes: Array<number>, bytes: Uint8Array, from = 0): Array<number> {
+  let at = nodes
+  for (let i = from; i < bytes.length && at.length; i++) {
+    const next: Array<number> = []
+    for (const node of at) stepNode(node, bytes[i], next)
+    at = next
+  }
+  return at
+}
+
+const NEVER = 0x7fff
+
+/**
+ * The fewest characters left in the line that let `bytes` (from `from`) be
+ * written from a line node with `cont` bytes of a character to go: the
+ * line's characters, then the whitespace after it (a space, or a newline,
+ * maybe another, and up to 20 spaces or tabs). NEVER where nothing does.
+ */
+function lineNeed(bytes: Uint8Array, from: number, cont: number): number {
+  const len = bytes.length
+  let i = from
+  for (; cont > 0; cont--, i++) {
+    if (i >= len) return 0
+    if (bytes[i] < 0x80 || bytes[i] >= 0xc0) return NEVER
+  }
+  let chars = 0
+  while (i < len) {
+    const b = bytes[i]
+    if (b === 0x0a) {
+      // The line ends here: what's left must be the whitespace after it.
+      let j = i + 1
+      if (bytes[j] === 0x0a) j++
+      const indent = j
+      while (j < len && (bytes[j] === 0x20 || bytes[j] === 0x09)) j++
+      return j === len && j - indent <= 20 ? chars : NEVER
+    }
+    const more = b === 0x3c ? -1 : b < 0x80 ? 0 : b >= 0xc0 && b < 0xe0 ? 1 : b >= 0xe0 && b < 0xf0 ? 2 : b >= 0xf0 && b < 0xf8 ? 3 : -1
+    if (more < 0) return NEVER
+    chars++
+    i++
+    for (let k = more; k > 0; k--, i++) {
+      if (i >= len) return chars
+      if (bytes[i] < 0x80 || bytes[i] >= 0xc0) return NEVER
+    }
+  }
+  // All of it in the line; a last space may be the whitespace after it instead.
+  return chars > 0 && bytes[len - 1] === 0x20 ? chars - 1 : chars
+}
+
+/**
+ * What the preamble's masks are read from, per vocabulary, worked out the
+ * first time a required call's mask needs it: each token's lineNeed from
+ * the line (by `cont`), and the masks of the whitespace nodes.
+ */
+type PreambleFacts = { need: Array<Int16Array | undefined>; bits: Map<number, Uint32Array> }
+const preambleFacts = new WeakMap<CallVocab, PreambleFacts>()
+function factsOf(vocab: CallVocab) {
+  let facts = preambleFacts.get(vocab)
+  if (!facts) preambleFacts.set(vocab, (facts = { need: [], bits: new Map() }))
+  return facts
+}
+function needOf(vocab: CallVocab, cont: number): Int16Array {
+  const facts = factsOf(vocab)
+  let need = facts.need[cont]
+  if (!need) {
+    need = new Int16Array(vocab.size).fill(NEVER)
+    for (const id of vocab.order) need[id] = Math.min(lineNeed(vocab.bytes[id], 0, cont), NEVER)
+    facts.need[cont] = need
+  }
+  return need
+}
+
+/** The text tokens one preamble node takes next. */
+function nodeBits(vocab: CallVocab, node: number): Uint32Array {
+  const words = Math.ceil(vocab.size / 32)
+  if (node >= PRE_LINE && node < PRE_DONE) {
+    // A token fits the line if it needs no more characters than are left.
+    const n = (node - PRE_LINE) >> 2, need = needOf(vocab, (node - PRE_LINE) & 3), room = MAX_LINE - n
+    const bits = new Uint32Array(words)
+    for (const id of vocab.order) if (need[id] <= room) setBit(bits, id)
+    return bits
+  }
+  const facts = factsOf(vocab)
+  let bits = facts.bits.get(node)
+  if (bits) return bits
+  bits = new Uint32Array(words)
+  if (node >= PRE_SPACE2 && node < PRE_LINE) {
+    // The whitespace after the line takes whitespace only.
+    for (const id of vocab.whitespace) if (runNodes([node], vocab.bytes[id]).length) setBit(bits, id)
+  } else if (node < PRE_SPACE2) {
+    // The whitespace before it, then the line from its start (and what comes after it), from each place it may end.
+    const need = needOf(vocab, 0)
+    const start = lineNode(0, 0)
+    for (const id of vocab.order) {
+      if (need[id] <= MAX_LINE) {
+        setBit(bits, id)
+        continue
+      }
+      const bytes = vocab.bytes[id]
+      let at = closeNode(node, []).filter((x) => x < PRE_SPACE2)
+      for (let i = 0; i < bytes.length && at.length; i++) {
+        const next: Array<number> = []
+        for (const x of at) stepNode(x, bytes[i], next)
+        if (next.includes(start) && lineNeed(bytes, i + 1, 0) <= MAX_LINE) {
+          setBit(bits, id)
+          break
+        }
+        at = next.filter((x) => x < PRE_SPACE2)
+      }
+    }
+  }
+  facts.bits.set(node, bits)
+  return bits
+}
+
+/** Sets the bits of the text tokens a preamble state takes next: those any of its nodes takes. */
+function preambleBits(vocab: CallVocab, s: Extract<State, { k: "pre" }>, bits: Uint32Array) {
+  for (const node of s.nodes) {
+    const add = nodeBits(vocab, node)
+    for (let w = 0; w < bits.length; w++) bits[w] |= add[w]
+  }
 }
 
 /**
@@ -682,6 +863,7 @@ export class ToolCallGrammar {
 
   /** Sets the bits of the tokens that may come next in a byte-level state (see allow). */
   private walk(s: State, bits: Uint32Array, into?: (s: JsonState, rest: Uint8Array, token: number) => boolean) {
+    if (s.k === "pre") return preambleBits(this.o.vocab, s, bits)
     const open = s.k === "until" ? s.m === 0 : s.k === "quoted" && s.q !== 0 && !s.esc
     if (open) {
       const { safe, rest } = split(this.o.vocab, s.k === "until" ? [s.suffix[0]] : [(s as { q: number }).q, 0x5c])

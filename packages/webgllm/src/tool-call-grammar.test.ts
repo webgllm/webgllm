@@ -645,3 +645,155 @@ test("a value's schema is readied only where a token of the vocabulary goes into
   assert.ok(allowed(g.mask(), tokenize(">\n{\"", [">\n{\""])[0]!))
   g.dispose()
 })
+
+/** A vocabulary for the text before a required call: bytes, whitespace runs, split and whole characters, long pieces. */
+function preambleVocab(extra: Array<Uint8Array> = []) {
+  const e = (s: string) => new TextEncoder().encode(s)
+  const list: Array<Uint8Array> = [9, 10, 13].map((b) => Uint8Array.of(b))
+  for (let b = 32; b < 127; b++) list.push(Uint8Array.of(b))
+  for (const s of ["  ", "\n\n", "\n  ", " \n", "\t\t", " ".repeat(24), "\n\n" + " ".repeat(19), "\n\n" + " ".repeat(20), "\n" + " ".repeat(21), " a", "a ", "ab ",
+    "x".repeat(50), "x".repeat(100) + " ", "é", "€", "😀", "é ", "a\n", "a\n\n  ", "a\nb", "\n\nx", "\n\t x", " <", "a<", "\r\n", "x\n" + " ".repeat(21), " I", " will", " look", " it", " up"]) list.push(e(s))
+  for (const b of [[0xc3], [0xa9], [0xe2, 0x82], [0xac], [0xf0, 0x9f], [0x98, 0x80], [0x9f, 0x98], [0x80], [0xff], [0xf8], [0xc3, 0x41]]) list.push(Uint8Array.from(b))
+  for (const piece of extra) list.push(piece)
+  const size = list.length + 3
+  return {
+    list,
+    start: list.length, eos: list.length + 1, think: list.length + 2,
+    tokenizer: { vocabSize: size, tokenBytes: (id: number) => list[id] ?? new Uint8Array(0), isSpecial: (id: number) => id >= list.length }
+  }
+}
+
+/**
+ * The rule written out plainly, as the reference: whitespace (nothing, a
+ * space, or a newline, maybe another, and up to 20 spaces or tabs), a line
+ * of up to 256 characters with no newline or `<`, whitespace. `complete`:
+ * the call may start after all of `bytes`; otherwise they need only start
+ * such a text (a character may be cut short at the end).
+ */
+function preambleReference(bytes: Uint8Array, complete: boolean) {
+  const space = /^( |\n\n?[ \t]{0,20})?$/
+  const latin = (b: Uint8Array) => String.fromCharCode(...b)
+  const chars = (line: Uint8Array, cut: boolean): number | null => {
+    let n = 0
+    for (let i = 0; i < line.length;) {
+      const b = line[i]!
+      const more = b === 0x0a || b === 0x3c ? -1 : b < 0x80 ? 0 : b >= 0xc0 && b < 0xe0 ? 1 : b >= 0xe0 && b < 0xf0 ? 2 : b >= 0xf0 && b < 0xf8 ? 3 : -1
+      if (more < 0) return null
+      n++
+      for (let k = 1; k <= more; k++) {
+        if (i + k >= line.length) return cut ? n : null
+        if (line[i + k]! < 0x80 || line[i + k]! >= 0xc0) return null
+      }
+      i += more + 1
+    }
+    return n
+  }
+  for (let a = 0; a <= Math.min(bytes.length, 23); a++) {
+    if (!space.test(latin(bytes.subarray(0, a)))) continue
+    for (let e = a; e <= bytes.length; e++) {
+      // (Whitespace after the line is a space, or starts with a newline.)
+      if (e < bytes.length - 1 && bytes[e] !== 0x0a) continue
+      const rest = bytes.subarray(e)
+      if (!space.test(latin(rest))) continue
+      const n = chars(bytes.subarray(a, e), !complete && !rest.length)
+      if (n !== null && n <= 256) return true
+    }
+  }
+  return false
+}
+
+test("the text before a required call: its masks are exactly the rule's, token by token, over many preambles", async () => {
+  const { list, start, eos, think, tokenizer } = preambleVocab()
+  const vocab = callVocab(tokenizer)
+  const make = () => new ToolCallGrammar({
+    format: "lfm3", tools: [time], parallel: false, vocab, start, end: eos, eog: [eos], think, thinkEnd: null,
+    startsInThinking: false, required: true, json: async () => digits()
+  })
+  const join = (a: Uint8Array, b: Uint8Array) => { const c = new Uint8Array(a.length + b.length); c.set(a); c.set(b, a.length); return c }
+  const check = (mask: Uint32Array, text: Uint8Array, where: string) => {
+    for (let id = 0; id < list.length; id++) assert.equal(allowed(mask, id), preambleReference(join(text, list[id]!), false), `${where}: token ${JSON.stringify(new TextDecoder().decode(list[id]))}`)
+    assert.equal(allowed(mask, start), preambleReference(text, true), `${where}: the call's marker`)
+    assert.ok(!allowed(mask, eos))
+  }
+  const idOfBytes = (s: string | Array<number>) => {
+    const b = typeof s === "string" ? new TextEncoder().encode(s) : Uint8Array.from(s)
+    return list.findIndex((x) => x.length === b.length && x.every((v, i) => v === b[i]))
+  }
+  // Written out: leading whitespace, the 256th character cut across tokens, whitespace after, indents to 20.
+  const scripts: Array<Array<string | Array<number>>> = [
+    [" I", " will", " look", " it", " up", "."],
+    ["\n\n", " ", " ", " I", " ", "\n", "\t", "\t"],
+    ["\n\t x", " ", "€", "\n\n" + " ".repeat(19), " "],
+    [...Array(5).fill("x".repeat(50)), "x", "x", "x", "x", [0xf0, 0x9f], [0x98, 0x80], " ", "\n"],
+    [...Array(5).fill("x".repeat(50)), "a", "b", "c", "d", "e", [0xc3], [0xa9], "\n\n", ...Array(20).fill(" ")],
+    ["x".repeat(100) + " ", "x".repeat(100) + " ", "x".repeat(50), "ab "],
+    [" ".repeat(24), "a"],
+    [" ", "\n"]
+  ]
+  let rnd = 7
+  const random = () => ((rnd = (Math.imul(rnd, 1103515245) + 12345) >>> 0) / 2 ** 32)
+  for (let walk = 0; walk < scripts.length + 40; walk++) {
+    const g = make()
+    let text = new Uint8Array(0)
+    const script = scripts[walk]
+    for (let step = 0; step < 80; step++) {
+      await g.ready()
+      const mask = g.mask()!
+      check(mask, text, `walk ${walk} after ${JSON.stringify(new TextDecoder().decode(text))}`)
+      let id: number
+      if (script) {
+        if (step === script.length) break
+        id = idOfBytes(script[step]!)
+        assert.ok(id >= 0 && allowed(mask, id), `script ${walk} step ${step}`)
+      } else {
+        const ok = list.map((_, i) => i).filter((i) => allowed(mask, i))
+        // Long pieces often, to reach the line's end.
+        const long = ok.filter((i) => list[i]!.length >= 50)
+        const from = long.length && random() < 0.3 ? long : ok
+        if (!from.length || random() < 0.03) break
+        id = from[Math.floor(random() * from.length)]!
+      }
+      g.observe(id)
+      text = join(text, list[id]!)
+    }
+  }
+})
+
+test("the text before a required call: a step's mask doesn't walk the vocabulary again (125,000 tokens)", async () => {
+  // Words, words after a space, whitespace runs and multi-byte pieces, as a real vocabulary has them.
+  const extra: Array<Uint8Array> = []
+  const e = new TextEncoder()
+  let rnd = 3
+  const random = () => ((rnd = (Math.imul(rnd, 1103515245) + 12345) >>> 0) / 2 ** 32)
+  const alphabet = [..."abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,;:!?'\"()[]{}<>/\\-_=+*&^%$#@~`|éüñ東京😀€"]
+  const seen = new Set<string>()
+  while (extra.length < 125_000) {
+    const len = 1 + Math.floor(random() * 10)
+    let s = random() < 0.4 ? " " : random() < 0.05 ? "\n" : ""
+    for (let i = 0; i < len; i++) s += alphabet[Math.floor(random() * alphabet.length)]
+    if (!seen.has(s)) {
+      seen.add(s)
+      extra.push(e.encode(s))
+    }
+  }
+  const { list, start, eos, tokenizer } = preambleVocab(extra)
+  const vocab = callVocab(tokenizer)
+  const g = new ToolCallGrammar({
+    format: "lfm3", tools: [time], parallel: false, vocab, start, end: eos, eog: [eos], think: null, thinkEnd: null,
+    startsInThinking: false, required: true, json: async () => digits()
+  })
+  const times: Array<number> = []
+  for (const piece of ["I", " will", " look", " it", " up", "."]) {
+    const at = performance.now()
+    await g.ready()
+    const mask = g.mask()!
+    times.push(performance.now() - at)
+    const id = list.findIndex((x) => new TextDecoder().decode(x) === piece)
+    assert.ok(allowed(mask, id))
+    g.observe(id)
+  }
+  // Was about 170 ms for the first and 120 ms for each after, with LFM3's 125,033 tokens; now about 18 and 1.
+  assert.ok(times[0]! < 150, `first mask ${times[0]!.toFixed(1)} ms`)
+  const rest = times.slice(1)
+  assert.ok(rest.reduce((a, b) => a + b, 0) / rest.length < 25, `later masks ${rest.map((t) => t.toFixed(1)).join(", ")} ms`)
+})
