@@ -1,3 +1,57 @@
+## 0.4.0 (2026-12-11)
+
+### 🩹 Fixes
+
+- **tools:** with repairs on, a call the request can't make never comes back ([ddd4685](https://github.com/webgllm/webgllm/commit/ddd4685))
+- **tools:** a repair keeps an explicit tool restriction that lists every offered tool ([4089c37](https://github.com/webgllm/webgllm/commit/4089c37))
+- **tools:** an LFM2 block is read as llama.cpp master's parser reads it ([2ab962b](https://github.com/webgllm/webgllm/commit/2ab962b))
+- **tools:** an LFM2 call a stop string cuts reads as one out of tokens, as llama.cpp master reads it ([810ad45](https://github.com/webgllm/webgllm/commit/810ad45))
+- **tools:** LFM2 calls the token limit cuts, and LFM2 lists, read as llama.cpp master reads them ([2c2f968](https://github.com/webgllm/webgllm/commit/2c2f968))
+- **tools:** a call's arguments end as they streamed, by llama.cpp master's rules ([980feb1](https://github.com/webgllm/webgllm/commit/980feb1))
+- **structured:** a structured answer never draws the tags llama.cpp's grammar names as tokens ([911f811](https://github.com/webgllm/webgllm/commit/911f811))
+- **structured:** a structured answer's reasoning can't end in the XML format's call marker ([400b2ca](https://github.com/webgllm/webgllm/commit/400b2ca))
+- **storage:** a manifest from before llama.cpp's sampling rules is migrated, not deleted ([2c3707e](https://github.com/webgllm/webgllm/commit/2c3707e))
+- **tools:** a tool-call repair keeps the request's named tool or allowed_tools ([007c2a1](https://github.com/webgllm/webgllm/commit/007c2a1))
+- **sampling:** a failed masked selection or candidate read frees both pending readbacks ([00b5548](https://github.com/webgllm/webgllm/commit/00b5548))
+- **lfm3:** the space before calls with a zero thinking budget too ([bddfc79](https://github.com/webgllm/webgllm/commit/bddfc79))
+- **lfm3:** the space before calls only with thinking off ([a757877](https://github.com/webgllm/webgllm/commit/a757877))
+- **tools:** a chat format's tag tokens are tags whether or not they're special ([81340b5](https://github.com/webgllm/webgllm/commit/81340b5))
+- **template:** preserve_reasoning is on unless a request turns it off, as llama-server's default kwargs have it ([0ad0b9a](https://github.com/webgllm/webgllm/commit/0ad0b9a))
+- **tools:** the XML format's tags are matched by token id, as llama.cpp's qwen3-coder parser matches them ([3eba962](https://github.com/webgllm/webgllm/commit/3eba962))
+- **tools:** values that can't be strings stream as they're written, quotes normalized ([eccd62c](https://github.com/webgllm/webgllm/commit/eccd62c))
+- **stop:** stop strings match all generated text, as llama.cpp's server matches them ([f35dec2](https://github.com/webgllm/webgllm/commit/f35dec2))
+- **reply:** reasoning and text are split per format, as llama.cpp's parsers split them ([85e42b3](https://github.com/webgllm/webgllm/commit/85e42b3))
+- **sampling:** a masked token is drawn as llama.cpp draws it under a grammar ([06ca5f6](https://github.com/webgllm/webgllm/commit/06ca5f6))
+- **tools:** in the XML format, <tool_call> written in the thinking ends it and starts the call ([4839443](https://github.com/webgllm/webgllm/commit/4839443))
+- **prompt:** names on any message, content required, and continue_final_message and add_generation_prompt, as llama-server reads them ([35a5d81](https://github.com/webgllm/webgllm/commit/35a5d81))
+- **tools:** required and named tool calls follow llama.cpp's grammar ([d261a12](https://github.com/webgllm/webgllm/commit/d261a12))
+- **prompt:** a message with images has its text joined as llama.cpp joins it around its media marker ([04a018d](https://github.com/webgllm/webgllm/commit/04a018d))
+- **prompt:** reasoning_effort, enable_thinking and the budget fields as llama-server reads them ([76ed501](https://github.com/webgllm/webgllm/commit/76ed501))
+- **thinking:** the thinking budget is llama.cpp's reasoning-budget sampler ([c179a0b](https://github.com/webgllm/webgllm/commit/c179a0b))
+- **prompt:** a continued message is written as llama.cpp master's handler for the template writes it ([37c20bc](https://github.com/webgllm/webgllm/commit/37c20bc))
+- **tools:** XML parameter values are read by their types, to \n</parameter>\n ([980f2a8](https://github.com/webgllm/webgllm/commit/980f2a8))
+- **prompt:** the LFM2/LFM2.5 handler's templates get the thinking as thinking too, as llama.cpp's handler passes it ([dbcf658](https://github.com/webgllm/webgllm/commit/dbcf658))
+- **prompt:** past calls' arguments are parsed only for templates that read objects, as llama.cpp does ([83b02c2](https://github.com/webgllm/webgllm/commit/83b02c2))
+- **sampling:** pick sampling as llama.cpp does, from the model's own config over its defaults ([120430f](https://github.com/webgllm/webgllm/commit/120430f))
+- **prompt:** text parts reach templates that take them as parts, and refusal parts are refused ([b69d761](https://github.com/webgllm/webgllm/commit/b69d761))
+- **engine:** a reply's text keeps only its chat format's preserved special tokens ([17aebdb](https://github.com/webgllm/webgllm/commit/17aebdb))
+- **tools:** LFM2 calls are held to llama.cpp's Python-style grammar ([abd7410](https://github.com/webgllm/webgllm/commit/abd7410))
+- **prompt:** system and developer messages stay where they are, as llama.cpp keeps them ([29631fd](https://github.com/webgllm/webgllm/commit/29631fd))
+- **engine:** a reply ends on any end-of-generation token, as llama.cpp's server does ([fdc192b](https://github.com/webgllm/webgllm/commit/fdc192b))
+- **prompt:** the chat template's variables as llama.cpp master sets them ([78e194e](https://github.com/webgllm/webgllm/commit/78e194e))
+- **prompt:** past tool calls go to the template as tool_calls only, as llama.cpp passes them ([33ac214](https://github.com/webgllm/webgllm/commit/33ac214))
+- **thinking:** a thinking budget closes with the template's close alone, as llama.cpp does ([2ad5a61](https://github.com/webgllm/webgllm/commit/2ad5a61))
+- **lfm3:** a turn that only calls tools is written with a space before the call, so LFM3 replies after the result ([e528bb0](https://github.com/webgllm/webgllm/commit/e528bb0))
+
+### 🔥 Performance
+
+- **tools:** a required call's preamble masks are read from per-token facts, not a walk of the vocabulary ([05f5d4f](https://github.com/webgllm/webgllm/commit/05f5d4f))
+- **tools:** a streamed JSON argument normalizes only its new text ([899c1b0](https://github.com/webgllm/webgllm/commit/899c1b0))
+
+### ❤️ Thank You
+
+- daveycodez
+
 ## 0.3.19 (2026-12-10)
 
 ### 🚀 Features
