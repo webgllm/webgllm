@@ -435,18 +435,48 @@ export function splitThinking(text: string, o: { format?: ToolFormat; tags?: Rea
 }
 
 /**
- * Where the tags are text (LFM2's): the reply's thinking tokens as its reader streams the thought, whatever ended the
- * reply. The reader gets the reply's first `posted` characters (a stop sequence and what follows it never reach it);
- * a thought opens at a leading `<think>` and ends at `</think>`, or at the end of what it got, which it flushes as the
- * thought's, an unfinished close's text too. Each token with any of the thought's characters (or none of its own yet,
- * inside it: a character's first bytes) is the thought's; the budget's forced tokens aren't counted.
+ * Where in a reply's text its reader shows a thought (see createThinkingSplitter), or null where it shows none: a
+ * thought opens with `<think>` as the first text (in the XML format, the special token's), and ends at `</think>`
+ * (the XML format's: the special token's, or a call's `<tool_call>`), or at the end of the text, which the reader
+ * flushes as the thought's, an unfinished close's text too. The XML reader leaves out whitespace after `<think>` and
+ * one newline before `</think>`; a thought of whitespace alone is none in both.
+ * `specials`: where special tokens' text starts in `text`.
  */
-export function textThoughtTokens(reply: { text: readonly string[]; tokens: ReadonlyArray<{ from: number; to: number; forced: boolean }> }, posted: number): number {
+export function shownThought(text: string, format: ToolFormat | undefined, specials: ReadonlyArray<number>): [number, number] | null {
+  const xml = (format ?? "lfm3") !== "lfm2"
+  if (!text.startsWith(THINK_OPEN) || (xml && !specials.includes(0))) return null
+  let start = THINK_OPEN.length
+  let end = text.length
+  if (xml) {
+    const tag = specials.filter((at) => at >= start).sort((a, b) => a - b).find((at) => text.startsWith(THINK_CLOSE, at) || text.startsWith("<tool_call>", at))
+    if (tag !== undefined) {
+      end = tag
+      if (text.startsWith(THINK_CLOSE, tag) && text[end - 1] === "\n" && end - 1 >= start) end--
+    }
+    while (start < end && /\s/.test(text[start] as string)) start++
+    return start < end ? [start, end] : null
+  } else {
+    const close = text.indexOf(THINK_CLOSE, start)
+    if (close >= 0) end = close
+  }
+  return text.slice(start, end).trim() ? [start, end] : null
+}
+
+/**
+ * The reply's thinking tokens as its reader shows the thought, whatever ended the reply (see shownThought): the reader
+ * gets the reply's first `posted` characters (a stop sequence and what follows it never reach it). Each token with
+ * any of the shown thought's characters (or none of its own yet, inside it: a character's first bytes) is the
+ * thought's; the budget's forced tokens aren't counted.
+ */
+export function thoughtTokens(
+  reply: { text: readonly string[]; specials: readonly number[]; tokens: ReadonlyArray<{ from: number; to: number; forced: boolean }> },
+  posted: number,
+  format: ToolFormat | undefined
+): number {
   const text = reply.text.join("").slice(0, posted)
-  if (!text.startsWith(THINK_OPEN)) return 0
-  const start = THINK_OPEN.length
-  const close = text.indexOf("</think>", start)
-  const end = close < 0 ? text.length : close
+  const span = shownThought(text, format, reply.specials)
+  if (!span) return 0
+  const [start, end] = span
   let n = 0
   for (const t of reply.tokens) {
     if (t.forced || t.from >= end) continue

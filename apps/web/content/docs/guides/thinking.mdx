@@ -43,4 +43,4 @@ With a budget, a reply thinks once. After the thought has ended, whether the bud
 
 OpenAI's API has no field for a budget. OpenRouter's `reasoning` object (`effort`, `max_tokens`) is ignored, as llama.cpp's chat completions ignore it: use `reasoning_effort` and `reasoning_budget_tokens`.
 
-Reasoning tokens count in `max_completion_tokens` and in `usage.completion_tokens_details.reasoning_tokens`.
+Reasoning tokens count in `max_completion_tokens` and in `usage.completion_tokens_details.reasoning_tokens`. That count is the tokens of the reasoning you get: a thought of whitespace alone, which comes back as no reasoning, counts none.

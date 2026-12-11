@@ -49,7 +49,7 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
   import { createSampler, draw, drawAt, grammarMixture, logprobsOf, verify, verifyAt } from './sampler.js';
   import { resolveSampling } from './model-sampling.js';
   import { DraftPolicy, draftTimes, lookupDraft } from './draft.js';
-  import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, textThoughtTokens, THINK_OPEN } from './reply.js';
+  import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, THINK_OPEN, thoughtTokens } from './reply.js';
   const MAX_CHUNKS = 64, TUNING = { draftMatch: 2, draftStart: 4, guessDrafts: 0 };
   const DRAFTS = 7, GUESS_MIN_HITS = 0.6, GUESS_WINDOW = 16;
   // (Text prompts: the image steps pass the prompt through; image-input.test.ts covers them.)
@@ -1387,10 +1387,52 @@ test("a stop sequence matching inside the budget's forced </think> ends the repl
       }
 })
 
-test("property: LFM2's tags written at any token splits, thinking off or a budget, a thought begun in the prompt or not, message or none, the reply ended anywhere (mid-tag too) by its end, the output limit, a stop sequence or a cancel, on every sampling path, speculative or not: the thinking tokens counted are the tokens of the thought the reader streams, with the prompt's within the budget; reasoning holds no part of a tag but an unfinished close at its end; nothing forced lands in a tag or after the close; thinking off streams no reasoning", async () => {
+test("the thinking tokens are the tokens of the thought the reader shows: none for a thought of whitespace alone or an empty one (a token spanning both tags too), and none for whitespace the XML reader leaves out; LFM2, LFM3 and Qwen3.5's prompt, budget or none, on every sampling path, speculative or not", async () => {
+  // llama.cpp master's parser drops reasoning of whitespace alone (common/chat-peg-parser.cpp) and its server reports no
+  // reasoning count (no completion_tokens_details, no count in timings): the count follows what the reader shows.
+  const FREE = 10 + words.length
+  const extra = ["<think", "></", "think>", " \n"]
+  extra.forEach((w, i) => { TEXT[FREE + i] = w })
+  const x = (w: string) => FREE + extra.indexOf(w)
+  const read = (format: "lfm2" | "lfm3", messages: WorkerResponse[]) => {
+    const reader = createReplyReader({ format, parseTools: false, streamToolCalls: false })
+    const deltas = messages.flatMap((m) => (m.type === "token" ? reader.push(m.text, m.special) : []))
+    const all = [...deltas, ...reader.finish({ finishReason: "stop" }).deltas]
+    return all.map((d) => ("reasoning_content" in d ? d.reasoning_content : "")).join("")
+  }
+  const cases = [
+    // LFM2: tags as text; `></` spans both.
+    { model: LFM2_MODEL, prompt: [2, 20, 21], reply: [x("<think"), x("></"), x("think>"), id("Hello")], reasoning: "", tokens: 0 },
+    { model: LFM2_MODEL, prompt: [2, 20, 21], reply: [THINK, id("\n\n"), x(" \n"), THINK_END, id("Hello")], reasoning: "", tokens: 0 },
+    { model: LFM2_MODEL, prompt: [2, 20, 21], reply: [THINK, id("\n\n"), id("a"), THINK_END, id("Hello")], reasoning: "\n\na", tokens: 2 },
+    // LFM3: its template opened the thought.
+    { model: "LiquidAI/LFM3-1.7B-GGUF", prompt: [2, 20, THINK], reply: [id("\n\n"), x(" \n"), THINK_END, id("Hello")], reasoning: "", tokens: 0 },
+    { model: "LiquidAI/LFM3-1.7B-GGUF", prompt: [2, 20, THINK], reply: [id("\n\n"), id("a"), id("\n\n"), THINK_END, id("Hello")], reasoning: "a\n", tokens: 2 },
+    // Qwen3.5's generation prompt ends `<think>\n`.
+    { model: "LiquidAI/LFM3-1.7B-GGUF", prompt: [2, 20, THINK, id("\n\n")], reply: [x(" \n"), THINK_END, id("Hello")], reasoning: "", tokens: 0 }
+  ]
+  try {
+    for (const c of cases)
+      for (const budget of [undefined, 20])
+        for (const path of PATHS)
+          for (const speculative of [false, true]) {
+            const label = `${c.model} ${JSON.stringify(c.reply.map((t) => TEXT[t]))} budget ${budget}, ${path.label}, speculative ${speculative}`
+            const s = scripted([], { ranked: [...c.reply.map((t) => [t, id("b")]), [EOS]], prompt: [...c.prompt, ...c.reply, ...c.prompt], drafting: speculative })
+            await s.generate(request({ model: c.model, thinking: true, ...(budget !== undefined && { thinkingBudgetTokens: budget }), speculative, ...path.extra }))
+            assert.equal(s.messages.find((m) => m.type === "error"), undefined, label)
+            assert.equal(read(c.model === LFM2_MODEL ? "lfm2" : "lfm3", s.messages), c.reasoning, `${label}: reasoning`)
+            assert.equal(done(s.messages).stats.thinkingTokens ?? 0, c.tokens, `${label}: thinking tokens`)
+          }
+  } finally {
+    extra.forEach((_, i) => { delete TEXT[FREE + i] })
+  }
+})
+
+test("property: LFM2's tags written at any token splits (one token spanning two tags too), a thought of text, whitespace alone or nothing, thinking off or a budget, a thought begun in the prompt or not, message or none, the reply ended anywhere (mid-tag too) by its end, the output limit, a stop sequence or a cancel, on every sampling path, speculative or not: the thinking tokens counted are the tokens of the thought the reader streams, with the prompt's within the budget; reasoning holds no part of a tag but an unfinished close at its end; nothing forced lands in a tag or after the close; thinking off streams no reasoning", async () => {
   const random = seededUniforms(11)
   const FREE = 10 + words.length
-  const thoughts = ["ab", " c", "d.", "b c"]
+  // (Whitespace alone, or nothing, is no thought to the reader: none shown, none counted.)
+  const thoughts = ["ab", " c", "d.", "b c", "", " ", "\n", " \n "]
   const answers = ["Hello", " world", "{\"x\"}"]
   for (let run = 0; run < 240; run++) {
     let n = 0
@@ -1407,9 +1449,11 @@ test("property: LFM2's tags written at any token splits, thinking off or a budge
     // into pieces of 2 to 5 characters (a tag split anywhere, text before or after it in its tokens).
     const thought = Array.from({ length: 1 + Math.floor(r() * 2) }, () => pick(thoughts)).join("")
     const plan = `${continued ? "" : "<think>"}${thought}</think>${pick(answers)}`
+    // Sometimes a token spans the end of one tag and the start of the next, as LFM2's `></` does in `<think></think>`.
+    const spanning = plan.indexOf("></")
     const pieces: string[] = []
     for (let at = 0; at < plan.length;) {
-      const len = Math.min(plan.length - at, 2 + Math.floor(r() * 4))
+      const len = spanning >= 0 && at <= spanning && r() < 0.5 ? (at === spanning ? 3 : spanning - at) : Math.min(plan.length - at, 2 + Math.floor(r() * 4))
       pieces.push(plan.slice(at, at + len))
       at += len
     }
@@ -1465,6 +1509,8 @@ test("property: LFM2's tags written at any token splits, thinking off or a budge
       const span = opened ? [7, closeAt < 0 ? posted.length : closeAt] : [0, 0]
       const shown = posted.slice(span[0], span[1])
       if (opened) assert.equal(reasoning, shown.trim() ? shown : "", `${label}: the reader's thought`)
+      // (A thought of whitespace alone the reader drops: none of its tokens count.)
+      if (!shown.trim()) span[1] = span[0]
       // No part of a tag in the reasoning (the thoughts have no "<") but an unfinished close at its end, where the
       // reply ended in one; the message, where forced, ends the thought.
       let unfinished = 0
@@ -1476,7 +1522,7 @@ test("property: LFM2's tags written at any token splits, thinking off or a budge
       let inThought = 0
       for (const t of reply) {
         const to = from + (TEXT[t] ?? "").length
-        if (to > span[0] && from < span[1] && !forced(t)) inThought++
+        if (span[1] > span[0] && to > span[0] && from < span[1] && !forced(t)) inThought++
         from = to
       }
       assert.equal(stats.thinkingTokens, inThought, `${label}: thinking tokens`)
