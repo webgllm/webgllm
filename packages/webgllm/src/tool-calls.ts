@@ -630,22 +630,24 @@ export function createToolCallSplitter(o: { markers?: Array<string>; format?: To
 }
 
 /**
- * The chat for LFM3's template (`toolFormat` "lfm3", the VL builds too) with
- * thinking off: an assistant turn that only calls tools gets a space for its
- * text. With no text the template writes it `<think></think><tool_call>…`,
- * the way a reply with thinking off opens, and after a tool result LFM3 then
- * called a tool again instead of replying: DeckGen's Gen, after a description
- * change, called again 12 of 12 times, as in llama.cpp master. Written
+ * The chat for LFM3's template (`toolFormat` "lfm3", the VL builds too) when
+ * the reply won't think (thinking off, or a zero thinking budget): an
+ * assistant turn that only calls tools gets a space for its text. With no
+ * text the template writes it `<think></think><tool_call>…`, the way such a
+ * reply opens, and after a tool result LFM3 then called a tool again instead
+ * of replying: DeckGen's Gen, after a description change, called again 12 of
+ * 12 times, thinking off and at budget 0, as in llama.cpp master. Written
  * `<think></think> <tool_call>…`, it replied 12 of 12, and where a call was
  * the right step (adding a card it had just looked up) it still called 12 of
- * 12. With thinking on, LFM3 replied either way, so the chat is left as the
- * template writes it, as llama.cpp does.
+ * 12 with thinking off and 9 of 12 at budget 0. With thinking on and room to
+ * think, LFM3 replied either way, so the chat is left as the template writes
+ * it, as llama.cpp does.
  */
 export function withSpaceBeforeCalls<M extends { role: string; content: unknown; tool_calls?: ReadonlyArray<unknown> }>(
   chat: Array<M>,
   format: ToolFormat,
-  thinking: boolean | undefined
+  noThinking: boolean
 ): Array<M> {
-  if (format !== "lfm3" || thinking !== false) return chat
+  if (format !== "lfm3" || !noThinking) return chat
   return chat.map((m) => (m.role === "assistant" && m.tool_calls?.length && !m.content ? { ...m, content: " " } : m))
 }
