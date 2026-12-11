@@ -2,24 +2,46 @@
 
 import { DEFAULT_REPEAT_LAST_N, PenaltyWindow } from "./penalty-window.js"
 
-/** Sampling settings, from the model card unless the caller overrides them. */
+/** The sampling a reply is drawn with, every field resolved (see resolveSampling in model-sampling.ts). */
 export type Sampling = {
   temperature: number
   top_k: number
   repetition_penalty: number
-  /** Nucleus sampling: the likeliest tokens up to this probability. */
-  top_p?: number
+  /** Nucleus sampling: the likeliest tokens up to this probability; 1 disables it. */
+  top_p: number
   /** Minimum probability relative to the most likely token; zero disables it. */
-  min_p?: number
+  min_p: number
   /** Subtracted once from each token in the window (see repeat_last_n). */
-  presence_penalty?: number
+  presence_penalty: number
   /** Subtracted from each token in the window once for each time it's there, as llama.cpp's penalty_freq. */
-  frequency_penalty?: number
+  frequency_penalty: number
   /**
    * How many of the last tokens the penalties look at, prompt included
-   * (llama.cpp's repeat_last_n): 64 by default, 0 for none, -1 for all.
+   * (llama.cpp's repeat_last_n): 0 for none, -1 for all.
    */
-  repeat_last_n?: number
+  repeat_last_n: number
+}
+
+/**
+ * Some of a Sampling's fields: what a request sets, or a model's table
+ * (model-meta.ts), or a model's own config (model-sampling.ts). What none
+ * of them set is llama.cpp's default (LLAMA_SAMPLING).
+ */
+export type SamplingSettings = Partial<Sampling>
+
+/**
+ * llama.cpp's built-in defaults: common_params_sampling in common/common.h
+ * (llama.cpp master 62e9a6c), for the samplers webgllm has.
+ */
+export const LLAMA_SAMPLING: Readonly<Sampling> = {
+  temperature: 0.8,
+  top_k: 40,
+  top_p: 0.95,
+  min_p: 0.05,
+  repetition_penalty: 1,
+  presence_penalty: 0,
+  frequency_penalty: 0,
+  repeat_last_n: DEFAULT_REPEAT_LAST_N
 }
 
 /**
@@ -32,11 +54,11 @@ export function createSampler({
   temperature,
   top_k,
   repetition_penalty,
-  top_p = 1,
-  min_p = 0,
-  presence_penalty = 0,
-  frequency_penalty = 0,
-  repeat_last_n = DEFAULT_REPEAT_LAST_N
+  top_p,
+  min_p,
+  presence_penalty,
+  frequency_penalty,
+  repeat_last_n
 }: Sampling) {
   const window = new PenaltyWindow(repeat_last_n)
   return {
@@ -185,6 +207,37 @@ function descending(weights: Float32Array): Int32Array {
     ;[keys, nextKeys] = [nextKeys, keys]
   }
   return order.subarray(0, m)
+}
+
+/**
+ * The distribution of the token llama.cpp samples under a grammar
+ * (common/sampling.cpp, common_sampler_sample with grammar_first false):
+ * the sampler's chain draws from `unmasked`; a token the grammar allows is
+ * kept, and one it refuses is drawn again from the chain run on the
+ * grammar's tokens (`masked`, asked for only then). So each allowed token
+ * has its unmasked probability, plus the refused probability times its
+ * masked one. Drawing from this, or verifying a draft against it (verify),
+ * gives llama.cpp's tokens in distribution.
+ */
+export function grammarMixture(
+  unmasked: { ids: Int32Array; p: Float32Array },
+  masked: () => { ids: Int32Array; p: Float32Array },
+  allowed: (token: number) => boolean
+): { ids: Int32Array; p: Float32Array } {
+  let refused = 0
+  for (let j = 0; j < unmasked.ids.length; j++) if (unmasked.p[j]! > 0 && !allowed(unmasked.ids[j]!)) refused += unmasked.p[j]!
+  if (refused === 0) return unmasked
+  const mixed = new Map<number, number>()
+  for (let j = 0; j < unmasked.ids.length; j++) {
+    const id = unmasked.ids[j]!
+    if (unmasked.p[j]! > 0 && allowed(id)) mixed.set(id, unmasked.p[j]!)
+  }
+  const again = masked()
+  for (let j = 0; j < again.ids.length; j++) {
+    const id = again.ids[j]!
+    if (again.p[j]! > 0 && allowed(id)) mixed.set(id, (mixed.get(id) ?? 0) + refused * again.p[j]!)
+  }
+  return { ids: Int32Array.from(mixed.keys()), p: Float32Array.from(mixed.values()) }
 }
 
 /** A token drawn from a distribution (see `distribution`). */

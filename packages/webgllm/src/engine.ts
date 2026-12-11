@@ -8456,9 +8456,10 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
     chunks: number,
     penalty: number,
     guess = false,
-    presencePenalty = 0
-  ): Promise<{ ids: Int32Array; logits: Float32Array }> {
-    return (await this.pick(row, 1, chunks, penalty, [], guess, 0, presencePenalty))[0]
+    presencePenalty = 0,
+    unmaskedToo = false
+  ): Promise<{ ids: Int32Array; logits: Float32Array; unmasked?: { ids: Int32Array; logits: Float32Array } }> {
+    return (await this.pick(row, 1, chunks, penalty, [], guess, 0, presencePenalty, unmaskedToo))[0]
   }
 
   private greedyOut: Texture | null = null
@@ -8559,8 +8560,9 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
     seenRows: ReadonlyArray<SeenRow>,
     guess = false,
     penaltyRow0 = 0,
-    presencePenalty = 0
-  ): Promise<Array<{ ids: Int32Array; logits: Float32Array }>> {
+    presencePenalty = 0,
+    unmaskedToo = false
+  ): Promise<Array<{ ids: Int32Array; logits: Float32Array; unmasked?: { ids: Int32Array; logits: Float32Array } }>> {
     const c = this.config
     const b = this.buffers
     const head = await this.head(row0, rows, false)
@@ -8568,10 +8570,10 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
     const count = Math.min(chunks, MAX_CHUNKS, total)
     const fast = TUNING.fastPick > 0
     const native = this.nativePicks(seenRows, total)
-    const picking = {
+    const picking = (allowed: boolean) => ({
       uOutW: { int: OUT_WIDTH },
       uPenalty: penalty,
-      uAllowedEnabled: { int: this.allowedEnabled ? 1 : 0 },
+      uAllowedEnabled: { int: allowed && this.allowedEnabled ? 1 : 0 },
       uAllowedWidth: { int: this.allowedTokens?.width ?? 1 },
       uAllowedRows: { int: this.allowedRows },
       uAllowedStride: { int: this.allowedStride },
@@ -8581,97 +8583,127 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       uHeadStride: { int: head.stride },
       ...seenRowUniforms(seenRows),
       uPenaltyRow0: { int: penaltyRow0 }
-    }
-    this.gpu.run({
-      name: "pick",
-      program: native?.max ?? this.gpu.program(fast ? K.CHUNK_MAX_AT : K.CHUNK_MAX),
-      inputs: { uLogits: head.logits, uMask: b.mask, uAllowed: this.allowedTokens ?? b.mask },
-      uniforms: picking,
-      output: b.chunkMax,
-      rect: { x: 0, y: 0, width: total, height: rows }
     })
-    if (guess) {
-      // The last row's likeliest token as the next forward's input, from
-      // the chunk maxima: the forward waits on this, not on the gather.
+    // The candidates from the head's logits, with the allowed tokens' mask or without it, into b.candidates.
+    const select = (allowed: boolean, guessing: boolean) => {
+      const uniforms = picking(allowed)
       this.gpu.run({
         name: "pick",
-        program: native?.argmax ?? this.gpu.program(
-          fast ? K.withChunks(K.CHUNK_ARGMAX_AT, total) : K.CHUNK_ARGMAX
+        program: native?.max ?? this.gpu.program(fast ? K.CHUNK_MAX_AT : K.CHUNK_MAX),
+        inputs: { uLogits: head.logits, uMask: b.mask, uAllowed: this.allowedTokens ?? b.mask },
+        uniforms,
+        output: b.chunkMax,
+        rect: { x: 0, y: 0, width: total, height: rows }
+      })
+      if (guessing) {
+        // The last row's likeliest token as the next forward's input, from
+        // the chunk maxima: the forward waits on this, not on the gather.
+        this.gpu.run({
+          name: "pick",
+          program: native?.argmax ?? this.gpu.program(
+            fast ? K.withChunks(K.CHUNK_ARGMAX_AT, total) : K.CHUNK_ARGMAX
+          ),
+          inputs: { uMax: b.chunkMax, uLogits: head.logits, uMask: b.mask, uAllowed: this.allowedTokens ?? b.mask },
+          uniforms: {
+            ...uniforms,
+            uChunks: { int: total },
+            uRow: { int: rows - 1 }
+          },
+          output: b.ids,
+          rect: { x: 0, y: 0, width: 1, height: 1 }
+        })
+      }
+      this.gpu.run({
+        name: "pick",
+        program: this.gpu.program(
+          fast ? K.withChunks(K.CHUNK_RANK, total) : K.CHUNK_RANK
         ),
-        inputs: { uMax: b.chunkMax, uLogits: head.logits, uMask: b.mask, uAllowed: this.allowedTokens ?? b.mask },
-        uniforms: {
-          ...picking,
-          uChunks: { int: total },
-          uRow: { int: rows - 1 }
+        inputs: { uMax: b.chunkMax },
+        uniforms: { uChunks: { int: total } },
+        output: b.chunkRank,
+        rect: { x: 0, y: 0, width: total, height: rows }
+      })
+      this.gpu.run({
+        name: "pick",
+        program: this.gpu.program(
+          fast ? K.withChunks(K.CHUNK_BY_RANK, total) : K.CHUNK_BY_RANK
+        ),
+        inputs: { uRank: b.chunkRank },
+        uniforms: { uChunks: { int: total } },
+        output: b.chunkByRank,
+        rect: { x: 0, y: 0, width: count, height: rows }
+      })
+      this.gpu.run({
+        name: "pick",
+        program: this.gpu.program(K.CHUNK_GATHER),
+        inputs: {
+          uLogits: head.logits,
+          uMask: b.mask,
+          uAllowed: this.allowedTokens ?? b.mask,
+          uByRank: b.chunkByRank,
+          uIds: b.ids
         },
-        output: b.ids,
-        rect: { x: 0, y: 0, width: 1, height: 1 }
+        uniforms: { ...uniforms, uCount: { int: count } },
+        output: b.candidates,
+        rect: { x: 0, y: 0, width: CHUNK / 4 + 2, height: count * rows }
       })
     }
-    this.gpu.run({
-      name: "pick",
-      program: this.gpu.program(
-        fast ? K.withChunks(K.CHUNK_RANK, total) : K.CHUNK_RANK
-      ),
-      inputs: { uMax: b.chunkMax },
-      uniforms: { uChunks: { int: total } },
-      output: b.chunkRank,
-      rect: { x: 0, y: 0, width: total, height: rows }
-    })
-    this.gpu.run({
-      name: "pick",
-      program: this.gpu.program(
-        fast ? K.withChunks(K.CHUNK_BY_RANK, total) : K.CHUNK_BY_RANK
-      ),
-      inputs: { uRank: b.chunkRank },
-      uniforms: { uChunks: { int: total } },
-      output: b.chunkByRank,
-      rect: { x: 0, y: 0, width: count, height: rows }
-    })
-    this.gpu.run({
-      name: "pick",
-      program: this.gpu.program(K.CHUNK_GATHER),
-      inputs: {
-        uLogits: head.logits,
-        uMask: b.mask,
-        uAllowed: this.allowedTokens ?? b.mask,
-        uByRank: b.chunkByRank,
-        uIds: b.ids
-      },
-      uniforms: { ...picking, uCount: { int: count } },
-      output: b.candidates,
-      rect: { x: 0, y: 0, width: CHUNK / 4 + 2, height: count * rows }
-    })
     const texels = CHUNK / 4 + 2
     const rect = { x: 0, y: 0, width: texels, height: count * rows }
+    // With `unmaskedToo`, the candidates without the mask first, read back while the masked ones are picked:
+    // the sampler draws without the mask and takes the masked ones only for a token the mask refuses (see handler.ts).
+    const both = unmaskedToo && this.allowedEnabled
+    let unmaskedRead: PendingRead | undefined
+    if (both) {
+      select(false, false)
+      unmaskedRead = this.gpu.readStart(b.candidates, rect)
+    }
+    let pending: PendingRead | undefined
     let data: Float32Array
-    if (guess || TUNING.blockingReads <= 0) {
-      const pending = this.gpu.readStart(b.candidates, rect)
-      // Read it forward while the candidates go back to the CPU (see guess).
-      if (guess) await this.guessWhile(pending)
-      data = await pending()
-    } else {
-      // Nothing to overlap: a blocking read returns as soon as the GPU is
-      // done, where polling a fence adds milliseconds.
-      data = await this.gpu.readNow(b.candidates, rect)
+    let unmaskedData: Float32Array | undefined
+    // Both reads stay in scope: a masked selection that throws, or one read
+    // that fails, frees whichever is still outstanding (cancel is idempotent).
+    try {
+      select(true, guess)
+      if (guess || TUNING.blockingReads <= 0 || both) {
+        pending = this.gpu.readStart(b.candidates, rect)
+        // Read it forward while the candidates go back to the CPU (see guess).
+        if (guess) await this.guessWhile(pending)
+        unmaskedData = await unmaskedRead?.()
+        data = await pending()
+      } else {
+        // Nothing to overlap: a blocking read returns as soon as the GPU is
+        // done, where polling a fence adds milliseconds.
+        data = await this.gpu.readNow(b.candidates, rect)
+      }
+    } catch (error) {
+      unmaskedRead?.cancel()
+      pending?.cancel()
+      throw error
     }
     // The token the GPU guessed (and read forward), as it picked it.
     this.guessedToken = guess ? Math.round(data[(CHUNK / 4 + 1) * 4]) : -1
-    const out = []
-    for (let r = 0; r < rows; r++) {
-      const ids = new Int32Array(count * CHUNK)
-      const logits = new Float32Array(count * CHUNK)
-      for (let k = 0; k < count; k++) {
-        const at = (r * count + k) * texels
-        const chunk = Math.round(data[(at + CHUNK / 4) * 4])
-        for (let i = 0; i < CHUNK; i++) {
-          ids[k * CHUNK + i] = chunk * CHUNK + i
-          logits[k * CHUNK + i] = data[at * 4 + i]
+    const rowsOf = (from: Float32Array) => {
+      const out = []
+      for (let r = 0; r < rows; r++) {
+        const ids = new Int32Array(count * CHUNK)
+        const logits = new Float32Array(count * CHUNK)
+        for (let k = 0; k < count; k++) {
+          const at = (r * count + k) * texels
+          const chunk = Math.round(from[(at + CHUNK / 4) * 4])
+          for (let i = 0; i < CHUNK; i++) {
+            ids[k * CHUNK + i] = chunk * CHUNK + i
+            logits[k * CHUNK + i] = from[at * 4 + i]
+          }
         }
+        out.push({ ids, logits })
       }
-      out.push({ ids, logits })
+      return out
     }
-    return out
+    const masked = rowsOf(data)
+    if (!unmaskedData) return masked
+    const unmasked = rowsOf(unmaskedData)
+    return masked.map((m, r) => ({ ...m, unmasked: unmasked[r] }))
   }
 
   /**

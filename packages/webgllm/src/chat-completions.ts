@@ -27,7 +27,7 @@ import type {
 } from "./openai.js"
 import type { FinishReason as WorkerFinishReason, RunTimings, TokenLogprob, ToolChoice, WorkerRequest } from "./protocol.js"
 import { createThinkingSplitter } from "./reply.js"
-import type { Sampling } from "./sampler.js"
+import type { SamplingSettings } from "./sampler.js"
 import type { ChatContentPart, ChatMessage, ChatTool } from "./tokenizer.js"
 import { createToolCallStreamer } from "./tool-call-stream.js"
 import { createToolCallSplitter, parseToolCalls } from "./tool-calls.js"
@@ -58,8 +58,6 @@ export type CompletionPlan = {
 
 const unsupported = (message: string) => new WebGLLMError("unsupported-parameter", message)
 
-const REASONING_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh"])
-
 /** A number field: unset (undefined or null), or a finite number in range. */
 function numberField(
   body: Record<string, unknown>,
@@ -82,15 +80,21 @@ function numberField(
 }
 
 /**
- * A user message's content as the chat template takes it: its text, or,
- * with images, text and image parts. Images only where the model reads
- * them (`images`); audio is refused.
+ * A user message's content as the chat template takes it: its text, or its
+ * parts (text, and images where the model reads them: `images`); audio is
+ * refused. With images, the text is joined as llama.cpp joins a message
+ * with media into one string (common_chat_msg::to_json_oaicompat,
+ * common/chat.cpp): each text part after "\n", except next to an image; the
+ * images stay parts, where the template writes their placeholders (the
+ * tokens llama.cpp's mtmd writes at its media marker).
  */
 export function userContent(content: ChatCompletionUserContent | null | undefined, images: boolean): ChatMessage["content"] {
   if (!Array.isArray(content) || !content.some((part) => (part as { type?: unknown })?.type === "image_url"))
-    return contentText(content as ChatCompletionContent | null | undefined)
+    return contentOf(content as ChatCompletionContent | null | undefined)
   if (!images) throw unsupported("This model doesn't read images: pick one whose models.list() entry has supports.images.")
   const parts: Array<ChatContentPart> = []
+  let written = false
+  let afterImage = false
   for (const part of content as Array<{ type?: unknown; text?: unknown; image_url?: { url?: unknown; detail?: unknown } }>) {
     if (part?.type === "image_url") {
       const url = part.image_url?.url
@@ -100,46 +104,51 @@ export function userContent(content: ChatCompletionUserContent | null | undefine
       if (detail !== undefined && detail !== "auto" && detail !== "low" && detail !== "high")
         throw new TypeError('image_url.detail must be "auto", "low" or "high".')
       parts.push({ type: "image", image: url, ...(detail && detail !== "auto" && { detail }) })
+      written = true
+      afterImage = true
     } else if (part?.type === "text" && typeof part.text === "string") {
+      const text: string = (written && !afterImage ? "\n" : "") + part.text
       const last = parts[parts.length - 1]
-      if (last?.type === "text") last.text += part.text
-      else parts.push({ type: "text", text: part.text })
+      if (last?.type === "text") last.text += text
+      else parts.push({ type: "text", text })
+      written ||= text !== ""
+      afterImage = false
     } else throw unsupported(`Content parts of type "${String(part?.type)}" aren't supported: text and image_url are.`)
   }
   return parts
 }
 
-/** A message's text: a string, or its text parts joined. Images and audio are refused. */
-export function contentText(content: ChatCompletionContent | null | undefined): string {
+/**
+ * A message's content as llama.cpp reads it (common_chat_msgs_parse_oaicompat,
+ * common/chat.cpp): a string, or its text parts kept as parts; the template
+ * gets them as parts, or joined with "\n" if it takes only strings (see the
+ * tokenizer). Other parts, `refusal` too, are refused, as llama-server
+ * refuses them.
+ */
+export function contentOf(content: ChatCompletionContent | null | undefined): ChatMessage["content"] {
   if (content === undefined || content === null) return ""
   if (typeof content === "string") return content
   if (!Array.isArray(content)) throw new TypeError("A message's content must be a string or an array of parts.")
-  let text = ""
-  for (const part of content as Array<{ type?: unknown; text?: unknown; refusal?: unknown }>) {
-    if (part?.type === "text" && typeof part.text === "string") text += part.text
-    else if (part?.type === "refusal" && typeof part.refusal === "string") text += part.refusal
-    else throw unsupported(`Content parts of type "${String(part?.type)}" aren't supported: the models read text only.`)
-  }
-  return text
+  return (content as Array<{ type?: unknown; text?: unknown }>).map((part) => {
+    if (part?.type === "text" && typeof part.text === "string") return { type: "text", text: part.text }
+    throw unsupported(`Content parts of type "${String(part?.type)}" aren't supported: the models read text only.`)
+  })
 }
 
 /**
- * A past call's arguments as the template takes them: the JSON parsed (an
- * object, as llama.cpp parses them for templates that read objects). Text
- * that isn't JSON, such as a call cut off at the token limit, is `{}`:
- * llama.cpp refuses the request, and the templates fail on a string.
+ * A past call's arguments as llama.cpp keeps them
+ * (common_chat_msgs_parse_oaicompat): text as given, a value as its JSON.
+ * The template gets them parsed where it reads objects (see the tokenizer),
+ * and arguments that aren't JSON are an error there, as in llama.cpp.
  */
-function parseArguments(json: string): Record<string, unknown> {
-  try {
-    const args = JSON.parse(json) as unknown
-    return args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : {}
-  } catch {
-    return {}
-  }
+function argumentsText(args: unknown): string {
+  if (typeof args === "string") return args
+  if (args === undefined) throw new TypeError("A tool call's function.arguments is required.")
+  return JSON.stringify(args)
 }
 
 /** An assistant turn with tool calls, as `tool_calls`: the template writes them in its own format. */
-function assistantToolTurn(content: string, calls: Array<ParsedToolCall & { id: string }>): ChatMessage {
+function assistantToolTurn(content: ChatMessage["content"], calls: Array<{ id: string; name: string; args: string | Record<string, unknown> }>): ChatMessage {
   return {
     role: "assistant",
     content,
@@ -149,11 +158,11 @@ function assistantToolTurn(content: string, calls: Array<ParsedToolCall & { id: 
 
 /**
  * OpenAI messages as chat-template messages, as llama.cpp passes them to a
- * chat template: each message as given, its thinking as `reasoning_content`
- * and its tool calls as `tool_calls`, so the template decides what of them
- * it writes. One change: system and developer messages join into one
- * leading system message, since Qwen3.5's template refuses a system message
- * anywhere else.
+ * chat template: each message as given and where it is, developer as
+ * system (common/chat.cpp's map_developer_role_to_system), its thinking as
+ * `reasoning_content` and its tool calls as `tool_calls`, so the template
+ * decides what of them it writes. (A template without a system role gets
+ * the first system message merged into the next: see the tokenizer.)
  */
 export function toChatMessages(
   messages: Array<ChatCompletionMessageParam>,
@@ -161,38 +170,35 @@ export function toChatMessages(
   images = false
 ): Array<ChatMessage> {
   if (!Array.isArray(messages) || messages.length === 0) throw new TypeError("messages must be a non-empty array.")
-  const system: Array<string> = []
   const chat: Array<ChatMessage> = []
   for (const m of messages) {
+    // As llama-server requires (oaicompat_chat_params_parse): content on every message, content or tool_calls on an assistant's.
+    if (m && typeof m === "object" && !("content" in m) && (m.role !== "assistant" || !("tool_calls" in m))) {
+      throw new TypeError(m.role === "assistant" ? "Assistant message must contain either 'content' or 'tool_calls'!" : "All non-assistant messages must contain 'content'")
+    }
+    // A name on any message goes to the template, as llama.cpp passes it.
+    const name = (m as { name?: unknown } | undefined)?.name
+    const named = typeof name === "string" && name ? { name } : {}
     switch (m?.role) {
       case "system":
-      case "developer": {
-        const text = contentText(m.content)
-        if (text) system.push(text)
+      case "developer":
+        chat.push({ role: "system", content: contentOf(m.content), ...named })
         break
-      }
       case "user":
-        chat.push({ role: "user", content: userContent(m.content, images) })
+        chat.push({ role: "user", content: userContent(m.content, images), ...named })
         break
-      case "tool": {
-        const name = (m as { name?: unknown }).name
-        chat.push({
-          role: "tool",
-          content: contentText(m.content),
-          ...(m.tool_call_id && { tool_call_id: m.tool_call_id }),
-          ...(typeof name === "string" && name && { name })
-        })
+      case "tool":
+        chat.push({ role: "tool", content: contentOf(m.content), ...(m.tool_call_id && { tool_call_id: m.tool_call_id }), ...named })
         break
-      }
       case "assistant": {
-        const text = contentText(m.content)
+        const text = contentOf(m.content)
         const calls = (m.tool_calls ?? []).map((call) => {
           if (call?.type !== "function" || typeof call.function?.name !== "string") {
             throw unsupported("Assistant tool calls must be function calls.")
           }
-          return { id: call.id, name: call.function.name, args: parseArguments(call.function.arguments) }
+          return { id: call.id, name: call.function.name, args: argumentsText(call.function.arguments) }
         })
-        const turn: ChatMessage = calls.length ? assistantToolTurn(text, calls) : { role: "assistant", content: text }
+        const turn: ChatMessage = { ...(calls.length ? assistantToolTurn(text, calls) : { role: "assistant", content: text }), ...named }
         chat.push(m.reasoning_content ? { ...turn, reasoning_content: m.reasoning_content } : turn)
         break
       }
@@ -200,7 +206,19 @@ export function toChatMessages(
         throw unsupported(`Messages with role "${String((m as { role?: unknown })?.role)}" aren't supported.`)
     }
   }
-  return system.length ? [{ role: "system", content: system.join("\n\n") }, ...chat] : chat
+  return chat
+}
+
+/**
+ * llama.cpp's continue_final_message (common_chat_continuation_parse,
+ * common/chat.cpp): true (by the message: its thinking left open where it
+ * has no content), "content" or "reasoning_content"; false or null for none.
+ */
+function continuationOf(value: unknown): true | "content" | "reasoning" | undefined {
+  if (value === undefined || value === null || value === false) return undefined
+  if (value === true || value === "content") return value
+  if (value === "reasoning_content") return "reasoning"
+  throw new TypeError('Invalid continue_final_message: expected a boolean, "content" or "reasoning_content"')
 }
 
 function toTools(tools: Array<ChatCompletionTool>): Array<ChatTool> {
@@ -229,90 +247,91 @@ function toToolChoice(choice: unknown, tools: Array<ChatTool>): ToolChoice {
     if (!tools.some((t) => t.function.name === name)) throw new TypeError(`tool_choice names "${name}", which isn't in tools.`)
     return { name }
   }
+  // OpenAI's allowed_tools, as llama.cpp master reads it (common/chat.cpp common_chat_tool_choice_parse_oaicompat).
+  const allowed = choice as { type?: unknown; allowed_tools?: { mode?: unknown; tools?: unknown } }
+  if (allowed?.type === "allowed_tools") {
+    const { mode, tools: list } = allowed.allowed_tools ?? {}
+    if ((mode !== "auto" && mode !== "required") || !Array.isArray(list)) throw new TypeError("allowed_tools requires mode auto or required and a tools array.")
+    const names = list.map((t: { type?: unknown; function?: { name?: unknown } }) => {
+      if (t?.type !== "function" || typeof t.function?.name !== "string") throw new TypeError("allowed_tools entries must have type function and a name.")
+      return t.function.name
+    })
+    for (const name of names) {
+      if (tools.filter((t) => t.function.name === name).length !== 1) throw new TypeError(`tool_choice function name must match exactly one supplied tool: ${name}`)
+    }
+    if (!names.length) {
+      if (mode === "required") throw new TypeError("Required allowed_tools must contain at least one function.")
+      return "none"
+    }
+    return { mode, names }
+  }
   throw unsupported(`tool_choice ${JSON.stringify(choice)} isn't supported.`)
 }
 
 /**
- * The reasoning effort and thinking budget: OpenRouter's `reasoning: {
- * effort, max_tokens }` or OpenAI's `reasoning_effort`, and llama.cpp's
- * `reasoning_budget_tokens` (or `thinking_budget_tokens`; -1 for none).
- * OpenRouter's budget without an effort turns thinking on; llama.cpp's is
- * a budget only, as there. `given` is the effort as the request wrote it.
+ * llama.cpp's thinking budget: `reasoning_budget_tokens`, else
+ * `thinking_budget_tokens` (-1 for none), as llama-server reads them
+ * (oaicompat_chat_params_parse, tools/server/server-common.cpp).
  */
-function reasoningOf(body: Record<string, unknown>): { effort: unknown; given: unknown; budget: number | undefined } {
-  const llamaBudget =
+function budgetOf(body: Record<string, unknown>): number | undefined {
+  const budget =
     numberField(body, "reasoning_budget_tokens", { min: -1, integer: true }) ??
     numberField(body, "thinking_budget_tokens", { min: -1, integer: true })
-  const llama = llamaBudget === -1 ? undefined : llamaBudget
-  const reasoning = body.reasoning
-  if (reasoning === undefined || reasoning === null) return { effort: body.reasoning_effort, given: body.reasoning_effort, budget: llama }
-  if (typeof reasoning !== "object" || Array.isArray(reasoning)) throw new TypeError("reasoning must be an object.")
-  const fields = reasoning as Record<string, unknown>
-  const other = Object.keys(fields).find((key) => key !== "effort" && key !== "max_tokens")
-  if (other !== undefined) throw unsupported(`reasoning.${other} isn't supported.`)
-  const own = fields.effort ?? undefined
-  const openai = body.reasoning_effort ?? undefined
-  if (own !== undefined && openai !== undefined && own !== openai) {
-    throw new TypeError("reasoning.effort and reasoning_effort disagree.")
-  }
-  const budget = numberField({ "reasoning.max_tokens": fields.max_tokens }, "reasoning.max_tokens", { min: 0, integer: true })
-  if (budget !== undefined && llama !== undefined && budget !== llama) {
-    throw new TypeError("reasoning.max_tokens and reasoning_budget_tokens disagree.")
-  }
-  const given = own ?? openai
-  return { effort: given ?? (budget !== undefined ? "high" : undefined), given, budget: budget ?? llama }
+  return budget === -1 ? undefined : budget
 }
 
 /**
- * llama.cpp's `chat_template_kwargs`: more chat template variables, and
- * its `enable_thinking` (a boolean) for thinking.
+ * OpenAI's `reasoning_effort`, as llama-server reads it: any string. "none"
+ * or "off" turns thinking off; the rest only go to the template (see the
+ * tokenizer's reasoningEffort).
+ */
+function effortOf(body: Record<string, unknown>): string | undefined {
+  const effort = body.reasoning_effort
+  if (effort === undefined || effort === null) return undefined
+  if (typeof effort !== "string") throw new TypeError("reasoning_effort must be a string.")
+  return effort
+}
+
+/**
+ * llama.cpp's `chat_template_kwargs`: more chat template variables, all of
+ * them going to the template, and its `enable_thinking` (a boolean) for
+ * thinking.
  */
 function templateKwargsOf(body: Record<string, unknown>): { variables: Record<string, unknown>; enableThinking: boolean | undefined } {
   const kwargs = body.chat_template_kwargs
   if (kwargs === undefined || kwargs === null) return { variables: {}, enableThinking: undefined }
   if (typeof kwargs !== "object" || Array.isArray(kwargs)) throw new TypeError("chat_template_kwargs must be an object.")
-  const { enable_thinking, ...variables } = kwargs as Record<string, unknown>
-  if (enable_thinking !== undefined && enable_thinking !== null && typeof enable_thinking !== "boolean") {
+  const variables = kwargs as Record<string, unknown>
+  const enable = variables.enable_thinking
+  if (enable !== undefined && enable !== null && typeof enable !== "boolean") {
     throw new TypeError("chat_template_kwargs.enable_thinking must be a boolean.")
   }
-  return { variables, enableThinking: enable_thinking ?? undefined }
+  return { variables, enableThinking: enable ?? undefined }
 }
 
 /**
- * The template's `enable_thinking` for the reasoning effort: "none" turns
- * thinking off where the model can switch it off (a model that always
- * thinks ignores it: OpenAI treats effort as a hint), any other level turns
- * it on where the model thinks at all; unset leaves the template's default.
+ * The sampling the request sets, over the model's table (its thinking
+ * table when thinking is on): what neither sets, the worker takes from the
+ * model's own config and llama.cpp's defaults (see model-sampling.ts).
  */
-function thinkingFor(effort: unknown, meta: WebGlModelMeta): boolean | undefined {
-  if (effort === undefined || effort === null) return undefined
-  if (typeof effort !== "string" || !REASONING_EFFORTS.has(effort)) {
-    throw new TypeError(`The reasoning effort must be one of ${[...REASONING_EFFORTS].join(", ")}.`)
+function samplingFor(body: Record<string, unknown>, meta: WebGlModelMeta, thinking: boolean | undefined): SamplingSettings {
+  const table = (thinking ? (meta.thinkingSampling ?? meta.sampling) : meta.sampling) ?? {}
+  const requested: SamplingSettings = {
+    temperature: numberField(body, "temperature", { min: 0, max: 2 }),
+    top_k: numberField(body, "top_k", { min: 0, integer: true }),
+    top_p: numberField(body, "top_p", { min: 0, max: 1 }),
+    min_p: numberField(body, "min_p", { min: 0, max: 1 }),
+    repetition_penalty: numberField(body, "repetition_penalty", { positive: true }),
+    presence_penalty: numberField(body, "presence_penalty", { min: -2, max: 2 }),
+    frequency_penalty: numberField(body, "frequency_penalty", { min: -2, max: 2 }),
+    // llama.cpp's name: how many of the last tokens the penalties look at (-1 for all).
+    repeat_last_n: numberField(body, "repeat_last_n", { min: -1, integer: true })
   }
-  if (!meta.reasoning) return undefined
-  if (effort === "none") return meta.reasoning.levels.off ? false : undefined
-  return true
-}
-
-/** Unset fields from the model card (its thinking sampling when thinking is on). */
-function samplingFor(body: Record<string, unknown>, meta: WebGlModelMeta, thinking: boolean | undefined): Sampling {
-  const base = thinking ? (meta.thinkingSampling ?? meta.sampling) : meta.sampling
-  const top_p = numberField(body, "top_p", { min: 0, max: 1 }) ?? base.top_p
-  const min_p = numberField(body, "min_p", { min: 0, max: 1 }) ?? base.min_p
-  const presence_penalty = numberField(body, "presence_penalty", { min: -2, max: 2 }) ?? base.presence_penalty
-  const frequency_penalty = numberField(body, "frequency_penalty", { min: -2, max: 2 })
-  // llama.cpp's name: how many of the last tokens the penalties look at (64 by default, -1 for all).
-  const repeat_last_n = numberField(body, "repeat_last_n", { min: -1, integer: true })
-  return {
-    temperature: numberField(body, "temperature", { min: 0, max: 2 }) ?? base.temperature,
-    top_k: numberField(body, "top_k", { min: 0, integer: true }) ?? base.top_k,
-    repetition_penalty: numberField(body, "repetition_penalty", { positive: true }) ?? base.repetition_penalty,
-    ...(top_p !== undefined && { top_p }),
-    ...(min_p !== undefined && { min_p }),
-    ...(presence_penalty !== undefined && { presence_penalty }),
-    ...(frequency_penalty !== undefined && frequency_penalty !== 0 && { frequency_penalty }),
-    ...(repeat_last_n !== undefined && { repeat_last_n })
+  const sampling: SamplingSettings = { ...table }
+  for (const [field, value] of Object.entries(requested) as Array<[keyof SamplingSettings, number | undefined]>) {
+    if (value !== undefined) sampling[field] = value
   }
+  return sampling
 }
 
 function outputSchemaFor(format: unknown): object | undefined {
@@ -371,10 +390,24 @@ export function planCompletion(params: ChatCompletionCreateParams): CompletionPl
 
   const chat = toChatMessages(body.messages as Array<ChatCompletionMessageParam>, meta.supports.input.includes("image"))
 
-  // A last assistant message is continued, as llama.cpp does: one, without tool calls.
-  if (chat.at(-1)?.role === "assistant") {
+  // The last message continued, as llama-server decides it (oaicompat_chat_params_parse,
+  // tools/server/server-common.cpp): as continue_final_message asks, or a last assistant
+  // message (prefill_assistant, on by default there), which turns the generation prompt off.
+  if (body.add_generation_prompt !== undefined && body.add_generation_prompt !== null && typeof body.add_generation_prompt !== "boolean") {
+    throw new TypeError("add_generation_prompt must be a boolean.")
+  }
+  let addGenerationPrompt = body.add_generation_prompt ?? true
+  let continueFinalMessage = continuationOf(body.continue_final_message)
+  if (continueFinalMessage === undefined && chat.at(-1)?.role === "assistant") {
     if (chat.at(-2)?.role === "assistant") throw new TypeError("Cannot have 2 or more assistant messages at the end of the list.")
-    if (chat.at(-1)?.tool_calls?.length) throw new TypeError("Cannot continue an assistant message that contains tool calls.")
+    continueFinalMessage = true
+    addGenerationPrompt = false
+  }
+  if (continueFinalMessage !== undefined && addGenerationPrompt) {
+    throw new TypeError("Cannot set both add_generation_prompt and continue_final_message to true.")
+  }
+  if (continueFinalMessage !== undefined && chat.at(-1)?.role === "assistant" && chat.at(-1)?.tool_calls?.length) {
+    throw new TypeError("Cannot continue an assistant message that contains tool calls.")
   }
   if (body.tools !== undefined && body.tools !== null && !Array.isArray(body.tools)) throw new TypeError("tools must be an array.")
   const offered = toTools((body.tools as Array<ChatCompletionTool> | null | undefined) ?? [])
@@ -383,18 +416,19 @@ export function planCompletion(params: ChatCompletionCreateParams): CompletionPl
   // "none" keeps the tools in the prompt, as llama.cpp does: only no call is constrained or read.
   const tools = offered
 
-  const { effort, given, budget } = reasoningOf(body)
+  const effort = effortOf(body)
+  const budgetTokens = budgetOf(body)
   const kwargs = templateKwargsOf(body)
-  // As llama.cpp reads them: the kwargs' enable_thinking, which effort "none" overrides.
-  const thinking = effort === "none" ? thinkingFor(effort, meta) : (kwargs.enableThinking ?? thinkingFor(effort, meta))
-  // The effort goes to the template too, under both names llama.cpp gives it ("none" doesn't).
-  const templateVariables = {
-    ...kwargs.variables,
-    ...(typeof given === "string" && given !== "none" && { reasoning_effort: given, reasoning_strength: given })
-  }
-  if (budget !== undefined && thinking !== false && !meta.reasoning?.budget) {
-    throw unsupported(`${model} doesn't take a thinking budget.`)
-  }
+  // As llama-server sets enable_thinking: the kwargs' (llama.cpp's
+  // --reasoning default aside), which effort "none" or "off" turns off,
+  // whatever the model. Unset, the template's default: whether its handler
+  // supports thinking (see the tokenizer), which for webgllm's models is
+  // whether the model thinks; the sampling table follows that value.
+  const thinking = effort === "none" || effort === "off" ? false : kwargs.enableThinking
+  const thinks = thinking ?? meta.reasoning !== undefined
+  const templateVariables = kwargs.variables
+  // A budget for a model that doesn't think is skipped, as llama.cpp skips it for a template without thinking tags.
+  const budget = meta.reasoning ? budgetTokens : undefined
 
   const maxTokens =
     numberField(body, "max_completion_tokens", { min: 0, integer: true }) ??
@@ -407,7 +441,8 @@ export function planCompletion(params: ChatCompletionCreateParams): CompletionPl
   const stops = (stop ?? []).filter(Boolean) as Array<string>
   const outputSchema = outputSchemaFor(body.response_format)
   // A required or named call and a JSON answer can't both be the reply: refused, not one quietly dropped.
-  if (outputSchema && tools.length && toolChoice !== "auto" && toolChoice !== "none") {
+  const optional = toolChoice === "auto" || toolChoice === "none" || (typeof toolChoice === "object" && "mode" in toolChoice && toolChoice.mode === "auto")
+  if (outputSchema && tools.length && !optional) {
     throw new TypeError("response_format can't be combined with a required or named tool_choice: the reply is either the call or the JSON.")
   }
   if (body.cache_prompt !== undefined && body.cache_prompt !== null && typeof body.cache_prompt !== "boolean") {
@@ -420,11 +455,15 @@ export function planCompletion(params: ChatCompletionCreateParams): CompletionPl
   const generate: GenerateFields = {
     chat,
     tools,
-    sampling: samplingFor(body, meta, thinking),
+    sampling: samplingFor(body, meta, thinks),
     ...(thinking !== undefined && { thinking }),
     ...(Object.keys(templateVariables).length && { templateVariables }),
-    // Thinking switched off ignores a budget.
-    ...(budget !== undefined && thinking !== false && { thinkingBudgetTokens: budget }),
+    ...(effort !== undefined && { reasoningEffort: effort }),
+    ...(continueFinalMessage !== undefined && { continueFinalMessage }),
+    ...(!addGenerationPrompt && continueFinalMessage === undefined && { addGenerationPrompt: false }),
+    // A budget applies with thinking switched off too, where the model takes one: a thought the
+    // model opens itself is held to it (llama.cpp passes it whenever the template has think tags).
+    ...(budget !== undefined && (thinking !== false || meta.reasoning?.budget) && { thinkingBudgetTokens: budget }),
     ...(outputSchema && { outputSchema }),
     ...(maxTokens !== undefined && { maxTokens }),
     ...(stops.length && { stop: stops }),
@@ -488,32 +527,34 @@ export function createReplyReader(options: {
   streamToolCalls?: boolean
   newId?: () => string
 }) {
-  const thinking = createThinkingSplitter()
-  const tools = options.parseTools ? createToolCallSplitter() : null
+  // Thinking and answer as llama.cpp reads them in the model's format (see createThinkingSplitter).
+  const thinking = createThinkingSplitter(options.format ? { format: options.format } : {})
+  const tools = options.parseTools ? createToolCallSplitter(options.format ? { format: options.format } : {}) : null
   const newId = options.newId ?? (() => randomId("call_"))
   const streamer = tools && options.streamToolCalls
-    ? createToolCallStreamer({ tools: options.tools ?? [], parallel: options.parallelToolCalls !== false, newId })
+    ? createToolCallStreamer({ tools: options.tools ?? [], parallel: options.parallelToolCalls !== false, newId, tokenTags: (options.format ?? "lfm3") !== "lfm2" })
     : null
 
   const read = (pieces: ReturnType<typeof thinking.push>, out: Array<StreamDelta>) => {
     for (const piece of pieces) {
       if (piece.kind === "thinking") out.push({ reasoning_content: piece.text })
       else {
-        const text = tools ? tools.push(piece.text) : piece.text
+        const text = tools ? tools.push(piece.text, piece.tags) : piece.text
         if (text) out.push({ content: text })
-        if (streamer && tools?.added) for (const call of streamer.push(tools.added)) out.push({ tool_call: call })
+        if (streamer && tools?.added) for (const call of streamer.push(tools.added, tools.addedTags)) out.push({ tool_call: call })
       }
     }
     return out
   }
 
   return {
-    push(text: string): Array<StreamDelta> {
-      return read(thinking.push(text), [])
+    /** `tags`: where in `text` a special token's text starts (the XML format's tags are those alone, see createThinkingSplitter). */
+    push(text: string, tags?: ReadonlyArray<number>): Array<StreamDelta> {
+      return read(thinking.push(text, tags), [])
     },
     /**
      * The rest of the reply and its tool calls as parsed, not yet checked
-     * (see settleToolCalls). `malformed` is tool-call markup no call parsed from.
+     * (see settleToolCalls). `malformed` is tool-call markup no call parsed from, or one llama.cpp master rejects.
      */
     finish(end: GenerationEnd): {
       deltas: Array<ReplyDelta>
@@ -529,10 +570,12 @@ export function createReplyReader(options: {
       // finishReasonOf), and nothing in the reply is repaired (see planRepairs).
       const cut = end.finishReason === "length"
       if (tools) {
-        const { text, markup } = tools.flush()
+        const { text, markup, isTag } = tools.flush()
         if (text) deltas.push({ content: text })
-        calls = markup ? parseToolCalls(markup, cut, options.tools) : []
-        if (markup && calls.length === 0 && !cut) malformed = markup
+        const parsed = markup ? parseToolCalls(markup, cut, options.tools, isTag, options.parallelToolCalls !== false) : null
+        calls = parsed?.calls ?? []
+        // Markup no call parsed from, or that llama.cpp master's parser rejects (cut off or not): its text.
+        if (markup && ((calls.length === 0 && !cut) || parsed?.rejected)) malformed = markup
       }
       return { deltas, calls, ...(malformed !== undefined && { malformed }), finishReason: end.finishReason }
     },
@@ -628,24 +671,50 @@ export type ToolRepair =
 const EMPTY_ARGUMENTS = { type: "object", properties: {}, additionalProperties: false }
 
 /**
+ * The tools a request's calls may name: all of them, or those its named
+ * choice or allowed_tools lists (the rest stay in the prompt only).
+ */
+export function callableTools(tools: ReadonlyArray<ChatTool>, choice: ToolChoice | undefined): ReadonlyArray<ChatTool> {
+  if (typeof choice !== "object") return tools
+  const names = "name" in choice ? [choice.name] : choice.names
+  return tools.filter((t) => names.includes(t.function.name))
+}
+
+/**
+ * A repair's choice of a call to any of the callable tools, held to them as
+ * the request was: a named choice or allowed_tools stays a list of names
+ * even when it lists every offered tool, since "any" lets LFM2 call a name
+ * that isn't offered (as llama.cpp's grammar does).
+ */
+function anyOf(callable: ReadonlyArray<ChatTool>, choice: ToolChoice | undefined): ToolChoice {
+  if (typeof choice !== "object") return "any"
+  const names = callable.map((t) => t.function.name)
+  return names.length === 1 ? { name: names[0]! } : { mode: "required", names }
+}
+
+/**
  * Which of an automatic reply's tool calls need generating again: a call
- * to a tool that wasn't offered (any offered tool will do), arguments that
- * fail their tool's schema (that tool), or call markup that didn't parse
- * as any call (any tool). A schema the validator can't check passes.
+ * to a tool the request doesn't let it call (any callable tool will do),
+ * arguments that fail their tool's schema (that tool), or call markup
+ * that didn't parse as any call (any callable tool). `choice` is the
+ * request's tool_choice: a named tool or allowed_tools keeps repairs to
+ * those. A schema the validator can't check passes.
  */
 export async function planRepairs(
   calls: ReadonlyArray<ParsedToolCall>,
   malformed: string | undefined,
   tools: ReadonlyArray<ChatTool>,
-  finishReason?: WorkerFinishReason
+  finishReason?: WorkerFinishReason,
+  choice?: ToolChoice
 ): Promise<Array<ToolRepair>> {
   const repairs: Array<ToolRepair> = []
   // A reply cut off by its token limit is sent as written (see finishReasonOf): nothing in it is repaired.
   if (finishReason === "length") return repairs
+  const callable = callableTools(tools, choice)
   for (const [index, call] of calls.entries()) {
-    const tool = tools.find((t) => t.function.name === call.name)
+    const tool = callable.find((t) => t.function.name === call.name)
     if (!tool) {
-      repairs.push({ index, problem: "unknown-tool", choice: "any", draft: call })
+      repairs.push({ index, problem: "unknown-tool", choice: anyOf(callable, choice), draft: call })
       continue
     }
     let valid = true
@@ -656,8 +725,8 @@ export async function planRepairs(
     }
     if (!valid) repairs.push({ index, problem: "invalid-arguments", choice: { name: call.name }, draft: call })
   }
-  if (malformed !== undefined && calls.length === 0 && tools.length > 0) {
-    repairs.push({ index: 0, problem: "malformed", choice: "any", markup: malformed })
+  if (malformed !== undefined && calls.length === 0 && callable.length > 0) {
+    repairs.push({ index: 0, problem: "malformed", choice: anyOf(callable, choice), markup: malformed })
   }
   return repairs
 }
@@ -667,14 +736,16 @@ export async function planRepairs(
  * a note on what was wrong, and a call required, held to the tools as it's
  * written (see tool-call-grammar.ts). The draft keeps what the model got
  * right (calling from the bare prompt loses it), and appending keeps the
- * prompt's cache. Stop strings don't
- * apply to a call, and thinking closes at once where the model takes a
- * budget: it already thought in the reply being repaired.
+ * prompt's cache. The caller's stop strings
+ * apply, as to any reply (llama.cpp's server applies them to all text), and
+ * thinking closes at once where the model takes a budget: it already
+ * thought in the reply being repaired.
  */
 export function repairRequest(plan: CompletionPlan, repair: ToolRepair): GenerateFields {
-  const { stop: _stop, thinkingBudgetTokens: _budget, ...rest } = plan.generate
+  const { thinkingBudgetTokens: _budget, ...rest } = plan.generate
   const meta = modelMeta(plan.model)
-  const names = plan.generate.tools.map((t) => t.function.name).join(", ")
+  // Every tool stays in the prompt, as in the request; the note names only those the repair may call.
+  const names = callableTools(plan.generate.tools, plan.generate.toolChoice).map((t) => t.function.name).join(", ")
   const attempt: ChatMessage =
     repair.problem === "malformed"
       ? { role: "assistant", content: repair.markup }
@@ -683,7 +754,9 @@ export function repairRequest(plan: CompletionPlan, repair: ToolRepair): Generat
     repair.problem === "invalid-arguments"
       ? `The arguments of that ${repair.draft.name} call don't match its parameters. Call ${repair.draft.name} again with arguments that do.`
       : repair.problem === "unknown-tool"
-        ? `There's no tool named ${repair.draft.name}. Call one of these instead: ${names}.`
+        ? plan.generate.tools.some((t) => t.function.name === repair.draft.name)
+          ? `${repair.draft.name} can't be called here. Call one of these instead: ${names}.`
+          : `There's no tool named ${repair.draft.name}. Call one of these instead: ${names}.`
         : `That tool call couldn't be read. Call one of these tools again: ${names}.`
   const budget = plan.generate.thinking !== false && meta.reasoning?.budget
   return {

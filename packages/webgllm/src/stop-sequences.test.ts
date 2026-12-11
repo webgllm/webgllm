@@ -54,22 +54,12 @@ test("a held-back start of a stop at the end of the reply is sent", () => {
   assert.deepEqual(run(["STOP"], ["done ST"]), { sent: "done ST", stopped: false, pieces: ["done "] })
 })
 
-test("thinking passes through unmatched, markers and all", () => {
+test("stops match all the text, thinking and markers included, as llama.cpp's server matches them", () => {
   const { sent, stopped } = run(["\n"], ["<think>", "line one\nline two", "\n</thi", "nk>\n\nAnswer\nmore"])
-  assert.equal(sent, "<think>line one\nline two\n</think>\n\nAnswer")
+  assert.equal(sent, "<think>line one")
   assert.equal(stopped, true)
-})
-
-test("thinking text streams without waiting for the close", () => {
-  const filter = createStopFilter(["x"])!
-  assert.equal(filter.push("<think>xx").text, "<think>xx")
-  assert.equal(filter.push(" </th").text, " ")
-  assert.equal(filter.push("ink>x").text, "</think>")
-})
-
-test("whitespace and empty thinking before the answer aren't answer", () => {
-  assert.equal(run(["\n"], ["\n\n<think>\n</think>\n", "\nHi\nthere"]).sent, "\n\n<think>\n</think>\n\nHi")
-  assert.equal(run(["</think>"], ["</think>", "ok</think>no"]).sent, "</think>ok")
+  assert.equal(run(["</think>"], ["<think>a</thi", "nk>b"]).sent, "<think>a")
+  assert.equal(run(["</tool_call>"], ["<tool_call>\n<function=f>\n</function>\n</tool_call>"]).sent, "<tool_call>\n<function=f>\n</function>\n")
 })
 
 test("a stop inside the answer's first token", () => {

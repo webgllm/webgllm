@@ -3,7 +3,7 @@ import { test } from "node:test"
 import { WebGLLMError } from "./errors.js"
 import { FakeWorker, fakeStorage, fakeWorkers, settle, STATS } from "./fake-worker.test.js"
 import type { FakeOptions } from "./fake-worker.test.js"
-import type { ChatCompletionChunk, LoadProgress } from "./openai.js"
+import type { ChatCompletion, ChatCompletionChunk, LoadProgress } from "./openai.js"
 import { internals, WebGLLM } from "./webgllm.js"
 import { fileKey, storedModelFiles } from "./model-files.js"
 import { modelMeta, rememberModel } from "./model-meta.js"
@@ -67,7 +67,9 @@ test("a completion loads its model, then answers with thinking split out", async
   assert.equal(mine.length, 1)
   assert.equal(progress.length, 1)
   const generate = workers.of(QWEN)!.generations()[0]!
-  assert.equal(generate.thinking, true)
+  // The effort goes to the template; thinking stays the template's default, as llama.cpp leaves it.
+  assert.equal(generate.reasoningEffort, "high")
+  assert.equal("thinking" in generate, false)
   // Loaded already: no progress for the next call.
   await client.chat.completions.create({ model: QWEN, messages: hi }, { onProgress: (p) => mine.push(p) })
   assert.equal(mine.length, 1)
@@ -381,6 +383,85 @@ test("tool-call repair: unknown tools and unparsed markup are called again with 
   assert.equal(c.choices[0]?.message.tool_calls?.[0]?.function.arguments, '{"town":"Paris"}')
 })
 
+const timeTool = {
+  type: "function" as const,
+  function: { name: "get_time", parameters: { type: "object", properties: { zone: { type: "string" } }, required: ["zone"] } }
+}
+const timeCall = "<tool_call>\n<function=get_time>\n<parameter=zone>\nUTC\n</parameter>\n</function>\n</tool_call>"
+
+test("tool-call repair keeps the request's callable tools: allowed_tools and a named choice", async () => {
+  const choices = [
+    { type: "allowed_tools" as const, allowed_tools: { mode: "auto" as const, tools: [{ type: "function" as const, function: { name: "get_weather" } }] } },
+    { type: "allowed_tools" as const, allowed_tools: { mode: "required" as const, tools: [{ type: "function" as const, function: { name: "get_weather" } }] } },
+    { type: "function" as const, function: { name: "get_weather" } }
+  ]
+  for (const tool_choice of choices) {
+    // The first reply is markup that doesn't parse; the repair (the fake worker holds nothing to the grammar) calls get_time.
+    const { llm: client, workers } = llm({ reply: (r) => ({ tokens: [r.chat.length > 1 ? timeCall : "<tool_call>\nnot a call\n</tool_call>"] }) })
+    const completion = await client.chat.completions.create({ model: QWEN, messages: hi, tools: [weatherTool, timeTool], tool_choice, repair_tool_calls: true })
+    const [first, repair] = workers.of(QWEN)!.generations()
+    // Both tools stay in the prompt; only get_weather may be called.
+    assert.deepEqual(repair!.tools.map((t) => t.function.name), ["get_weather", "get_time"])
+    assert.deepEqual(repair!.toolChoice, { name: "get_weather" })
+    assert.match(String(repair!.chat.at(-1)!.content), /get_weather/)
+    assert.doesNotMatch(String(repair!.chat.at(-1)!.content), /get_time/)
+    assert.equal(first!.chat.length, 1)
+    // A repair calling a tool the request didn't allow doesn't take the call's place.
+    assert.equal(completion.choices[0]?.message.tool_calls, undefined)
+  }
+})
+
+test("tool-call repair keeps an explicit restriction that names every offered tool, and a cut repair to another tool doesn't take the call's place (LFM2)", async () => {
+  const choices = [
+    { type: "function" as const, function: { name: "get_weather" } },
+    { type: "allowed_tools" as const, allowed_tools: { mode: "required" as const, tools: [{ type: "function" as const, function: { name: "get_weather" } }] } }
+  ]
+  for (const tool_choice of choices) {
+    // The first reply is markup that doesn't parse; the repair (the fake worker holds nothing to the grammar) runs out of tokens in a call to clock, which isn't offered.
+    const { llm: client, workers } = llm({
+      reply: (r) => (r.chat.length > 1 ? { tokens: ["<|tool_call_start|>[clock("], done: { finishReason: "length" } } : { tokens: ["<|tool_call_start|>[get_weather(city=)]<|tool_call_end|>"] })
+    })
+    const completion = await client.chat.completions.create({ model: LFM2, messages: hi, tools: [weatherTool], tool_choice, repair_tool_calls: true })
+    const repair = workers.of(LFM2)!.generations()[1]!
+    // Held to get_weather, not "any" (on LFM2 a call to any name is allowed there, as in llama.cpp).
+    assert.deepEqual(repair.toolChoice, { name: "get_weather" })
+    assert.equal(completion.choices[0]?.message.tool_calls, undefined)
+  }
+})
+
+test("tool-call repair never returns a call the request can't make: a repair cut off before its call, or one that fails, drops it", async () => {
+  const choice = { type: "function" as const, function: { name: "get_weather" } }
+  const cut = { tokens: ["<tool_call>\n<function=get_wea"], done: { finishReason: "length" as const } }
+  const fails = { tokens: [timeCall] }
+  for (const repairReply of [cut, fails]) {
+    for (const stream of [false, true]) {
+      // The first reply calls get_time, which the request doesn't allow; the repair is cut off before its name, or calls get_time again.
+      const { llm: client } = llm({ reply: (r) => (r.chat.length > 1 ? repairReply : { tokens: [timeCall] }) })
+      const body = { model: QWEN, messages: hi, tools: [weatherTool, timeTool], tool_choice: choice, repair_tool_calls: true }
+      let names: Array<string> = []
+      if (stream) {
+        for await (const chunk of await client.chat.completions.create({ ...body, stream: true })) {
+          for (const call of chunk.choices[0]?.delta.tool_calls ?? []) if (call.function?.name) names.push(call.function.name)
+        }
+      } else {
+        const completion = await client.chat.completions.create(body)
+        names = (completion.choices[0]?.message.tool_calls ?? []).map((c) => c.function.name)
+      }
+      assert.deepEqual(names, [], `${repairReply === cut ? "cut" : "failed"} repair, ${stream ? "streamed" : "whole"}`)
+    }
+  }
+})
+
+test("tool-call repair: a call to an offered tool the request didn't allow is called again with the allowed ones", async () => {
+  const allowed = { type: "allowed_tools" as const, allowed_tools: { mode: "auto" as const, tools: [{ type: "function" as const, function: { name: "get_weather" } }, { type: "function" as const, function: { name: "get_news" } }] } }
+  const newsTool = { type: "function" as const, function: { name: "get_news", parameters: { type: "object", properties: {} } } }
+  const { llm: client, workers } = llm({ reply: (r) => ({ tokens: [r.chat.length > 1 ? qwenCall("<parameter=city>\nRome\n</parameter>") : timeCall] }) })
+  const completion = await client.chat.completions.create({ model: QWEN, messages: hi, tools: [weatherTool, timeTool, newsTool], tool_choice: allowed, repair_tool_calls: true })
+  const repair = workers.of(QWEN)!.generations()[1]!
+  assert.deepEqual(repair.toolChoice, { mode: "required", names: ["get_weather", "get_news"] })
+  assert.equal(completion.choices[0]?.message.tool_calls?.[0]?.function.name, "get_weather")
+})
+
 test("tool-call repair runs before a stream's tool calls, and valid calls aren't repeated", async () => {
   const { llm: client, workers } = llm({
     reply: (request) =>
@@ -493,8 +574,8 @@ test("any Hugging Face model: resolved from the Hub, its meta sent to the worker
   const load = workers.of(name)!.sent.find((m) => m.type === "load")
   assert.ok(load?.type === "load" && load.meta?.name === name)
   assert.deepEqual(load.meta.files, { kind: "gguf", model: { repo: name, path: "LFM2-350M-Q4_0.gguf" } })
-  // Greedy, as its generation_config.json says nothing about sampling.
-  assert.equal(workers.of(name)!.generations()[0]!.sampling.temperature, 0)
+  // No table: the worker takes its GGUF's own sampling, over llama.cpp's defaults.
+  assert.deepEqual(workers.of(name)!.generations()[0]!.sampling, {})
   const listed = (await client.models.list()).find((m) => m.id === name)
   assert.equal(listed?.loaded, true)
   assert.equal(listed?.format, "gguf")
@@ -823,4 +904,29 @@ test("tool-call repair cut off by the token limit stays cut off, and a repair th
   assert.equal(still.workers.of(QWEN)!.generations().length, 2, "repaired once")
   assert.equal(b.choices[0]?.message.tool_calls?.[0]?.function.arguments, '{"town":"Paris"}', "the call as the model wrote it")
   assert.equal(b.choices[0]?.finish_reason, "tool_calls")
+})
+
+test("a call's tags as the worker posts them (special offsets) reach the reader, streamed or not; the same text without them is content", async () => {
+  // LFM3 with thinking off: the prompt ends <think></think>, the reply starts with the <tool_call> token.
+  const posts = [{ text: "<tool_call>", special: [0] }, { text: "\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n" }, { text: "</tool_call>", special: [0] }]
+  const tools = [{ type: "function" as const, function: { name: "get_weather", parameters: { type: "object", properties: { city: { type: "string" } }, required: ["city"] } } }]
+  const run = async (stream: boolean, tagged: boolean) => {
+    const { llm: client, workers } = llm()
+    const pending = client.chat.completions.create({ model: QWEN, messages: hi, tools, reasoning_effort: "none", ...(stream && { stream: true as const }) })
+    await settle()
+    const worker = workers.of(QWEN)!
+    const id = worker.generations()[0]!.id
+    const reading = stream ? pending.then((s) => collect(s as AsyncIterable<ChatCompletionChunk>)) : pending
+    for (const post of posts) worker.emit({ type: "token", id, text: post.text, special: tagged ? post.special ?? [] : [] })
+    worker.finish(id)
+    return reading
+  }
+  const whole = (await run(false, true)) as ChatCompletion
+  assert.equal(whole.choices[0]?.message.content, null)
+  assert.deepEqual(whole.choices[0]?.message.tool_calls?.map((c) => c.function), [{ name: "get_weather", arguments: '{"city":"Paris"}' }])
+  assert.deepEqual(joinedCalls((await run(true, true)) as Array<ChatCompletionChunk>).map((c) => [c.name, c.arguments]), [["get_weather", '{"city":"Paris"}']])
+  // Written in ordinary tokens: text, as llama.cpp's p.token reads it.
+  const text = (await run(false, false)) as ChatCompletion
+  assert.equal(text.choices[0]?.message.content, posts.map((p) => p.text).join(""))
+  assert.equal(text.choices[0]?.message.tool_calls, undefined)
 })

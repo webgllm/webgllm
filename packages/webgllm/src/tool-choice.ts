@@ -237,28 +237,33 @@ export function planToolChoice(tools: Array<ChatTool>, choice: ToolChoice = "aut
   // "auto" (the prompt, and its cache, stay the same), and nothing about a
   // call is constrained or read: markup the model writes stays text.
   if (choice === "none") return { mode: "none", tools }
-  // "required": the model writes its call in its own template's format, as
-  // with "auto", but as the reply: after its thinking where it thinks, with
-  // no text before it (llama.cpp lets text come first), held to the tools as
-  // it's written (see tool-call-grammar.ts), and the reply can't end before
-  // one (see the handler).
-  if (choice === "required") {
-    if (!tools.length) throw new Error('toolChoice "required" needs at least one tool.')
+  // "required", as llama.cpp master has it: the model writes its call in its
+  // own template's format, held to the tools as it's written, and the reply
+  // can't end before one (see tool-call-grammar.ts for the text that may
+  // come first, and the handler).
+  if (choice === "required" || choice === "any") {
+    if (!tools.length) throw new Error(`toolChoice "${choice}" needs at least one tool.`)
     tools.forEach(checkParameters)
     return { mode: "required", tools }
   }
-  // A named tool (and "any", which repairs use) is "required" with only
-  // those tools callable. llama.cpp has no named choice (it reads one as
-  // "auto"); OpenAI's is kept, its call written as the model writes any.
-  // Every tool stays in the prompt, as "auto" renders it: the model reads
-  // them in its own template's words, and the prompt's cache holds.
-  if (choice === "any") {
-    if (!tools.length) throw new Error('toolChoice "any" needs at least one tool.')
-    tools.forEach(checkParameters)
-    return { mode: "required", tools }
+  // A named tool is "required" with only it callable, as llama.cpp master's
+  // common_chat_tool_choice_parse_oaicompat (common/chat.cpp) reads one;
+  // allowed_tools, "auto" or "required" with only those. Every tool stays in
+  // the prompt, as "auto" renders it: the model reads them in its own
+  // template's words, and the prompt's cache holds. (llama.cpp's LFM2
+  // grammar doesn't restrict its calls to them; here every format does.)
+  const names = "name" in choice ? [choice.name] : choice.names
+  const mode = "name" in choice ? "required" : choice.mode
+  const callable = names.map((name) => {
+    const found = tools.filter((t) => t.function.name === name)
+    if (!name || found.length !== 1) throw new Error(`toolChoice names ${name}, which isn't one of the tools.`)
+    return found[0]!
+  })
+  // An empty allowed_tools list: "none" where calls are optional, refused where one is required (as llama.cpp).
+  if (!callable.length) {
+    if (mode === "required") throw new Error("A required allowed_tools choice must list at least one tool.")
+    return { mode: "none", tools }
   }
-  const named = tools.find((t) => t.function.name === choice.name)
-  if (!named) throw new Error(`toolChoice names ${choice.name}, which isn't one of the tools.`)
-  checkParameters(named)
-  return { mode: "required", tools, callable: [named] }
+  callable.forEach(checkParameters)
+  return { mode, tools, callable }
 }

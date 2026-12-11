@@ -1,6 +1,10 @@
 import assert from "node:assert/strict"
 import { describe, test } from "node:test"
-import { createSampler, draw, verify, logprobsOf } from "./sampler.js"
+import { createSampler as createFullSampler, draw, grammarMixture, verify, logprobsOf, type Sampling } from "./sampler.js"
+
+/** A sampler with only the given samplers on: no top-p, min-p or penalties unless set. */
+const createSampler = (s: Pick<Sampling, "temperature" | "top_k" | "repetition_penalty"> & Partial<Sampling>) =>
+  createFullSampler({ top_p: 1, min_p: 0, presence_penalty: 0, frequency_penalty: 0, repeat_last_n: 64, ...s })
 
 /** A seeded uniform random number generator in [0, 1). */
 function rng(seed: number) {
@@ -244,5 +248,55 @@ describe("temperature after top_p and min_p, as llama.cpp applies it", () => {
     const d = createSampler({ temperature: 0.1, top_k: 0, repetition_penalty: 1, top_p: 0.85 }).distribution(logits())
     assert.ok(d.p[1] > 0, "the second is kept")
     assert.equal(d.p[2], 0)
+  })
+})
+
+describe("grammarMixture (llama.cpp's grammar_first false)", () => {
+  const s = createSampler({ temperature: 1, top_k: 2, repetition_penalty: 1 })
+  // Token 0 is refused; 1 and 2 are allowed. Probabilities 0.5, 0.3, 0.2.
+  const logits = () => Float32Array.of(Math.log(0.5), Math.log(0.3), Math.log(0.2))
+  const allowed = (t: number) => t !== 0
+  const masked = () => {
+    const l = logits()
+    l[0] = -Infinity
+    return s.distribution(l)
+  }
+
+  test("a refused token's share is drawn again from the masked distribution", () => {
+    const d = grammarMixture(s.distribution(logits()), masked, allowed)
+    const p = new Map([...d.ids].map((id, j) => [id, d.p[j]!]))
+    assert.ok(Math.abs(p.get(1)! - 0.75) < 1e-6)
+    assert.ok(Math.abs(p.get(2)! - 0.25) < 1e-6)
+    assert.equal(p.has(0), false)
+  })
+
+  test("matches llama.cpp's sample, check, resample, drawn many times", () => {
+    const random = rng(7)
+    const counts = [0, 0, 0]
+    const n = 40000
+    const unmasked = s.distribution(logits())
+    const again = masked()
+    for (let i = 0; i < n; i++) {
+      let t = draw(unmasked, random)
+      if (!allowed(t)) t = draw(again, random)
+      counts[t]++
+    }
+    const d = grammarMixture(unmasked, () => again, allowed)
+    for (const [j, id] of [...d.ids].entries()) assert.ok(Math.abs(counts[id]! / n - d.p[j]!) < 0.01)
+  })
+
+  test("with nothing refused, the unmasked distribution as it is, and no masked one asked for", () => {
+    const unmasked = s.distribution(Float32Array.of(-Infinity, 1, 0.5))
+    const d = grammarMixture(unmasked, () => { throw new Error("not needed") }, allowed)
+    assert.equal(d, unmasked)
+  })
+
+  test("a draft verified against the mixture is kept as often as llama.cpp's matching keeps it", () => {
+    const d = grammarMixture(s.distribution(logits()), masked, allowed)
+    const random = rng(11)
+    let kept = 0
+    const n = 40000
+    for (let i = 0; i < n; i++) if (verify(d, 2, random).kept) kept++
+    assert.ok(Math.abs(kept / n - 0.25) < 0.01)
   })
 })

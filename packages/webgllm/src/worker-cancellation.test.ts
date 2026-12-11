@@ -26,11 +26,12 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
   import { createThinkingBudget } from './thinking-budget.js';
   import { outputTokenLimit } from './generation-limits.js';
   import { StructuredGeneration } from './structured-generation.js';
+  import { tokenAllowed } from './constraint/index.js';
   import { withPromptCachePolicy } from './prompt-cache-policy.js';
   import { PrefixStore, savePromptPrefix } from './prefix-store.js';
   import { persistPrefix, untilAborted } from './prefix-disk.js';
   import { planToolChoice } from './tool-choice.js';
-  import { withCallsInText } from './tool-calls.js';
+  import { withSpaceBeforeCalls } from './tool-calls.js';
   import { callVocab, ToolCallGrammar } from './tool-call-grammar.js';
   import { createStopFilter } from './stop-sequences.js';
   import { DEFAULT_REPEAT_LAST_N, PenaltyWindow } from './penalty-window.js';
@@ -71,7 +72,7 @@ function probe() {
     async forwardHidden() { calls.forwards++; return 0 }
   }
   const tokenizer = { encodeChat: () => Array.from({ length: 512 }, (_, i) => 10 + i % 30), vocabSize: 128,
-    specialTokens: { think: null, thinkEnd: null, eos: 1, imStart: 2 }, writesToolCalls: () => true, constraintTokenizer: {} }
+    specialTokens: { think: null, thinkEnd: null, eos: 1, imStart: 2 }, isEndOfGeneration: (t: number) => t === 1, endOfGeneration: new Set([1]), constraintTokenizer: {} }
   return { calls, stopped, messages, model: { engine, tokenizer, cached, prefixes: new PrefixStore(() => {}) },
     createConstraint: async () => ({ dispose() { calls.disposed++ } }) }
 }

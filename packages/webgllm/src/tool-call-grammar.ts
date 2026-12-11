@@ -8,31 +8,28 @@
  *
  * The two formats, as llama.cpp builds their grammars:
  *
- * - XML (LFM3, Qwen3.5; llama.cpp's tag-tagged autoparser):
+ * - XML (LFM3, Qwen3.5; llama.cpp's qwen3-coder handler):
  *   `<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n...</function>\n</tool_call>`.
- *   Required parameters first, in the order the schema declares them, then
- *   optional ones in any order (once each here). A value that may be a
- *   string is raw text up to `\n</parameter>`; any other value is JSON held
- *   to the parameter's schema.
+ *   Required parameters in any order (the schema's past 6), then optional
+ *   ones in any order, repeats allowed. A value that may be a string is raw
+ *   text up to `\n</parameter>\n`; any other value is a newline and JSON
+ *   held to the parameter's schema.
  * - Python style (LFM2; llama.cpp's python_style_tool_calls):
  *   `<|tool_call_start|>[name(key="value", n=1), ...]<|tool_call_end|>`.
- *   Arguments in any order (once each here). A string parameter's value is a
- *   quoted string, in single or double quotes; any other value is JSON held
- *   to the parameter's schema (llama.cpp takes any Python or JSON value
- *   there: the schema holds it to what the tool takes).
+ *   Arguments in any order, repeats allowed, none required. A parameter
+ *   declared `"type": "string"` takes a quoted string, in single or double
+ *   quotes; any other takes any Python or JSON value, not held to its schema,
+ *   as llama.cpp's grammar takes it. Tools that weren't offered may be called
+ *   too (llama.cpp's undeclared calls), except under a named tool choice.
  *
- * After a call, the reply ends, as llama.cpp's grammar ends it: with
- * parallel calls, XML calls may follow (whitespace between them).
+ * After a call, the reply ends, as llama.cpp's grammar ends it: after an
+ * XML call, whitespace first, and with parallel calls more XML calls.
  *
- * A required call (tool_choice "required", or a named tool) is the reply:
- * its thinking first, where it thinks, then the call's opening marker, with
- * no text before it. llama.cpp's grammar lets text come before a required
- * call; OpenAI's API, DeepSeek's and Apple's Foundation Models write none,
- * and an agent loop that must think, call, think and call again read that
- * text as an answer (LFM3 thinking with a budget of 0 wrote its whole answer
- * before each call). So in a thought, a token that would close it as text
- * and go on with answer text (LFM3's `>.` after `</think`) is refused too:
- * the close may come in one token, but nothing but whitespace after it.
+ * A required call (tool_choice "required", a named tool, allowed_tools
+ * "required"): the reply can't end before one (the handler masks its end).
+ * Thinking is free. In the XML format at most one line of up to 256
+ * characters may come before the call, after the thinking (see preamble);
+ * in LFM2's, any text, as llama.cpp master has it.
  *
  * As in llama.cpp's byte-level grammars, a token may cross between a JSON
  * value and the call's text. One may close a value and start the text after
@@ -53,7 +50,7 @@
 import { StructuredOutputError, tokenAllowed } from "./constraint/index.js"
 import type { Constraint } from "./constraint/index.js"
 import type { ChatTool } from "./tokenizer.js"
-import { closesWithText, createThinkingTracker } from "./reply.js"
+import { createThinkingTracker } from "./reply.js"
 import { closeObjects } from "./tool-choice.js"
 import type { ToolFormat } from "./tool-calls.js"
 import { isString, mayBeString, toolSchema, valueSchema } from "./tool-schemas.js"
@@ -113,18 +110,52 @@ type State =
   | { k: "pick"; options: Array<{ s: Uint8Array; next: Next }>; i: number }
   /** Raw text, up to and including `suffix` (`m` of its bytes matched so far). */
   | { k: "until"; suffix: Uint8Array; m: number; next: Next }
-  /** A quoted string: `q` its quote once opened, `esc` after a backslash. */
-  | { k: "quoted"; q: number; esc: boolean; next: Next }
+  /**
+   * A quoted string, as llama.cpp's string_content reads it: `q` its quote
+   * once opened; `esc` 0 outside an escape, 1 after a backslash, 2 to 5
+   * while a `\u`'s hex digits are written (5 - esc + 1 to go).
+   */
+  | { k: "quoted"; q: number; esc: number; next: Next }
+  /** Any one byte `on` takes (null: none). */
+  | { k: "fn"; on: (b: number) => State | null }
+  /** Any of several states (a grammar's choice, or what may follow optional text). */
+  | { k: "alt"; options: Array<State> }
   /** A JSON value held to `schema`, token by token (see ToolCallGrammar.sub). */
   | { k: "json"; schema: object; next: Next }
-  /** A special token. */
-  | { k: "special"; id: number; next: Next }
+  /** The text before a required XML call: where in it the text so far may be (see preamble), sorted. */
+  | { k: "pre"; nodes: Array<number>; end: Next }
+  /** One of some special tokens. */
+  | { k: "special"; ids: Array<number>; next: (id: number) => State }
   /** The call is closed. */
   | { k: "end" }
 
 const lit = (text: string, next: Next): State => ({ k: "pick", options: [{ s: enc(text), next }], i: 0 })
 const pick = (options: Array<{ text: string; next: Next }>): State => ({ k: "pick", options: options.map((o) => ({ s: enc(o.text), next: o.next })), i: 0 })
-const byteLevel = (s: State) => s.k === "pick" || s.k === "until" || s.k === "quoted"
+const fn = (on: (b: number) => State | null): State => ({ k: "fn", on })
+/** Any of `options` (nested choices flattened). */
+const alt = (options: Array<State>): State => {
+  const flat = options.flatMap((o) => (o.k === "alt" ? o.options : [o]))
+  return flat.length === 1 ? flat[0]! : { k: "alt", options: flat }
+}
+const BYTE_LEVEL = new Set(["pick", "until", "quoted", "fn", "pre"])
+const byteLevel = (s: State): boolean => BYTE_LEVEL.has(s.k) || (s.k === "alt" && s.options.some(byteLevel))
+/** The special tokens that may come next in `s`. */
+const specialsOf = (s: State): Array<number> =>
+  s.k === "special" ? s.ids : s.k === "alt" ? s.options.flatMap(specialsOf) : s.k === "pre" && s.nodes.includes(PRE_DONE) ? specialsOf(s.end()) : []
+/** The state after special token `id`, or null. */
+function stepSpecial(s: State, id: number): State | null {
+  if (s.k === "special") return s.ids.includes(id) ? s.next(id) : null
+  if (s.k === "pre") return s.nodes.includes(PRE_DONE) ? stepSpecial(s.end(), id) : null
+  if (s.k === "alt") for (const o of s.options) {
+    const next = stepSpecial(o, id)
+    if (next) return next
+  }
+  return null
+}
+
+const HEX = (b: number) => (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66)
+/** After a backslash in a string, as llama.cpp's string_content takes it: the quote, `\\`, `/`, b f n r t, or `u` and four hex digits. */
+const ESCAPED = new Set([0x5c, 0x2f, 0x62, 0x66, 0x6e, 0x72, 0x74])
 
 /** The state after byte `b`, or null where `b` can't come next. */
 function step(s: State, b: number): State | null {
@@ -150,9 +181,30 @@ function step(s: State, b: number): State | null {
     }
     case "quoted":
       if (s.q === 0) return b === 0x22 || b === 0x27 ? { ...s, q: b } : null
-      if (s.esc) return { ...s, esc: false }
-      if (b === 0x5c) return { ...s, esc: true }
+      if (s.esc === 1) {
+        if (b === s.q || ESCAPED.has(b)) return { ...s, esc: 0 }
+        return b === 0x75 ? { ...s, esc: 2 } : null
+      }
+      if (s.esc > 1) return HEX(b) ? { ...s, esc: s.esc === 5 ? 0 : s.esc + 1 } : null
+      if (b === 0x5c) return { ...s, esc: 1 }
       return b === s.q ? s.next() : s
+    case "fn":
+      return s.on(b)
+    case "pre": {
+      const nodes: Array<number> = []
+      for (const node of s.nodes) stepNode(node, b, nodes)
+      if (!nodes.length) return null
+      if (nodes.length === 1 && nodes[0] === PRE_DONE) return s.end()
+      return { k: "pre", nodes: nodes.sort((x, y) => x - y), end: s.end }
+    }
+    case "alt": {
+      const alive: Array<State> = []
+      for (const o of s.options) {
+        const next = byteLevel(o) ? step(o, b) : null
+        if (next) alive.push(next)
+      }
+      return alive.length ? alt(alive) : null
+    }
     default:
       return null
   }
@@ -365,8 +417,18 @@ type Tool = ToolSchema
 /** A value's JSON Schema for the constraint: the parameter's own, references resolved, objects closed as llama.cpp reads them. */
 const jsonSchema = (tool: Tool, schema: unknown) => closeObjects(valueSchema(tool, schema)) as object
 
-/** The XML format's call, after its opening marker. */
-function xmlCall(tools: Array<Tool>, end: number): State {
+/** Where the XML format's call ends: its closing marker, then what the reply may do after it. */
+type XmlEnd = { end: number; eog: ReadonlyArray<number>; start: number; parallel: boolean }
+
+/**
+ * The XML format's call, after its opening marker, as llama.cpp's
+ * qwen3-coder grammar (common/parsers/qwen3-coder.cpp) holds it: the
+ * required parameters in any order (in the schema's order past 6, as
+ * permute does), then optional ones in any order, repeats allowed. After
+ * the closing marker, whitespace, then the reply's end or (parallel) the
+ * next call.
+ */
+function xmlCall(tools: Array<Tool>, at: XmlEnd): State {
   const args = (tool: Tool, used: Array<string>): State => {
     const value = (name: string, schema: unknown): State => {
       const after = () => args(tool, [...used, name])
@@ -374,59 +436,327 @@ function xmlCall(tools: Array<Tool>, end: number): State {
         ? { k: "until", suffix: enc("\n</parameter>\n"), m: 0, next: after }
         : { k: "json", schema: jsonSchema(tool, schema), next: () => lit("\n</parameter>\n", after) }
     }
-    const open = ([name, schema]: [string, unknown]) => ({ text: `<parameter=${name}>\n`, next: () => value(name, schema) })
-    const required = tool.required.find((r) => !used.includes(r))
-    if (required !== undefined) return pick([open(tool.properties.find(([name]) => name === required)!)])
+    // A value that may be a string: raw text from the tag on (its leading newline optional, as llama.cpp's
+    // grammar writes it); any other: a newline, then JSON.
+    const open = ([name, schema]: [string, unknown]) => ({ text: mayBeString(tool, schema) ? `<parameter=${name}>` : `<parameter=${name}>\n`, next: () => value(name, schema) })
+    const required = tool.properties.filter(([name]) => tool.required.includes(name))
+    const left = required.filter(([name]) => !used.includes(name))
+    if (left.length) return pick((required.length > MAX_PERMUTE ? left.slice(0, 1) : left).map(open))
     return pick([
-      { text: "</function>\n", next: (): State => ({ k: "special", id: end, next: () => ({ k: "end" }) }) },
-      ...tool.properties.filter(([name]) => !used.includes(name)).map(open)
+      { text: "</function>\n", next: (): State => ({ k: "special", ids: [at.end], next: () => afterXmlCall(tools, at) }) },
+      ...tool.properties.filter(([name]) => !tool.required.includes(name)).map(open)
     ])
   }
   return pick(tools.map((tool) => ({ text: `\n<function=${tool.name}>\n`, next: () => args(tool, []) })))
 }
+/** llama.cpp's COMMON_CHAT_MAX_PERMUTE (common/chat-peg-parser.h): past it, required parameters keep the schema's order. */
+const MAX_PERMUTE = 6
+/** After an XML call's closing marker: whitespace (`p.space()`), then the end of the reply or, with parallel calls, another call. */
+const afterXmlCall = (tools: Array<Tool>, at: XmlEnd): State =>
+  space(() => ({
+    k: "special",
+    ids: [...at.eog, ...(at.parallel ? [at.start] : [])],
+    next: (id) => (id === at.start ? xmlCall(tools, at) : { k: "end" })
+  }))
 
-/** The Python-style list of calls, after its opening marker. */
-function pythonCalls(tools: Array<Tool>, end: number, parallel: boolean): State {
-  const closed = (): State => ({ k: "special", id: end, next: () => ({ k: "end" }) })
-  // After a call: the list ends, or (parallel) a comma, a space or not, and the next call.
-  const afterCall = (): State =>
-    parallel ? pick([{ text: "]", next: closed }, ...[", ", ","].flatMap((sep) => calls(sep))]) : lit("]", closed)
-  const args = (tool: Tool, used: Array<string>): State => {
-    const value = (name: string, schema: unknown): State => {
-      const after = () => args(tool, [...used, name])
-      return isString(tool, schema) ? { k: "quoted", q: 0, esc: false, next: after } : { k: "json", schema: jsonSchema(tool, schema), next: after }
-    }
-    const unused = tool.properties.filter(([name]) => !used.includes(name))
-    const seps = used.length ? [", ", ","] : [""]
-    // The call closes once its required arguments are written (llama.cpp's
-    // Python-style grammar doesn't check them; its XML one does, and a call
-    // without them is no call the tool takes).
-    const complete = tool.required.every((name) => used.includes(name))
-    return pick([
-      ...(complete ? [{ text: ")", next: afterCall }] : []),
-      ...seps.flatMap((sep) => unused.map(([name, schema]) => ({ text: `${sep}${name}=`, next: () => value(name, schema) })))
-    ])
+/** Up to 20 spaces or tabs, then `next`. */
+const indent = (n: number, next: Next): State =>
+  n >= 20 ? next() : alt([next(), fn((b) => (b === 0x20 || b === 0x09 ? indent(n + 1, next) : null))])
+/**
+ * Whitespace as llama.cpp's grammars write `space`: nothing, a space, or one
+ * or two newlines and up to 20 spaces or tabs (json-schema-to-grammar.cpp's
+ * SPACE_RULE), then `next`.
+ */
+const space = (next: Next): State =>
+  alt([next(), lit(" ", next), lit("\n", () => alt([lit("\n", () => indent(0, next)), indent(0, next)]))])
+
+const isDigit = (b: number) => b >= 0x30 && b <= 0x39
+/** One or more digits (`plus`) or any number of them, then `next`. */
+const digits = (plus: boolean, next: Next): State => {
+  const more = (): State => alt([next(), fn((b) => (isDigit(b) ? more() : null))])
+  return plus ? fn((b) => (isDigit(b) ? more() : null)) : more()
+}
+/** A JSON number, as llama.cpp's json_number: `-`? (`0` | [1-9][0-9]*) (`.` digits)? ([eE] [+-]? digits)?. */
+const number = (next: Next): State => {
+  const exponent = (): State => alt([next(), fn((b) => (b === 0x65 || b === 0x45 ? alt([fn((c) => (c === 0x2b || c === 0x2d ? digits(true, next) : null)), digits(true, next)]) : null))])
+  const fraction = (): State => alt([lit(".", () => digits(true, exponent)), exponent()])
+  const integer = fn((b) => (b === 0x30 ? fraction() : b >= 0x31 && b <= 0x39 ? digits(false, fraction) : null))
+  return alt([lit("-", () => integer), integer])
+}
+/** A string in double or single quotes. */
+const quoted = (next: Next): State => ({ k: "quoted", q: 0, esc: 0, next })
+/**
+ * Any Python or JSON value, as llama.cpp's python_or_json_value: a dict, a
+ * list, a quoted string, a number, True / False / None or true / false / null.
+ */
+function pythonValue(next: Next): State {
+  const closing = (bracket: string) => () => space(() => lit(bracket, () => space(next)))
+  const members = (after: Next): State =>
+    quoted(() => space(() => lit(":", () => space(() => pythonValue(() => alt([after(), space(() => lit(",", () => space(() => members(after))))]))))))
+  const elements = (after: Next): State => pythonValue(() => alt([after(), lit(",", () => space(() => elements(after)))]))
+  return alt([
+    lit("{", () => space(() => alt([lit("}", () => space(next)), members(closing("}"))]))),
+    lit("[", () => space(() => alt([lit("]", () => space(next)), elements(closing("]"))]))),
+    quoted(next),
+    number(next),
+    pick(["True", "False", "None", "true", "false", "null"].map((text) => ({ text, next })))
+  ])
+}
+const IDENT_START = (b: number) => (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a) || b === 0x5f
+const IDENT = (b: number) => IDENT_START(b) || isDigit(b) || b === 0x2e
+/** A name of llama.cpp's undeclared calls, [a-zA-Z_][a-zA-Z0-9_.]*, then `next`. */
+const identifier = (next: Next): State => {
+  const rest = (): State => alt([next(), fn((b) => (IDENT(b) ? rest() : null))])
+  return fn((b) => (IDENT_START(b) ? rest() : null))
+}
+
+/**
+ * The text before a required call in the XML format, after the thinking:
+ * whitespace, at most one line of up to 256 characters with no `<`, and
+ * whitespace, then the call's opening marker. This is the rule of
+ * https://github.com/ggml-org/llama.cpp/pull/33877 (`reasoning << chars("[^\\n<]", 0, 256) << call`), open
+ * upstream and tracked in https://github.com/webgllm/webgllm/issues/37; llama.cpp master lets any text
+ * come first, and a model that would rather answer kept writing until its token limit. (Characters
+ * are counted, not bytes.)
+ *
+ * Written out as its own small automaton, not built from `space` and `fn`, so that a step's mask
+ * is read from facts about each token worked out once per vocabulary (see preambleBits) instead
+ * of a walk of the whole vocabulary at each new position in the line. Its nodes:
+ * - the whitespace before the line and the whitespace after it, as `space` writes it: its start,
+ *   after its first newline, and `k` spaces or tabs into the indent (PRE_SPACE + 2 + k);
+ * - the line, `n` characters in with `cont` bytes of the last one to go (PRE_LINE + n * 4 + cont);
+ * - PRE_DONE: the call's opening marker may come next.
+ */
+function preamble(call: Next): State {
+  return { k: "pre", nodes: closeNode(PRE_SPACE1, []).sort((x, y) => x - y), end: call }
+}
+const PRE_SPACE = 23
+const PRE_SPACE1 = 0, PRE_SPACE2 = PRE_SPACE, PRE_LINE = 2 * PRE_SPACE, PRE_DONE = PRE_LINE + 257 * 4
+const MAX_LINE = 256
+const lineNode = (n: number, cont: number) => PRE_LINE + n * 4 + cont
+
+/** Adds `node` and the nodes it reaches without a byte to `out`. */
+function closeNode(node: number, out: Array<number>): Array<number> {
+  if (out.includes(node)) return out
+  if (node === PRE_DONE) {
+    out.push(node)
+    return out
   }
-  const calls = (sep: string) => tools.map((tool) => ({ text: `${sep}${tool.name}(`, next: () => args(tool, []) }))
-  return lit("[", () => pick(calls("")))
+  if (node >= PRE_LINE) {
+    const n = (node - PRE_LINE) >> 2, cont = (node - PRE_LINE) & 3
+    // The line may end where a character does; at 256 characters it does.
+    if (cont === 0 && n >= MAX_LINE) return closeNode(PRE_SPACE2, out)
+    out.push(node)
+    return cont === 0 ? closeNode(PRE_SPACE2, out) : out
+  }
+  const part = node < PRE_SPACE2 ? PRE_SPACE1 : PRE_SPACE2, j = node - part
+  const after = part === PRE_SPACE1 ? lineNode(0, 0) : PRE_DONE
+  // Whitespace may be nothing, and may end after any newline or indent; at 20 spaces or tabs it does.
+  if (j >= 2 + 20) return closeNode(after, out)
+  out.push(node)
+  return closeNode(j === 1 ? part + 2 : after, out)
+}
+
+/** Adds the nodes `node` goes to on byte `b` to `out`. */
+function stepNode(node: number, b: number, out: Array<number>) {
+  if (node === PRE_DONE) return
+  if (node >= PRE_LINE) {
+    const n = (node - PRE_LINE) >> 2, cont = (node - PRE_LINE) & 3
+    if (cont > 0) {
+      if (b >= 0x80 && b < 0xc0) closeNode(lineNode(n, cont - 1), out)
+      return
+    }
+    // A character, but not a newline or `<`: its first byte, and how many follow.
+    if (b === 0x0a || b === 0x3c) return
+    const more = b < 0x80 ? 0 : b >= 0xc0 && b < 0xe0 ? 1 : b >= 0xe0 && b < 0xf0 ? 2 : b >= 0xf0 && b < 0xf8 ? 3 : -1
+    if (more >= 0) closeNode(lineNode(n + 1, more), out)
+    return
+  }
+  const part = node < PRE_SPACE2 ? PRE_SPACE1 : PRE_SPACE2, j = node - part
+  if (j === 0) {
+    if (b === 0x20) closeNode(part === PRE_SPACE1 ? lineNode(0, 0) : PRE_DONE, out)
+    else if (b === 0x0a) closeNode(part + 1, out)
+  } else if (j === 1) {
+    if (b === 0x0a) closeNode(part + 2, out)
+  } else if (b === 0x20 || b === 0x09) closeNode(node + 1, out)
+}
+
+/** The nodes after `bytes` from `nodes` (empty: none). */
+function runNodes(nodes: Array<number>, bytes: Uint8Array, from = 0): Array<number> {
+  let at = nodes
+  for (let i = from; i < bytes.length && at.length; i++) {
+    const next: Array<number> = []
+    for (const node of at) stepNode(node, bytes[i], next)
+    at = next
+  }
+  return at
+}
+
+const NEVER = 0x7fff
+
+/**
+ * The fewest characters left in the line that let `bytes` (from `from`) be
+ * written from a line node with `cont` bytes of a character to go: the
+ * line's characters, then the whitespace after it (a space, or a newline,
+ * maybe another, and up to 20 spaces or tabs). NEVER where nothing does.
+ */
+function lineNeed(bytes: Uint8Array, from: number, cont: number): number {
+  const len = bytes.length
+  let i = from
+  for (; cont > 0; cont--, i++) {
+    if (i >= len) return 0
+    if (bytes[i] < 0x80 || bytes[i] >= 0xc0) return NEVER
+  }
+  let chars = 0
+  while (i < len) {
+    const b = bytes[i]
+    if (b === 0x0a) {
+      // The line ends here: what's left must be the whitespace after it.
+      let j = i + 1
+      if (bytes[j] === 0x0a) j++
+      const indent = j
+      while (j < len && (bytes[j] === 0x20 || bytes[j] === 0x09)) j++
+      return j === len && j - indent <= 20 ? chars : NEVER
+    }
+    const more = b === 0x3c ? -1 : b < 0x80 ? 0 : b >= 0xc0 && b < 0xe0 ? 1 : b >= 0xe0 && b < 0xf0 ? 2 : b >= 0xf0 && b < 0xf8 ? 3 : -1
+    if (more < 0) return NEVER
+    chars++
+    i++
+    for (let k = more; k > 0; k--, i++) {
+      if (i >= len) return chars
+      if (bytes[i] < 0x80 || bytes[i] >= 0xc0) return NEVER
+    }
+  }
+  // All of it in the line; a last space may be the whitespace after it instead.
+  return chars > 0 && bytes[len - 1] === 0x20 ? chars - 1 : chars
+}
+
+/**
+ * What the preamble's masks are read from, per vocabulary, worked out the
+ * first time a required call's mask needs it: each token's lineNeed from
+ * the line (by `cont`), and the masks of the whitespace nodes.
+ */
+type PreambleFacts = { need: Array<Int16Array | undefined>; bits: Map<number, Uint32Array> }
+const preambleFacts = new WeakMap<CallVocab, PreambleFacts>()
+function factsOf(vocab: CallVocab) {
+  let facts = preambleFacts.get(vocab)
+  if (!facts) preambleFacts.set(vocab, (facts = { need: [], bits: new Map() }))
+  return facts
+}
+function needOf(vocab: CallVocab, cont: number): Int16Array {
+  const facts = factsOf(vocab)
+  let need = facts.need[cont]
+  if (!need) {
+    need = new Int16Array(vocab.size).fill(NEVER)
+    for (const id of vocab.order) need[id] = Math.min(lineNeed(vocab.bytes[id], 0, cont), NEVER)
+    facts.need[cont] = need
+  }
+  return need
+}
+
+/** The text tokens one preamble node takes next. */
+function nodeBits(vocab: CallVocab, node: number): Uint32Array {
+  const words = Math.ceil(vocab.size / 32)
+  if (node >= PRE_LINE && node < PRE_DONE) {
+    // A token fits the line if it needs no more characters than are left.
+    const n = (node - PRE_LINE) >> 2, need = needOf(vocab, (node - PRE_LINE) & 3), room = MAX_LINE - n
+    const bits = new Uint32Array(words)
+    for (const id of vocab.order) if (need[id] <= room) setBit(bits, id)
+    return bits
+  }
+  const facts = factsOf(vocab)
+  let bits = facts.bits.get(node)
+  if (bits) return bits
+  bits = new Uint32Array(words)
+  if (node >= PRE_SPACE2 && node < PRE_LINE) {
+    // The whitespace after the line takes whitespace only.
+    for (const id of vocab.whitespace) if (runNodes([node], vocab.bytes[id]).length) setBit(bits, id)
+  } else if (node < PRE_SPACE2) {
+    // The whitespace before it, then the line from its start (and what comes after it), from each place it may end.
+    const need = needOf(vocab, 0)
+    const start = lineNode(0, 0)
+    for (const id of vocab.order) {
+      if (need[id] <= MAX_LINE) {
+        setBit(bits, id)
+        continue
+      }
+      const bytes = vocab.bytes[id]
+      let at = closeNode(node, []).filter((x) => x < PRE_SPACE2)
+      for (let i = 0; i < bytes.length && at.length; i++) {
+        const next: Array<number> = []
+        for (const x of at) stepNode(x, bytes[i], next)
+        if (next.includes(start) && lineNeed(bytes, i + 1, 0) <= MAX_LINE) {
+          setBit(bits, id)
+          break
+        }
+        at = next.filter((x) => x < PRE_SPACE2)
+      }
+    }
+  }
+  facts.bits.set(node, bits)
+  return bits
+}
+
+/** Sets the bits of the text tokens a preamble state takes next: those any of its nodes takes. */
+function preambleBits(vocab: CallVocab, s: Extract<State, { k: "pre" }>, bits: Uint32Array) {
+  for (const node of s.nodes) {
+    const add = nodeBits(vocab, node)
+    for (let w = 0; w < bits.length; w++) bits[w] |= add[w]
+  }
+}
+
+/**
+ * The Python-style list of calls, after its opening marker, as llama.cpp's
+ * python_style_tool_calls (chat-peg-parser.cpp) builds it for LFM2:
+ * `[` space call (`,` space call)* space `]` (one call without parallel
+ * calls). A call is `name(` space arguments space `)`: a tool with
+ * parameters takes one or more `key=value`, in any order, repeats allowed,
+ * none required; a string parameter's value (declared `"type": "string"`)
+ * is quoted, any other is any Python or JSON value, not held to its schema.
+ * With `undeclared`, a call may also name any other tool, with any arguments.
+ */
+function pythonCalls(tools: Array<Tool>, end: number, parallel: boolean, undeclared: boolean): State {
+  const closed = (): State => ({ k: "special", ids: [end], next: () => ({ k: "end" }) })
+  const listEnd = () => space(() => lit("]", closed))
+  const afterCall = (): State => (parallel ? alt([lit(",", () => space(call)), listEnd()]) : listEnd())
+  const callEnd = () => space(() => lit(")", afterCall))
+  const call = (): State => {
+    const declared = tools.map((tool) => {
+      const argument = (): State => pick(tool.properties.map(([name, schema]) => ({
+        text: `${name}=`,
+        next: () => (isString(tool, schema) ? quoted : pythonValue)(() => alt([callEnd(), lit(",", () => space(argument))]))
+      })))
+      return { text: `${tool.name}(`, next: () => space(tool.properties.length ? argument : () => lit(")", afterCall)) }
+    })
+    const options = declared.length ? [pick(declared)] : []
+    if (undeclared) {
+      const argument = (): State => identifier(() => lit("=", () => pythonValue(() => alt([callEnd(), lit(",", () => space(argument))]))))
+      options.push(identifier(() => lit("(", () => space(() => alt([lit(")", afterCall), argument()])))))
+    }
+    return alt(options)
+  }
+  return lit("[", () => space(call))
 }
 
 export type ToolCallGrammarOptions = {
   format: ToolFormat
   /** The tools a call may name. */
   tools: Array<ChatTool>
+  /** The tools are a named choice's: no other may be called (llama.cpp's LFM2 grammar otherwise takes any name). */
+  restricted?: boolean
   /** False: one call per reply. */
   parallel: boolean
   vocab: CallVocab
   /** The call's opening and closing markers (special tokens). */
   start: number
   end: number
-  eos: number
+  /** The tokens that end the reply (end of generation). */
+  eog: ReadonlyArray<number>
   think: number | null
   thinkEnd: number | null
-  /** Whether the reply starts inside a thought (no call is read there). */
+  /** Whether the reply starts inside a thought (LFM2 reads no call there; the XML format's marker ends it). */
   startsInThinking: boolean
-  /** A call is required: outside thinking, the reply opens with it, no text first. */
+  /** A call is required (the reply can't end before one; the handler masks its end). In the XML format, only a short line may come before it (see preamble). */
   required?: boolean
   /** Whether the reply may open a thought itself first (a model that writes its own `<think>`), where it doesn't start in one. */
   opensThinking?: boolean
@@ -468,39 +798,39 @@ export class ToolCallGrammar {
   private started = false
 
   constructor(private readonly o: ToolCallGrammarOptions) {
-    this.thinking = createThinkingTracker({ startsInThinking: o.startsInThinking })
+    // In the XML format a call's opening marker ends a thought and starts the call, as llama.cpp master's
+    // qwen3-coder handler has it (thinking_end_tags "</think>", "<tool_call>"; its grammar watches for the marker
+    // from the first token). LFM2's thinking ends at `</think>` alone (common/parsers/lfm2.cpp).
+    // (Its tags are special tokens alone there, matched by id as llama.cpp's p.token matches them; LFM2's are text.)
+    this.thinking = createThinkingTracker({ startsInThinking: o.startsInThinking, ...(o.format !== "lfm2" && { callOpens: "<tool_call>", tags: "token" as const }) })
     this.tools = o.tools.map(toolSchema)
+    if (!o.startsInThinking) this.pre = this.freshPreamble()
   }
 
-  /** Inside a call. */
-  get calling() { return this.state !== null && this.state.k !== "end" }
-  /** Inside a call or past one, or held to a required call's opening: each token has its own mask (no drafts). */
-  get holding() { return this.state !== null || this.opening || this.closingHeld }
+  /** Inside a call (not past it). */
+  get calling() { return this.state !== null && this.state.k !== "end" && !this.closed }
+  /** Inside a call or past one, or before a required XML call outside thinking: each token has its own mask (no drafts). */
+  get holding() { return this.active !== null }
 
-  /** Before a required call, outside thinking: only its opening marker may come (or a thought's, at the reply's start). */
-  private get opening() { return !!this.o.required && this.state === null && !this.thinking.thinking }
-
-  /** Before a required call, in a thought whose end begins a `</think>` written as text: its close is checked token by token. */
-  private get closingHeld() { return !!this.o.required && this.state === null && this.thinking.closing > 0 }
-
-  /** Before a required call, in a thought: every token but the end and those that would close it with answer text after; null where none would. */
-  private closingMask(): Uint32Array | null {
-    const held = this.thinking.closing
-    const known = this.closingMasks.get(held)
-    if (known !== undefined) return known
-    const refused = closesWithText(this.o.vocab, this.o.vocab.size, (id) => this.o.vocab.bytes[id], held)
-    let bits: Uint32Array | null = null
-    if (refused.length) {
-      bits = new Uint32Array(Math.ceil(this.o.vocab.size / 32)).fill(0xffffffff)
-      for (const id of [...refused, this.o.eos]) bits[id >>> 5] &= ~(1 << (id & 31))
-    }
-    this.closingMasks.set(held, bits)
-    return bits
+  /** The last call's closing marker was taken in (and no call opened since). */
+  private closed = false
+  /** Before a required XML call, outside thinking: the text that may come first (see preamble); null where none is held. */
+  private pre: State | null = null
+  /** The state the next token is held to, or null where nothing is. */
+  private get active(): State | null {
+    if (this.state !== null) return this.state
+    return this.pre !== null && !this.thinking.thinking ? this.pre : null
   }
-  private closingMasks = new Map<number, Uint32Array | null>()
+  /** A fresh preamble where the format holds a required call's: the XML format's (LFM2's text before a call is free, as in llama.cpp). */
+  private freshPreamble(): State | null {
+    if (!this.o.required || this.o.format === "lfm2") return null
+    return preamble(() => ({ k: "special", ids: [this.o.start], next: () => this.begin() }))
+  }
 
   private begin(): State {
-    return this.o.format === "lfm2" ? pythonCalls(this.tools, this.o.end, this.o.parallel) : xmlCall(this.tools, this.o.end)
+    return this.o.format === "lfm2"
+      ? pythonCalls(this.tools, this.o.end, this.o.parallel, !this.o.restricted)
+      : xmlCall(this.tools, { end: this.o.end, eog: this.o.eog, start: this.o.start, parallel: this.o.parallel })
   }
 
   /**
@@ -509,7 +839,7 @@ export class ToolCallGrammar {
    * next mask.
    */
   async ready() {
-    const s = this.state
+    const s = this.active
     if (s?.k === "json" && !this.sub) {
       this.sub = (await this.freshFor(s.schema, false))!.constraint!.clone()
       this.after = this.afterOf(s)
@@ -533,6 +863,7 @@ export class ToolCallGrammar {
 
   /** Sets the bits of the tokens that may come next in a byte-level state (see allow). */
   private walk(s: State, bits: Uint32Array, into?: (s: JsonState, rest: Uint8Array, token: number) => boolean) {
+    if (s.k === "pre") return preambleBits(this.o.vocab, s, bits)
     const open = s.k === "until" ? s.m === 0 : s.k === "quoted" && s.q !== 0 && !s.esc
     if (open) {
       const { safe, rest } = split(this.o.vocab, s.k === "until" ? [s.suffix[0]] : [(s as { q: number }).q, 0x5c])
@@ -613,31 +944,21 @@ export class ToolCallGrammar {
 
   /** The tokens that may come next, or null where the call doesn't decide (outside a call). */
   mask(): Uint32Array | null {
-    const s = this.state
-    if (s === null) {
-      if (!this.opening) return this.o.required && this.thinking.thinking ? this.closingMask() : null
-      const bits = new Uint32Array(Math.ceil(this.o.vocab.size / 32))
-      setBit(bits, this.o.start)
-      if (this.o.opensThinking && !this.started && this.o.think !== null) setBit(bits, this.o.think)
-      return bits
-    }
+    const s = this.active
+    if (s === null) return null
     const bits = new Uint32Array(Math.ceil(this.o.vocab.size / 32))
     switch (s.k) {
       case "end":
-        setBit(bits, this.o.eos)
-        if (this.o.parallel && this.o.format !== "lfm2") {
-          setBit(bits, this.o.start)
-          for (const id of this.o.vocab.whitespace) setBit(bits, id)
-        }
+        for (const id of this.o.eog) setBit(bits, id)
         return bits
       case "special":
-        setBit(bits, s.id)
+        for (const id of s.ids) setBit(bits, id)
         return bits
       case "json": {
         if (!this.sub) throw new Error("ToolCallGrammar.ready() must run before mask().")
         const value = this.sub.computeMask()
         bits.set(value.subarray(0, bits.length))
-        bits[this.o.eos >>> 5] &= ~(1 << (this.o.eos & 31))
+        for (const id of this.o.eog) bits[id >>> 5] &= ~(1 << (id & 31))
         if (this.sub.complete) allow(this.o.vocab, this.after!, bits)
         // A token may also run past the value's end: a head that ends it, then the text after it.
         const after = this.after!
@@ -655,9 +976,12 @@ export class ToolCallGrammar {
         return bits
       }
       default:
-        // As ready() walked it for this state (states are never changed), or walked now.
-        if (this.prepared?.state === s) return this.prepared.bits.slice()
-        this.walk(s, bits, this.into)
+        // As ready() walked it for this state (states are never changed), or walked now; and the special tokens it may take.
+        if (this.prepared?.state === s) bits.set(this.prepared.bits)
+        else this.walk(s, bits, this.into)
+        for (const id of specialsOf(s)) setBit(bits, id)
+        // (Before a required call, a model that writes its own `<think>` may open a thought first.)
+        if (s === this.pre && this.o.opensThinking && !this.started && this.o.think !== null) setBit(bits, this.o.think)
         return bits
     }
   }
@@ -677,14 +1001,29 @@ export class ToolCallGrammar {
   observe(token: number, text?: string) {
     this.started = true
     const s = this.state
-    if (s === null || s.k === "end") {
-      if (!this.thinking.thinking && token === this.o.start && (s === null || this.o.parallel)) this.state = this.begin()
-      this.thinking.observe(text ?? this.textOf(token))
+    if (s === null) {
+      const thinking = this.thinking.thinking
+      if ((!thinking || this.o.format !== "lfm2") && token === this.o.start) {
+        this.state = this.begin()
+        this.pre = null
+      } else if (!thinking && this.pre) {
+        // Text before a required call (a special token, like a model's own `<think>`, leaves it as it is).
+        const bytes = this.o.vocab.bytes[token] ?? new Uint8Array(0)
+        if (bytes.length) this.pre = run(this.pre, bytes)
+      }
+      const special = token === this.o.think ? "<think>" : token === this.o.thinkEnd ? "</think>" : token === this.o.start && this.o.format !== "lfm2" ? "<tool_call>" : undefined
+      const said = text ?? special ?? this.textOf(token)
+      this.thinking.observe(said, undefined, special)
+      // A thought that closed: the text before the call starts after it.
+      if (thinking && !this.thinking.thinking && this.state === null) this.pre = this.freshPreamble()
       return
     }
+    if (s.k === "end") return
+    if (token === this.o.end) this.closed = true
+    else if (token === this.o.start) this.closed = false
     if (s.k === "special") {
-      if (token !== s.id) throw new Error("The tool call's grammar didn't allow that token.")
-      this.state = s.next()
+      if (!s.ids.includes(token)) throw new Error("The tool call's grammar didn't allow that token.")
+      this.state = s.next(token)
       return
     }
     const bytes = this.o.vocab.bytes[token] ?? new Uint8Array(0)
@@ -711,7 +1050,7 @@ export class ToolCallGrammar {
       this.state = out
       return
     }
-    const out = bytes.length ? run(s, bytes) : null
+    const out = bytes.length ? run(s, bytes) : stepSpecial(s, token)
     if (out) {
       this.state = out
       return

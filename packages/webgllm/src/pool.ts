@@ -14,7 +14,7 @@ import type { ModelStorage } from "./model-files.js"
 import { MemoryBudget } from "./model-memory.js"
 import type { LoadProgress, ModelUnloadReason, WebGLLMEventMap } from "./openai.js"
 import type { WorkerRequest, WorkerResponse } from "./protocol.js"
-import type { Sampling } from "./sampler.js"
+import type { SamplingSettings } from "./sampler.js"
 
 export type LogLevel = "debug" | "info" | "warn" | "error" | "silent"
 
@@ -712,7 +712,7 @@ export class ModelPool {
   async forward(
     model: string,
     inputIds: Array<number>,
-    sampling: Sampling,
+    sampling: SamplingSettings,
     /** `since`: unloadMark when the caller asked (an unload since then stops it, loaded or not, however long it waited). */
     options: { contextLength?: number; signal?: AbortSignal; since?: number } = {}
   ): Promise<number> {

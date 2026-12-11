@@ -106,7 +106,7 @@ test("named chat templates: the resolver reads the one the tokenizer renders", a
   assert.equal(tokenizer.applyChatTemplate([{ role: "user", content: "hi" }], { enableThinking: true, addGenerationPrompt: true }), "hi<think>")
 })
 
-test("a transient Hub error isn't kept: the next resolution reads generation_config.json again", async () => {
+test("a transient Hub error isn't kept: the next resolution reads the chat template again", async () => {
   const name = "someone/LFM2-350M-flaky-GGUF"
   let available = false
   const calls = fakeHub({
@@ -118,13 +118,15 @@ test("a transient Hub error isn't kept: the next resolution reads generation_con
         gguf: { architecture: "lfm2" }
       }
     },
-    [`https://huggingface.co/${name}/resolve/main/chat_template.jinja`]: { status: 200, body: "{{ tools }}" },
-    [`https://huggingface.co/${name}/resolve/main/generation_config.json`]: () =>
-      available ? { status: 200, body: { do_sample: true, temperature: 0.3, top_k: 40 } } : { status: 503, body: "busy" }
+    [`https://huggingface.co/${name}/resolve/main/chat_template.jinja`]: () =>
+      available ? { status: 200, body: "{{ tools }}" } : { status: 503, body: "busy" }
   })
   assert.equal(await code(resolveModel(name)), "download-failed")
   available = true
   const meta = await resolveModel(name)
-  assert.deepEqual(meta.sampling, { temperature: 0.3, top_k: 40, repetition_penalty: 1 })
-  assert.equal(calls.filter((url) => url.endsWith("generation_config.json")).length, 2)
+  assert.ok(meta.supports.capabilities.includes("tools"))
+  assert.equal(calls.filter((url) => url.endsWith("chat_template.jinja")).length, 2)
+  // A GGUF's own sampling is in its metadata: the repository's generation_config.json isn't read.
+  assert.equal(meta.sampling, undefined)
+  assert.equal(calls.filter((url) => url.endsWith("generation_config.json")).length, 0)
 })

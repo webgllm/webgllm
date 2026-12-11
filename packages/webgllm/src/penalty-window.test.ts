@@ -24,7 +24,7 @@ test("size 0 penalizes nothing; a negative size keeps every token", () => {
 })
 
 test("the sampler penalizes only what's in the window: a token read long ago isn't", () => {
-  const sampler = createSampler({ temperature: 0, top_k: 0, repetition_penalty: 2, repeat_last_n: 2 })
+  const sampler = createSampler({ temperature: 0, top_k: 0, top_p: 1, min_p: 0, repetition_penalty: 2, presence_penalty: 0, frequency_penalty: 0, repeat_last_n: 2 })
   sampler.see([0, 1, 2])
   const logits = Float32Array.of(4, 4, 4, 3.9)
   const { ids } = sampler.distribution(logits)

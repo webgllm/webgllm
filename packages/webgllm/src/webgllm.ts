@@ -6,6 +6,7 @@ import { Images } from "./images.js"
 import { isImageModel } from "./image-models.js"
 import {
   buildCompletion,
+  callableTools,
   createChunkWriter,
   createReplyReader,
   planCompletion,
@@ -332,7 +333,7 @@ export class WebGLLM {
       // In a worker of the caller's (one model): its turn, as a completion's, from its load on.
       const end = await this.pool.turn()
       try {
-        return await this.pool.forward(model, inputIds, modelMeta(model).sampling, { contextLength: this.options.contextLength, since })
+        return await this.pool.forward(model, inputIds, modelMeta(model).sampling ?? {}, { contextLength: this.options.contextLength, since })
       } finally {
         end()
       }
@@ -450,10 +451,10 @@ class Completions {
     const end = await abortable(
       this.pool.generate(plan.model, plan.generate, {
         contextLength: this.llm.contextLength,
-        onToken: (text, scored) => {
+        onToken: (text, scored, special) => {
           written = keepTail(written + text)
           if (scored) logprobs.push(...scored)
-          for (const d of reader.push(text)) if (!("tool_call" in d)) deltas.push(d)
+          for (const d of reader.push(text, special)) if (!("tool_call" in d)) deltas.push(d)
         },
         ...(options.onProgress && { onProgress: options.onProgress }),
         ...(options.signal && { signal: options.signal })
@@ -484,12 +485,12 @@ class Completions {
     last: { calls: Array<ParsedToolCall>; malformed?: string; finishReason: FinishReason },
     signal: AbortSignal | undefined
   ): Promise<{ calls: Array<ParsedToolCall>; deltas: Array<ReplyDelta>; repairs: Array<RunTimings>; finishReason: FinishReason }> {
-    const calls = [...last.calls]
+    let calls = [...last.calls]
     const repairs: Array<RunTimings> = []
     let finishReason = last.finishReason
     let malformed = last.malformed
     if (plan.parseTools && plan.repairToolCalls) {
-      for (const repair of await planRepairs(calls, malformed, plan.generate.tools, last.finishReason)) {
+      for (const repair of await planRepairs(calls, malformed, plan.generate.tools, last.finishReason, plan.generate.toolChoice)) {
         throwIfAborted(signal)
         // The call is read from the repair's reply as any reply's is; its text and thinking aren't shown.
         const reader = createReplyReader({ format: modelMeta(plan.model).toolFormat ?? "lfm3", parseTools: true, parallelToolCalls: false, tools: plan.generate.tools })
@@ -497,9 +498,9 @@ class Completions {
         const end = await abortable(
           this.pool.generate(plan.model, repairRequest(plan, repair), {
             contextLength: this.llm.contextLength,
-            onToken: (text) => {
+            onToken: (text, _scored, special) => {
               written = keepTail(written + text)
-              reader.push(text)
+              reader.push(text, special)
             },
             ...(signal && { signal })
           }),
@@ -513,6 +514,8 @@ class Completions {
         repairs.push(end.stats)
         if (done.finishReason === "length") {
           // Cut off: the call as far as it was written (none written: the call stays), and the reply ends as one cut off.
+          // A call to a tool the request can't call doesn't take the call's place, cut off or not.
+          if (call && !callableTools(plan.generate.tools, plan.generate.toolChoice).some((t) => t.function.name === call.name)) continue
           if (call) calls[repair.index] = call
           finishReason = "length"
           malformed = undefined
@@ -520,10 +523,13 @@ class Completions {
         }
         if (!call) throw new Error("A tool call couldn't be repaired.")
         // Only a repair that checks out takes the call's place; otherwise the call stays as the model wrote it.
-        if ((await planRepairs([call], undefined, plan.generate.tools, done.finishReason)).length > 0) continue
+        if ((await planRepairs([call], undefined, plan.generate.tools, done.finishReason, plan.generate.toolChoice)).length > 0) continue
         calls[repair.index] = { name: call.name, args: call.args }
         malformed = undefined
       }
+      // A call the request can't make never comes back: one a repair didn't replace (cut off before its call, or failing its check) is dropped.
+      const callable = callableTools(plan.generate.tools, plan.generate.toolChoice)
+      calls = calls.filter((c) => callable.some((t) => t.function.name === c.name))
     }
     return { calls, deltas: malformed !== undefined ? [{ content: malformed }] : [], repairs, finishReason }
   }
@@ -539,10 +545,10 @@ class Completions {
       let written = ""
       const ended = await this.pool.generate(plan.model, plan.generate, {
         contextLength: this.llm.contextLength,
-        onToken: (text, scored) => {
+        onToken: (text, scored, special) => {
           written = keepTail(written + text)
           writer.logprobs(scored)
-          emit(...reader.push(text).map((d) => writer.delta(d)))
+          emit(...reader.push(text, special).map((d) => writer.delta(d)))
         },
         ...(options.onProgress && { onProgress: options.onProgress }),
         signal

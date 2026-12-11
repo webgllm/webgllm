@@ -15,6 +15,7 @@ import {
 } from "./chat-completions.js"
 import type { StreamDelta } from "./chat-completions.js"
 import { WebGLLMError } from "./errors.js"
+import { tagsIn } from "./reply.js"
 import type { ChatCompletionCreateParams } from "./openai.js"
 import type { RunTimings } from "./protocol.js"
 
@@ -38,15 +39,28 @@ function code(fn: () => unknown): string | undefined {
   return undefined
 }
 
-test("a plain request takes the model card's sampling and nothing else", () => {
+test("a plain request sends the model's table and nothing else: none where its own config has the card's values", () => {
+  // LFM3's GGUF holds its card's sampling in its metadata: no table, the worker reads it.
   const plan = planCompletion({ model: LFM3, messages: hi })
   assert.equal(plan.stream, false)
   assert.deepEqual(plan.generate, {
     chat: [{ role: "user", content: "hi" }],
     tools: [],
-    sampling: { temperature: 0.1, top_k: 50, repetition_penalty: 1.1 }
+    sampling: {}
   })
   assert.equal(plan.parseTools, false)
+  // LFM2.5's GGUF has no sampling keys: its card's values, those it names only.
+  assert.deepEqual(planCompletion({ model: LFM2, messages: hi }).generate.sampling, { temperature: 0.1, top_k: 50, repetition_penalty: 1.05 })
+})
+
+test("the request's fields go over the model's table, field by field", () => {
+  assert.deepEqual(planCompletion({ model: LFM2, messages: hi, temperature: 0.7, top_p: 0.5 }).generate.sampling, {
+    temperature: 0.7,
+    top_k: 50,
+    repetition_penalty: 1.05,
+    top_p: 0.5
+  })
+  assert.deepEqual(planCompletion({ model: LFM3, messages: hi, repeat_last_n: -1 }).generate.sampling, { repeat_last_n: -1 })
 })
 
 test("request fields map onto the generate request", () => {
@@ -83,7 +97,8 @@ test("request fields map onto the generate request", () => {
     repetition_penalty: 1.2,
     top_p: 0.9,
     min_p: 0.05,
-    presence_penalty: 0
+    presence_penalty: 0,
+    frequency_penalty: 0
   })
 })
 
@@ -91,60 +106,52 @@ test("max_tokens alone is the limit", () => {
   assert.equal(planCompletion({ model: LFM3, messages: hi, max_tokens: 3 }).generate.maxTokens, 3)
 })
 
-test("reasoning_effort switches thinking and its sampling", () => {
-  const on = planCompletion({ model: QWEN, messages: hi, reasoning_effort: "high" })
-  assert.equal(on.generate.thinking, true)
-  assert.equal(on.generate.sampling.top_p, 0.95)
-  assert.equal(on.generate.sampling.presence_penalty, 1.5)
+test("reasoning_effort as llama.cpp reads it: \"none\" or \"off\" turns thinking off; other levels go to the template", () => {
   const off = planCompletion({ model: QWEN, messages: hi, reasoning_effort: "none" })
   assert.equal(off.generate.thinking, false)
-  assert.equal(off.generate.sampling.top_p, 1)
+  assert.equal(off.generate.reasoningEffort, "none")
+  assert.equal(off.generate.sampling.top_p, 1, "the sampling of thinking off")
+  assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning_effort: "off" }).generate.thinking, false)
+  // Whatever the model: one that always thinks gets enable_thinking false too, as llama.cpp gives it.
+  assert.equal(planCompletion({ model: LFM2_THINKING, messages: hi, reasoning_effort: "none" }).generate.thinking, false)
+  // Another level leaves thinking as it was (the template's default) and goes to the template.
+  const high = planCompletion({ model: QWEN, messages: hi, reasoning_effort: "high" })
+  assert.equal("thinking" in high.generate, false)
+  assert.equal(high.generate.reasoningEffort, "high")
+  assert.equal(high.generate.sampling.presence_penalty, 1.5, "a thinking model thinks by default: its thinking sampling")
+  assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning_effort: "max" }).generate.reasoningEffort, "max")
   assert.equal("thinking" in planCompletion({ model: QWEN, messages: hi }).generate, false)
-  // A model that always thinks ignores "none"; one that never thinks ignores any level.
-  assert.equal("thinking" in planCompletion({ model: LFM2_THINKING, messages: hi, reasoning_effort: "none" }).generate, false)
-  assert.equal("thinking" in planCompletion({ model: LFM2, messages: hi, reasoning_effort: "high" }).generate, false)
-  assert.equal(code(() => planCompletion({ model: QWEN, messages: hi, reasoning_effort: "max" as never })), "TypeError")
+  assert.equal(planCompletion({ model: QWEN, messages: hi }).generate.sampling.presence_penalty, 1.5)
+  assert.equal(code(() => planCompletion({ model: QWEN, messages: hi, reasoning_effort: 1 as never })), "TypeError")
 })
 
-test("a thinking budget (reasoning.max_tokens) needs a model that takes one, turns thinking on, and is dropped with thinking off", () => {
-  const budgeted = planCompletion({ model: QWEN, messages: hi, reasoning: { max_tokens: 64 } }).generate
-  assert.equal(budgeted.thinkingBudgetTokens, 64)
-  assert.equal(budgeted.thinking, true)
-  assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning: { effort: "high", max_tokens: 64 } }).generate.thinkingBudgetTokens, 64)
-  assert.equal(
-    "thinkingBudgetTokens" in planCompletion({ model: QWEN, messages: hi, reasoning: { effort: "none", max_tokens: 64 } }).generate,
-    false
-  )
-  assert.equal(code(() => planCompletion({ model: LFM2, messages: hi, reasoning: { max_tokens: 64 } })), "unsupported-parameter")
-  // llama.cpp's names: a budget only (thinking as it was), -1 for none, and they must agree with reasoning.max_tokens.
-  const llama = planCompletion({ model: QWEN, messages: hi, reasoning_effort: "high", reasoning_budget_tokens: 64 }).generate
-  assert.equal(llama.thinkingBudgetTokens, 64)
-  assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning_effort: "high", thinking_budget_tokens: 32 }).generate.thinkingBudgetTokens, 32)
-  assert.equal("thinking" in planCompletion({ model: QWEN, messages: hi, reasoning_budget_tokens: 64 }).generate, false)
+test("the thinking budget: llama.cpp's reasoning_budget_tokens or thinking_budget_tokens; held with thinking off; skipped for a model that doesn't think", () => {
+  assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning_budget_tokens: 64 }).generate.thinkingBudgetTokens, 64)
+  assert.equal("thinking" in planCompletion({ model: QWEN, messages: hi, reasoning_budget_tokens: 64 }).generate, false, "a budget only")
+  assert.equal(planCompletion({ model: QWEN, messages: hi, thinking_budget_tokens: 32 }).generate.thinkingBudgetTokens, 32)
+  assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning_budget_tokens: 64, thinking_budget_tokens: 32 }).generate.thinkingBudgetTokens, 64)
+  // With thinking off, a thought the model opens itself is held to it, as llama.cpp passes a budget whenever the template has think tags.
+  assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning_effort: "none", reasoning_budget_tokens: 64 }).generate.thinkingBudgetTokens, 64)
   assert.equal("thinkingBudgetTokens" in planCompletion({ model: QWEN, messages: hi, reasoning_budget_tokens: -1 }).generate, false)
-  assert.equal(code(() => planCompletion({ model: QWEN, messages: hi, reasoning: { max_tokens: 64 }, reasoning_budget_tokens: 32 })), "TypeError")
+  assert.equal("thinkingBudgetTokens" in planCompletion({ model: LFM2, messages: hi, reasoning_budget_tokens: 64 }).generate, false)
+  // OpenRouter's reasoning object isn't llama.cpp's: ignored, as there.
+  const openrouter = planCompletion({ model: QWEN, messages: hi, reasoning: { effort: "none", max_tokens: 64 } } as never).generate
+  assert.equal("thinking" in openrouter, false)
+  assert.equal("thinkingBudgetTokens" in openrouter, false)
 })
 
-test("chat_template_kwargs and the effort go to the template, as llama.cpp passes them", () => {
+test("chat_template_kwargs go to the template, enable_thinking too, as llama.cpp passes them", () => {
   const kw = planCompletion({ model: QWEN, messages: hi, chat_template_kwargs: { enable_thinking: true, preserve_thinking: true } }).generate
   assert.equal(kw.thinking, true)
-  assert.deepEqual(kw.templateVariables, { preserve_thinking: true })
+  assert.deepEqual(kw.templateVariables, { enable_thinking: true, preserve_thinking: true })
   // reasoning_effort "none" wins over the kwargs' enable_thinking; another level leaves it be.
   assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning_effort: "none", chat_template_kwargs: { enable_thinking: true } }).generate.thinking, false)
-  assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning_effort: "low", chat_template_kwargs: { enable_thinking: false } }).generate.thinking, false)
-  assert.deepEqual(planCompletion({ model: QWEN, messages: hi, reasoning_effort: "low" }).generate.templateVariables, { reasoning_effort: "low", reasoning_strength: "low" })
-  assert.equal("templateVariables" in planCompletion({ model: QWEN, messages: hi, reasoning_effort: "none" }).generate, false)
+  const low = planCompletion({ model: QWEN, messages: hi, reasoning_effort: "low", chat_template_kwargs: { enable_thinking: false } }).generate
+  assert.equal(low.thinking, false)
+  assert.equal(low.sampling.top_p, 1, "the sampling of thinking off")
   assert.equal("templateVariables" in planCompletion({ model: QWEN, messages: hi }).generate, false)
   assert.equal(code(() => planCompletion({ model: QWEN, messages: hi, chat_template_kwargs: { enable_thinking: "yes" } })), "TypeError")
   assert.equal(code(() => planCompletion({ model: QWEN, messages: hi, chat_template_kwargs: [] as never })), "TypeError")
-})
-
-test("reasoning.effort works as reasoning_effort; the two must agree, and other reasoning fields are refused", () => {
-  assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning: { effort: "none" } }).generate.thinking, false)
-  assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning_effort: "high", reasoning: { effort: "high" } }).generate.thinking, true)
-  assert.throws(() => planCompletion({ model: QWEN, messages: hi, reasoning_effort: "none", reasoning: { effort: "high" } }), TypeError)
-  assert.equal(code(() => planCompletion({ model: QWEN, messages: hi, reasoning: { exclude: true } as never })), "unsupported-parameter")
-  assert.throws(() => planCompletion({ model: QWEN, messages: hi, reasoning: "high" as never }), TypeError)
 })
 
 test("unsupported OpenAI fields throw unsupported-parameter", () => {
@@ -204,6 +211,19 @@ test("json_schema objects that don't set additionalProperties are closed, as too
   assert.deepEqual(planCompletion({ model: LFM3, messages: hi, response_format: { type: "json_object" } }).generate.outputSchema, { type: "object" })
 })
 
+test("allowed_tools as llama.cpp master reads it: auto or required, names that each match one tool", () => {
+  const time = { type: "function" as const, function: { name: "get_time", parameters: { type: "object", properties: {} } } }
+  const allowed = (mode: string, names: Array<string>) => ({ type: "allowed_tools", allowed_tools: { mode, tools: names.map((name) => ({ type: "function", function: { name } })) } })
+  const plan = (tool_choice: unknown) => planCompletion({ model: LFM3, messages: hi, tools: [weather, time], tool_choice } as never)
+  assert.deepEqual(plan(allowed("required", ["get_time"])).generate.toolChoice, { mode: "required", names: ["get_time"] })
+  assert.deepEqual(plan(allowed("auto", ["get_time"])).generate.toolChoice, { mode: "auto", names: ["get_time"] })
+  // An empty list: "none" for auto, refused for required.
+  assert.equal(plan(allowed("auto", [])).generate.toolChoice, "none")
+  assert.equal(code(() => plan(allowed("required", []))), "TypeError")
+  assert.equal(code(() => plan(allowed("required", ["nope"]))), "TypeError")
+  assert.equal(code(() => plan(allowed("sometimes", ["get_time"]))), "TypeError")
+})
+
 test("tools and tool_choice", () => {
   const auto = planCompletion({ model: LFM3, messages: hi, tools: [weather] })
   assert.equal(auto.parseTools, true)
@@ -242,7 +262,7 @@ test("tools and tool_choice", () => {
   assert.deepEqual(bare.generate.tools[0]?.function, { name: "now", description: "", parameters: {} })
 })
 
-test("messages: system and developer join first; parts join; tool calls get object arguments", () => {
+test("messages: system and developer stay where they are; parts stay parts; call arguments stay their JSON text", () => {
   const chat = toChatMessages([
     { role: "system", content: "Be brief." },
     { role: "user", content: [{ type: "text", text: "Weather " }, { type: "text", text: "in Paris?" }] },
@@ -256,13 +276,14 @@ test("messages: system and developer join first; parts join; tool calls get obje
     { role: "tool", tool_call_id: "call_1", content: "18C" }
   ])
   assert.deepEqual(chat, [
-    { role: "system", content: "Be brief.\n\nUse tools." },
-    { role: "user", content: "Weather in Paris?" },
+    { role: "system", content: "Be brief." },
+    { role: "user", content: [{ type: "text", text: "Weather " }, { type: "text", text: "in Paris?" }] },
+    { role: "system", content: "Use tools." },
     {
       role: "assistant",
       content: "",
       reasoning_content: "Need the tool.",
-      tool_calls: [{ id: "call_1", type: "function", function: { name: "get_weather", arguments: { city: "Paris" } } }]
+      tool_calls: [{ id: "call_1", type: "function", function: { name: "get_weather", arguments: '{"city":"Paris"}' } }]
     },
     // A tool result's name only where the message gives one, as llama.cpp reads it.
     { role: "tool", content: "18C", tool_call_id: "call_1" }
@@ -289,19 +310,64 @@ test("messages: as llama.cpp passes them: thinking on every assistant turn, call
       role: "assistant",
       content: "",
       reasoning_content: "hmm",
-      tool_calls: [{ id: "c", type: "function", function: { name: "get_weather", arguments: { city: "Oslo" } } }]
+      tool_calls: [{ id: "c", type: "function", function: { name: "get_weather", arguments: '{"city":"Oslo"}' } }]
     },
     { role: "tool", content: "", tool_call_id: "c", name: "get_weather" },
     { role: "assistant", content: "It's 18C.", reasoning_content: "done" },
     { role: "user", content: "" },
     { role: "assistant", content: "" }
   ])
-  // Arguments that aren't JSON (a call cut off at the token limit) are {}: the templates fail on a string.
-  const cut = toChatMessages([
+  // Text is kept as given (the tokenizer parses it for templates that read objects); a value becomes its JSON.
+  const given = toChatMessages([
     { role: "user", content: "Weather?" },
-    { role: "assistant", content: "", tool_calls: [{ id: "c", type: "function", function: { name: "get_weather", arguments: '{"city":"Os' } }] }
+    { role: "assistant", content: "", tool_calls: [{ id: "c", type: "function", function: { name: "get_weather", arguments: '{"city":"Os' } }] },
+    { role: "assistant", content: "", tool_calls: [{ id: "d", type: "function", function: { name: "get_weather", arguments: { city: "Oslo" } as never } }] }
   ])
-  assert.deepEqual(cut[1]?.tool_calls?.[0]?.function.arguments, {})
+  assert.equal(given[1]?.tool_calls?.[0]?.function.arguments, '{"city":"Os')
+  assert.equal(given[2]?.tool_calls?.[0]?.function.arguments, '{"city":"Oslo"}')
+  assert.throws(
+    () => toChatMessages([{ role: "user", content: "x" }, { role: "assistant", content: "", tool_calls: [{ id: "c", type: "function", function: { name: "f" } }] } as never]),
+    TypeError
+  )
+})
+
+test("messages: a refusal part is refused, as llama-server refuses parts it doesn't read", () => {
+  assert.throws(
+    () => toChatMessages([{ role: "user", content: "Hi" }, { role: "assistant", content: [{ type: "refusal", refusal: "No." }] } as never]),
+    { code: "unsupported-parameter" }
+  )
+})
+
+test("messages: a name goes to the template on any message; a message without content is refused, as llama-server refuses it", () => {
+  assert.deepEqual(toChatMessages([{ role: "user", content: "Hi", name: "Ana" }, { role: "assistant", content: "Hello", name: "Bot" } as never]), [
+    { role: "user", content: "Hi", name: "Ana" },
+    { role: "assistant", content: "Hello", name: "Bot" }
+  ])
+  assert.throws(() => toChatMessages([{ role: "user" } as never]), /All non-assistant messages must contain 'content'/)
+  assert.throws(() => toChatMessages([{ role: "user", content: "Hi" }, { role: "assistant" } as never]), /Assistant message must contain either 'content' or 'tool_calls'/)
+  // An assistant message with tool calls and no content is fine.
+  assert.equal(toChatMessages([{ role: "user", content: "Hi" }, { role: "assistant", tool_calls: [{ id: "c", type: "function", function: { name: "f", arguments: "{}" } }] } as never])[1]?.content, "")
+})
+
+test("continue_final_message and add_generation_prompt, as llama-server reads them", () => {
+  const withReply = [...hi, { role: "assistant" as const, content: "Hel" }]
+  // A last assistant message is continued by default (prefill_assistant), with no generation prompt.
+  const prefill = planCompletion({ model: LFM3, messages: withReply }).generate
+  assert.equal(prefill.continueFinalMessage, true)
+  assert.equal("addGenerationPrompt" in prefill, false)
+  // Explicitly: with add_generation_prompt false, as llama.cpp requires.
+  assert.equal(planCompletion({ model: LFM3, messages: withReply, continue_final_message: "content", add_generation_prompt: false }).generate.continueFinalMessage, "content")
+  assert.equal(planCompletion({ model: LFM3, messages: hi, continue_final_message: "reasoning_content", add_generation_prompt: false }).generate.continueFinalMessage, "reasoning")
+  assert.throws(() => planCompletion({ model: LFM3, messages: hi, continue_final_message: true }), /Cannot set both add_generation_prompt and continue_final_message/)
+  assert.throws(() => planCompletion({ model: LFM3, messages: hi, continue_final_message: "yes", add_generation_prompt: false } as never), /Invalid continue_final_message/)
+  // No generation prompt, no continuation.
+  assert.equal(planCompletion({ model: LFM3, messages: hi, add_generation_prompt: false }).generate.addGenerationPrompt, false)
+  assert.equal("addGenerationPrompt" in planCompletion({ model: LFM3, messages: hi }).generate, false)
+  assert.throws(() => planCompletion({ model: LFM3, messages: [...withReply, { role: "assistant", content: "x" }] }), /Cannot have 2 or more assistant messages/)
+  assert.throws(
+    () => planCompletion({ model: LFM3, messages: [...hi, { role: "assistant", content: "", tool_calls: [{ id: "c", type: "function", function: { name: "f", arguments: "{}" } }] }] }),
+    /Cannot continue an assistant message that contains tool calls/
+  )
 })
 
 const end = { finishReason: "stop" as const }
@@ -310,9 +376,20 @@ const ids = () => {
   return () => `call_${n++}`
 }
 
+/** Pieces with where special tokens' text starts in each: every XML tag in the whole text is one (see tagsIn), by where it starts. */
+function withTags(pieces: Array<string>): Array<[string, Array<number>]> {
+  const all = tagsIn(pieces.join(""))
+  let at = 0
+  return pieces.map((p) => {
+    const tags = all.filter((t) => t >= at && t < at + p.length).map((t) => t - at)
+    at += p.length
+    return [p, tags]
+  })
+}
+
 function readAll(pieces: Array<string>, options: Parameters<typeof createReplyReader>[0], last: Parameters<ReturnType<typeof createReplyReader>["finish"]>[0] = end) {
   const reader = createReplyReader({ newId: ids(), ...options })
-  const deltas: Array<StreamDelta> = pieces.flatMap((p) => reader.push(p))
+  const deltas: Array<StreamDelta> = withTags(pieces).flatMap(([p, tags]) => reader.push(p, tags))
   const done = reader.finish(last)
   // Unrepaired markup shows as text (repair is tested apart: planRepairs).
   const all: Array<StreamDelta> = [...deltas, ...done.deltas, ...(done.malformed !== undefined ? [{ content: done.malformed }] : [])]
@@ -346,8 +423,12 @@ test("the reader parses LFM3/Qwen XML tool calls and streams the text before the
 test("the reader parses LFM2 calls, several per reply unless parallel calls are off", () => {
   const raw = '<|tool_call_start|>[get_weather(city="Paris"), get_weather(city="Rome")]<|tool_call_end|>'
   assert.equal(readAll([raw], { parseTools: true, format: "lfm2" }).toolCalls.length, 2)
+  // Without parallel calls llama.cpp master's grammar takes one call (`[` call `]`): its parser rejects two, so they're text.
   const one = readAll([raw], { parseTools: true, format: "lfm2", parallelToolCalls: false })
-  assert.deepEqual(one.toolCalls.map((c) => c.function.arguments), ['{"city":"Paris"}'])
+  assert.deepEqual(one.toolCalls, [])
+  assert.equal(one.content, raw)
+  const single = readAll(['<|tool_call_start|>[get_weather(city="Paris")]<|tool_call_end|>'], { parseTools: true, format: "lfm2", parallelToolCalls: false })
+  assert.deepEqual(single.toolCalls.map((c) => c.function.arguments), ['{"city":"Paris"}'])
 })
 
 test("markup that isn't a tool call stays text; no tools means no parsing", () => {
@@ -456,8 +537,33 @@ test("planRepairs: valid calls pass; bad arguments, unknown tools and unparsed m
   assert.deepEqual(await planRepairs([{ name: "odd", args: { a: 1 } }], undefined, [odd]), [])
 })
 
-test("repairRequest appends the failed call and a note, drops stop strings and closes thinking", () => {
-  const qwen = planCompletion({ model: "unsloth/Qwen3.5-2B-GGUF", messages: hi, tools: [weatherTool], stop: ["END"], reasoning: { effort: "high", max_tokens: 300 } })
+test("planRepairs keeps a named choice's or allowed_tools' callable tools", async () => {
+  const time = { type: "function" as const, function: { name: "get_time", parameters: { type: "object", properties: {} } } }
+  const news = { type: "function" as const, function: { name: "get_news", parameters: { type: "object", properties: {} } } }
+  const tools = [weatherTool, time, news]
+  const timeCall = { name: "get_time", args: {} }
+  // A call to an offered tool the request didn't allow is repaired, held to the allowed ones; markup too.
+  for (const choice of [{ name: "get_weather" }, { mode: "auto" as const, names: ["get_weather"] }, { mode: "required" as const, names: ["get_weather"] }]) {
+    assert.deepEqual(await planRepairs([timeCall], undefined, tools, "stop", choice), [{ index: 0, problem: "unknown-tool", choice: { name: "get_weather" }, draft: timeCall }])
+    assert.deepEqual((await planRepairs([], "junk", tools, "stop", choice))[0]?.choice, { name: "get_weather" })
+  }
+  const two = { mode: "auto" as const, names: ["get_weather", "get_news"] }
+  assert.deepEqual((await planRepairs([timeCall], undefined, tools, "stop", two))[0]?.choice, { mode: "required", names: ["get_weather", "get_news"] })
+  assert.deepEqual(await planRepairs([{ name: "get_news", args: {} }], undefined, tools, "stop", two), [])
+  // Unrestricted choices repair over every tool.
+  for (const choice of ["auto" as const, "required" as const, undefined]) {
+    assert.deepEqual(await planRepairs([timeCall], undefined, tools, "stop", choice), [])
+    assert.equal((await planRepairs([], "junk", tools, "stop", choice))[0]?.choice, "any")
+  }
+  // The note names only the callable tools; every tool stays in the prompt.
+  const plan = planCompletion({ model: "unsloth/Qwen3.5-2B-GGUF", messages: hi, tools: [weatherTool, time], tool_choice: { type: "function", function: { name: "get_weather" } } })
+  const request = repairRequest(plan, { index: 0, problem: "unknown-tool", choice: { name: "get_weather" }, draft: timeCall })
+  assert.deepEqual(request.tools.map((t) => t.function.name), ["get_weather", "get_time"])
+  assert.equal(request.chat.at(-1)?.content, "get_time can't be called here. Call one of these instead: get_weather.")
+})
+
+test("repairRequest appends the failed call and a note, keeps stop strings and closes thinking", () => {
+  const qwen = planCompletion({ model: "unsloth/Qwen3.5-2B-GGUF", messages: hi, tools: [weatherTool], stop: ["END"], chat_template_kwargs: { enable_thinking: true }, reasoning_budget_tokens: 300 })
   const draft = { name: "get_weather", args: { town: "Paris" } }
   const request = repairRequest(qwen, { index: 0, problem: "invalid-arguments", choice: { name: "get_weather" }, draft })
   // The prompt so far is kept as it was (the cache covers it).
@@ -468,7 +574,7 @@ test("repairRequest appends the failed call and a note, drops stop strings and c
   assert.match(String(note?.content ?? ""), /get_weather/)
   assert.deepEqual(request.tools, qwen.generate.tools)
   assert.deepEqual(request.toolChoice, { name: "get_weather" })
-  assert.equal(request.stop, undefined)
+  assert.deepEqual(request.stop, ["END"], "the caller's stops apply, as llama.cpp applies them to all text")
   assert.equal(request.thinkingBudgetTokens, 0)
   assert.equal(request.thinking, true)
   // Thinking off stays off, with no budget.
@@ -541,7 +647,7 @@ test("a Completions request: a raw prompt, no chat, the card's sampling", () => 
   assert.deepEqual(plan.generate.stop, ["\n"])
   assert.equal(plan.echo, "Once upon a time")
   assert.equal(plan.generate.topLogprobs, 1)
-  assert.equal(typeof plan.generate.sampling.temperature, "number")
+  assert.deepEqual(plan.generate.sampling, {})
   assert.equal(planTextCompletion({ model: LFM3, prompt: "x" }).echo, undefined)
   assert.equal(code(() => planTextCompletion({ model: LFM3 } as never)), "TypeError")
   assert.equal(code(() => planTextCompletion({ model: LFM3, prompt: ["a"] } as never)), "TypeError")
@@ -565,8 +671,53 @@ test("a last assistant message is continued: one, without tool calls, as llama.c
   )
 })
 
-test("frequency_penalty goes to the sampler, as llama.cpp's penalty_freq; 0 is left out", () => {
+test("frequency_penalty goes to the sampler, as llama.cpp's penalty_freq", () => {
   assert.equal(planCompletion({ model: LFM3, messages: hi, frequency_penalty: 0.5 }).generate.sampling.frequency_penalty, 0.5)
-  assert.equal("frequency_penalty" in planCompletion({ model: LFM3, messages: hi, frequency_penalty: 0 }).generate.sampling, false)
+  assert.equal(planCompletion({ model: LFM3, messages: hi, frequency_penalty: 0 }).generate.sampling.frequency_penalty, 0)
   assert.equal(code(() => planCompletion({ model: LFM3, messages: hi, frequency_penalty: 3 })), "RangeError")
+})
+
+test("reasoning and text around a call per format, as llama.cpp master's parsers read them", () => {
+  const call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>"
+  const raw = "<think>\nI'll look.\n</think>\n\nSure.\n\n" + call
+  for (const pieces of [[raw], [...raw]]) {
+    // XML (qwen3-coder): whitespace after <think> and the thought, one newline before </think>, and up to two before the call go.
+    const xml = readAll(pieces, { format: "lfm3", parseTools: true, tools: [weather] })
+    assert.equal(xml.reasoning, "I'll look.")
+    assert.equal(xml.content, "Sure.")
+    assert.equal(xml.toolCalls.length, 1)
+    // Three newlines: one stays.
+    assert.equal(readAll(["Sure.\n\n\n" + call], { format: "lfm3", parseTools: true, tools: [weather] }).content, "Sure.\n")
+    // No call: nothing trimmed at the end.
+    assert.equal(readAll(["Sure.\n\n"], { format: "lfm3", parseTools: true, tools: [weather] }).content, "Sure.\n\n")
+  }
+  // LFM2: as written.
+  const lfm2 = readAll(["<think>\nplan\n</think>\n\nSure.\n<|tool_call_start|>[get_weather(city=\"Oslo\")]<|tool_call_end|>"], { format: "lfm2", parseTools: true, tools: [weather] })
+  assert.equal(lfm2.reasoning, "\nplan\n")
+  assert.equal(lfm2.content, "\n\nSure.\n")
+  assert.equal(lfm2.toolCalls.length, 1)
+})
+
+test("XML format: <tool_call> opens a call only as a special token's text (llama.cpp's p.token); written in ordinary tokens it's content", () => {
+  const call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>"
+  const read = (tags: Array<number>, pieces = [call]) => {
+    const reader = createReplyReader({ newId: ids(), format: "lfm3", parseTools: true, tools: [weather], streamToolCalls: true })
+    const deltas = pieces.flatMap((p, i) => reader.push(p, i === 0 ? tags : []))
+    const done = reader.finish(end)
+    return { content: [...deltas, ...done.deltas].map((d) => ("content" in d ? d.content : "")).join(""), calls: done.calls, streamed: deltas.filter((d) => "tool_call" in d).length }
+  }
+  // Ordinary tokens: the whole thing is the answer's text, and nothing streams as a call.
+  assert.deepEqual(read([]), { content: call, calls: [], streamed: 0 })
+  // Special tokens: a call.
+  const special = read([0, call.length - "</tool_call>".length])
+  assert.equal(special.content, "")
+  assert.deepEqual(special.calls.map((c) => c.args), [{ city: "Oslo" }])
+  assert.ok(special.streamed > 0)
+  // Its </tool_call> written as text isn't the block's end: the call is cut off there (not closed).
+  const open = read([0])
+  assert.deepEqual(open.calls.map((c) => c.args), [{ city: "Oslo" }])
+  // LFM2's marker is matched as text (p.literal, common/parsers/lfm2.cpp).
+  const lfm2 = createReplyReader({ newId: ids(), format: "lfm2", parseTools: true, tools: [weather] })
+  lfm2.push('<|tool_call_start|>[get_weather(city="Oslo")]<|tool_call_end|>', [])
+  assert.equal(lfm2.finish(end).calls.length, 1)
 })

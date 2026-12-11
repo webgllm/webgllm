@@ -97,18 +97,38 @@ function isMeta(value: unknown, model?: string): value is WebGlModelMeta {
   return (
     !!m && typeof m === "object" && typeof m.name === "string" && (model === undefined || m.name === model) &&
     (m.files?.kind === "gguf" ? file(m.files.model) : m.files?.kind === "onnx" && file(m.files.graph) && file(m.files.data) && file(m.files.config)) &&
-    file(m.tokenizer?.tokenizer) && file(m.tokenizer?.config) && !!m.supports && !!m.sampling
+    file(m.tokenizer?.tokenizer) && file(m.tokenizer?.config) && !!m.supports
   )
 }
 
 /**
- * Whether a stored manifest is from before 0.2.0, whose reasoning levels held
- * the chat template's values ("false", "true"): it's deleted, and the model
+ * Whether a stored manifest is from before 0.2.0: its reasoning levels held
+ * the chat template's values ("false", "true"). It's deleted, and the model
  * resolves again (its downloaded files stay, and are reused).
  */
 const isStale = (meta: WebGlModelMeta) => {
   const levels = meta.reasoning?.levels as Record<string, string> | undefined
   return !!levels && (levels.off === "false" || levels.high === "true")
+}
+
+/**
+ * A manifest from before llama.cpp's sampling rules as the resolver gives
+ * it now. It held `sampling`, read from generation_config.json, which a
+ * model outside the catalog no longer has: a GGUF's own sampling is its
+ * `general.sampling.*` keys, and an ONNX model's is its generation_config.json,
+ * now listed among its files and read when it loads (see model-sampling.ts).
+ * The one beside its config.json is listed: the resolver's first choice, and
+ * a URL model's only one (a file that isn't there gives no sampling, as none
+ * listed does). One the resolver would take from the tokenizer's repository,
+ * when the model's own has none, can't be told offline.
+ */
+function current(meta: WebGlModelMeta): WebGlModelMeta {
+  if (!("sampling" in meta)) return meta
+  const { sampling: _, ...rest } = meta
+  if (rest.files.kind !== "onnx" || rest.files.generation) return rest
+  const { config } = rest.files
+  const generation = { repo: config.repo, path: config.path.replace(/[^/]*$/, "generation_config.json") }
+  return { ...rest, files: { ...rest.files, generation } }
 }
 
 /** `model`'s stored manifest, or undefined (none, unreadable, or no storage here). */
@@ -121,7 +141,7 @@ export async function readManifest(model: string): Promise<WebGlModelMeta | unde
       await removeManifest(model)
       return undefined
     }
-    return meta
+    return current(meta)
   } catch {
     return undefined
   }
@@ -138,7 +158,7 @@ export async function storedManifests(): Promise<Array<WebGlModelMeta>> {
         const meta: unknown = JSON.parse(await (await (await folder.getFileHandle(name)).getFile()).text())
         if (!isMeta(meta) || manifestName(meta.name) !== name) continue
         if (isStale(meta)) await removeManifest(meta.name)
-        else metas.push(meta)
+        else metas.push(current(meta))
       } catch {
         // Unreadable: skipped.
       }

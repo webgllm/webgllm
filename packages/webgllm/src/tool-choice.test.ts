@@ -27,6 +27,14 @@ test("a named tool is a required call to it alone, every tool still rendered", (
   assert.deepEqual(planToolChoice([weather, time], { name: "get_time" }), { mode: "required", tools: [weather, time], callable: [time] })
 })
 
+test("allowed_tools: auto or required with only those callable; an empty auto list is none", () => {
+  assert.deepEqual(planToolChoice([weather, time], { mode: "auto", names: ["get_time"] }), { mode: "auto", tools: [weather, time], callable: [time] })
+  assert.deepEqual(planToolChoice([weather, time], { mode: "required", names: ["get_time", "get_weather"] }), { mode: "required", tools: [weather, time], callable: [time, weather] })
+  assert.deepEqual(planToolChoice([weather], { mode: "auto", names: [] }), { mode: "none", tools: [weather] })
+  assert.throws(() => planToolChoice([weather], { mode: "required", names: [] }), /at least one tool/)
+  assert.throws(() => planToolChoice([weather, weather], { mode: "auto", names: ["get_weather"] }), /get_weather/)
+})
+
 test("unknown names, no tools and non-object parameters fail", () => {
   assert.throws(() => planToolChoice([weather], { name: "nope" }), /nope/)
   assert.throws(() => planToolChoice([], "any"), /at least one tool/)

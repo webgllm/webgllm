@@ -9,7 +9,7 @@ import { MIN_TEXTURE_SIZE } from "./limits.js"
 import { isCatalogModel, knownModelMeta } from "./model-meta.js"
 import { WEBGLLM } from "./protocol.js"
 import type { FinishReason, RunTimings, TokenLogprob, WorkerRequest, WorkerResponse } from "./protocol.js"
-import type { Sampling } from "./sampler.js"
+import type { SamplingSettings } from "./sampler.js"
 
 /** What a worker sends that the pool acts on. */
 export type WorkerEvents = {
@@ -30,7 +30,8 @@ export type WorkerGenerationEnd = {
 }
 
 /** A piece of a reply's raw text, with its tokens' log probabilities when they were asked for. */
-export type OnToken = (text: string, logprobs?: Array<TokenLogprob>) => void
+/** `special`: where in `text` a special token's text starts. */
+export type OnToken = (text: string, logprobs?: Array<TokenLogprob>, special?: Array<number>) => void
 
 type Pending<T> = {
   promise: Promise<T>
@@ -267,7 +268,7 @@ export class ModelWorker {
   }
 
   /** WebLLM's forwardTokensAndSample: reads `inputIds` after what the cache holds; the next token sampled. */
-  forward(id: string, inputIds: Array<number>, sampling: Sampling): Promise<number> {
+  forward(id: string, inputIds: Array<number>, sampling: SamplingSettings): Promise<number> {
     if (this.gone) return Promise.reject(this.gone)
     const answer = this.call(id)
     this.post({
@@ -396,7 +397,7 @@ export class ModelWorker {
         this.downloading = null
         break
       case "token":
-        this.generations.get(data.id)?.onToken(data.text, data.logprobs)
+        this.generations.get(data.id)?.onToken(data.text, data.logprobs, data.special)
         break
       case "done": {
         const generation = this.generations.get(data.id)

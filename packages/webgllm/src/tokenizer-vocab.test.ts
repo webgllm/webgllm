@@ -49,3 +49,41 @@ test("a token's bytes come from the vocabulary: a character split across tokens 
   assert.deepEqual([...tokenizer.tokenBytes(9)], [...new TextEncoder().encode("<|im_end|>")])
   assert.deepEqual([...tokenizer.tokenBytes(7)], [])
 })
+
+test("a reply's text keeps only the chat format's preserved special tokens, as llama.cpp's server writes it", () => {
+  const tokenizerJson = {
+    model: { type: "BPE", vocab: { h: 0, i: 1 }, merges: [], unk_token: "h" },
+    normalizer: null, post_processor: null,
+    pre_tokenizer: { type: "ByteLevel", add_prefix_space: false, trim_offsets: true, use_regex: true },
+    decoder: { type: "ByteLevel", add_prefix_space: true, trim_offsets: true, use_regex: true },
+    added_tokens: [
+      { id: 2, content: "<|im_start|>", special: true, normalized: false },
+      { id: 3, content: "<|im_end|>", special: true, normalized: false },
+      { id: 4, content: "<think>", special: true, normalized: false },
+      { id: 5, content: "</think>", special: true, normalized: false },
+      { id: 6, content: "<tool_call>", special: true, normalized: false },
+      { id: 7, content: "<|pad|>", special: true, normalized: false },
+      { id: 8, content: "<|tool_call_start|>", special: true, normalized: false },
+      { id: 9, content: "<|endoftext|>", special: false, normalized: false }
+    ]
+  }
+  const tokenizer = loadTokenizer({
+    tokenizerJson,
+    tokenizerConfig: { eos_token: "<|im_end|>", pad_token: "<|pad|>" },
+    chatTemplate: "{% if tools %}<tool_call>{% endif %}<think>{{ messages[0].content }}"
+  })
+  assert.deepEqual([...tokenizer.preservedTokens].sort(), [4, 5, 6])
+  const decoder = tokenizer.createStreamDecoder({ special: "preserved" })
+  // <|im_start|>, <|pad|> and LFM2's marker (not this format's) are left out; an end of generation too.
+  assert.deepEqual([2, 4, 0, 5, 6, 1, 7, 8, 9].map((id) => decoder.push(id)), ["", "<think>", "h", "</think>", "<tool_call>", "i", "", "", ""])
+  const pieces = tokenizer.createStreamDecoder({ special: "preserved" })
+  assert.deepEqual(pieces.pushPiece(4), { text: "<think>", special: "<think>" })
+  assert.deepEqual(pieces.pushPiece(0), { text: "h" })
+  // LFM2's template preserves its own markers, and the think tags whether or not it writes them.
+  const lfm2 = loadTokenizer({
+    tokenizerJson,
+    tokenizerConfig: { eos_token: "<|im_end|>", pad_token: "<|pad|>" },
+    chatTemplate: "List of tools: {{ messages[0].content }}"
+  })
+  assert.deepEqual([...lfm2.preservedTokens].sort(), [4, 5, 8])
+})
