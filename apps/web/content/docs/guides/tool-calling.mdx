@@ -41,8 +41,8 @@ const answer = await webgllm.chat.completions.create({ model, messages, tools })
 
 - `"auto"` (default): the model decides. Once it writes a call's opening marker, the call is held to the tools (below).
 - `"none"`: no tool calls. As in llama.cpp, the tools stay in the prompt (so it, and its cache, match `"auto"`); nothing is read as a call, and call markup the model writes stays text.
-- `"required"`: a call to one of the tools. The model writes the call in its own format, as with `"auto"`, but the call is the reply: the model thinks first where it thinks, then writes the call, with no text before it, as OpenAI's API does (llama.cpp lets text come before a required call). The reply can't end until a call is written. A reply that runs out of `max_tokens` first ends without a call.
-- `{ type: "function", function: { name } }`: a required call to that tool alone. llama.cpp has no named choice (it reads one as `"auto"`); webgllm keeps OpenAI's.
+- `"required"`: a call to one of the tools. The model writes the call in its own format, as with `"auto"`, after its thinking where it thinks. LFM3 and Qwen3.5 may write at most one line of up to 256 characters before the call (the rule of [llama.cpp#33877](https://github.com/ggml-org/llama.cpp/pull/33877)); that text comes back as `content` beside the call. LFM2.5 may write any text first, as in llama.cpp. The reply can't end until a call is written. A reply that runs out of `max_tokens` first ends without a call.
+- `{ type: "function", function: { name } }`: a required call to that tool alone, in every format. OpenAI's `allowed_tools` choice works too.
 
 `parallel_tool_calls: false` allows one call per reply, as llama.cpp's grammar does. Left out, it defaults as llama.cpp defaults it: on where the model's chat template writes a turn's second call (LFM3, Qwen3.5, the LFM2.5 GGUFs), off where it doesn't (LFM2-1.2B-Tool and the LFM2.5 ONNX repositories, whose templates write no `tool_calls`).
 
@@ -50,8 +50,8 @@ const answer = await webgllm.chat.completions.create({ model, messages, tools })
 
 As in llama.cpp, a call is held to the tools while it's written, in the model's own format: it can only name an offered tool and that tool's parameters, and each value is held to its parameter's schema. The model's text before a call isn't constrained, and after its calls the reply ends.
 
-- LFM3 and Qwen3.5 (`<tool_call>\n<function=…>\n<parameter=…>`): required parameters come first, in the order the schema declares them, then optional ones in any order. A value that may be a string is written raw, up to `</parameter>`, and comes back as the text written (`123` stays `"123"`), as llama.cpp reads it; any other value is JSON held to its schema.
-- LFM2.5 (`[name(key="value")]`): arguments in any order, and the call can't close before its required ones (llama.cpp's grammar doesn't check them here; its XML one does). A string parameter's value is a quoted string; any other value is JSON held to its schema (llama.cpp takes any value there).
+- LFM3 and Qwen3.5 (`<tool_call>\n<function=…>\n<parameter=…>`): required parameters come first, in any order (in the schema's order past six), then optional ones in any order, as llama.cpp's grammar writes them. Each value ends at `\n</parameter>\n`. A string parameter's value is written raw and comes back as the text written (`123` stays `"123"`); a value that may be a string or something else is read as JSON first, else as text; any other value is JSON held to its schema.
+- LFM2.5 (`[name(key="value")]`): as llama.cpp's grammar has it, arguments come in any order and may repeat, none is required, and only a string parameter's value must be a quoted string; any other value may be any Python or JSON value.
 
 A parameter's schema may refer to the rest of the tool's (`$ref` to its `$defs`, or to another parameter), and the parameters may sit behind a root `$ref`.
 
