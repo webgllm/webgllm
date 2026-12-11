@@ -125,7 +125,8 @@ test("a catalog model's sampling, from its card, its own config and llama.cpp's 
   // The request goes over the table.
   const asked = planCompletion({ model: "unsloth/Qwen3.5-2B-GGUF", messages: hi, temperature: 0.2 }).generate.sampling
   assert.equal(resolveSampling({}, asked).temperature, 0.2)
-  assert.equal(resolveSampling({}, asked).presence_penalty, 2)
+  // (It thinks by default, as llama-server's enable_thinking default has it: the card's thinking values.)
+  assert.equal(resolveSampling({}, asked).presence_penalty, 1.5)
 })
 
 test("catalog tables: only where the card recommends what the model's own config and llama.cpp's defaults don't give", () => {

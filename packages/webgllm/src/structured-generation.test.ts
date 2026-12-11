@@ -21,7 +21,7 @@ function fixture() {
 
 test("thinking masks EOS but does not consume schema tokens until the closing marker", () => {
   const f = fixture()
-  const s = new StructuredGeneration(f.constraint, 63, 62, true, 64)
+  const s = new StructuredGeneration(f.constraint, [63], 62, true, 64)
   assert.equal(s.answering, false)
   assert.equal(s.mask()[1] >>> 31, 0)
   s.observe(12)
@@ -38,7 +38,7 @@ test("thinking masks EOS but does not consume schema tokens until the closing ma
 
 test("without template thinking the first token is schema constrained", () => {
   const f = fixture()
-  const s = new StructuredGeneration(f.constraint, 63, 62, false, 64)
+  const s = new StructuredGeneration(f.constraint, [63], 62, false, 64)
   assert.equal(s.answering, true)
   assert.equal(s.mask(), f.mask)
   assert.equal(s.complete, false)
@@ -56,7 +56,7 @@ test("CPU masks tokens before selection, including the sign bit of each word", (
 
 test("a seeded model-generated opening marker stays in reasoning and never enters the JSON matcher", () => {
   const f = fixture()
-  const s = new StructuredGeneration(f.constraint, 63, 62, true, 64)
+  const s = new StructuredGeneration(f.constraint, [63], 62, true, 64)
   s.observe(61) // Model's actual <think> token, absent from its template.
   s.observe(12)
   assert.deepEqual(f.accepted, [])
@@ -70,7 +70,7 @@ test("answer draft masks follow hypothetical prefixes without advancing live gra
   const eos = 128
   const tokenizer = { tokens: [...Array.from({ length: 128 }, (_, id) => Uint8Array.of(id)), new Uint8Array()], eos_token_id: eos, special_token_ids: [eos] }
   const constraint = await createConstraint({ tokenizer, schema: { type: "string", enum: ["ab", "ac"] } })
-  const s = new StructuredGeneration(constraint, eos, null, false, 129)
+  const s = new StructuredGeneration(constraint, [eos], null, false, 129)
   const code = (text: string) => text.charCodeAt(0)
   s.observe(code('"'))
   s.observe(code("a"))
@@ -94,7 +94,7 @@ test("answer speculation discards an invalid suffix before it can enter KV or gr
   const eos = 128
   const tokenizer = { tokens: [...Array.from({ length: 128 }, (_, id) => Uint8Array.of(id)), new Uint8Array()], eos_token_id: eos, special_token_ids: [eos] }
   const constraint = await createConstraint({ tokenizer, schema: { type: "string", enum: ["ab"] } })
-  const s = new StructuredGeneration(constraint, eos, null, false, 129)
+  const s = new StructuredGeneration(constraint, [eos], null, false, 129)
   const code = (text: string) => text.charCodeAt(0)
   s.observe(code('"'))
   const preview = s.previewAnswerDrafts([code("a"), code("x"), code('"')])
@@ -104,4 +104,25 @@ test("answer speculation discards an invalid suffix before it can enter KV or gr
   assert.equal(tokenAllowed(s.mask(), code("a")), true)
   assert.equal(s.complete, false)
   s.dispose()
+})
+
+test("every end-of-generation token is refused in the reasoning and taken where the schema can end", () => {
+  const accepted: number[] = []
+  const done = Uint32Array.of(0, 1 << 31) // the constraint's own eos, 63
+  const constraint: Constraint = {
+    vocabSize: 64, eosTokenId: 63, complete: true,
+    computeMask: () => done,
+    accept: token => { accepted.push(token) },
+    clone: () => constraint,
+    dispose: () => undefined
+  }
+  const s = new StructuredGeneration(constraint, [63, 40], 62, true, 64)
+  assert.equal(tokenAllowed(s.mask(), 40), false)
+  assert.equal(tokenAllowed(s.mask(), 63), false)
+  s.observe(62)
+  assert.equal(tokenAllowed(s.mask(), 40), true, "another end token ends the answer too")
+  assert.equal(tokenAllowed(s.mask(), 63), true)
+  assert.equal(done[1] & 1 << 8, 0, "the constraint's mask is left as it was")
+  s.observe(40)
+  assert.deepEqual(accepted, [63], "the schema takes it as its end")
 })

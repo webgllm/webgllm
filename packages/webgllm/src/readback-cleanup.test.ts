@@ -65,3 +65,37 @@ test("top-k readback frees its buffer and fence when the guess throws", async ()
   await assert.rejects(engine.pick(0, 1, 4, 1, [], true), /cache is full/)
   assert.deepEqual(live, { buffers: 0, syncs: 0 })
 })
+
+test("top-k with the unmasked candidates too frees both readbacks when the guess throws", async () => {
+  const { engine, live } = fakeEngine()
+  Object.assign(engine, { allowedEnabled: true, allowedRows: 1 })
+  await assert.rejects(engine.pick(0, 1, 4, 1, [], true, 0, 0, true), /cache is full/)
+  assert.deepEqual(live, { buffers: 0, syncs: 0 })
+})
+
+test("top-k under a mask picks the unmasked candidates first, then the masked ones, and returns both", async () => {
+  const { engine, live } = fakeEngine()
+  const allowedFlags: number[] = []
+  let reads = 0
+  Object.assign(engine.gpu, {
+    run: (pass: { uniforms?: { uAllowedEnabled?: { int: number } } }) => {
+      if (pass.uniforms?.uAllowedEnabled) allowedFlags.push(pass.uniforms.uAllowedEnabled.int)
+    },
+    wait: async () => undefined
+  })
+  const gl = (engine.gpu as unknown as { gl: Record<string, unknown> }).gl
+  gl.getBufferSubData = (_target: number, _offset: number, out: Float32Array) => out.fill(++reads)
+  Object.assign(engine, { allowedEnabled: true, allowedRows: 1 })
+  const [row] = await engine.pick(0, 1, 1, 1, [], false, 0, 0, true)
+  // Each selection's passes that read the mask: the chunk maxima and the gather, unmasked then masked.
+  assert.deepEqual(allowedFlags, [0, 0, 1, 1])
+  assert.equal(row!.unmasked!.logits[0], 1)
+  assert.equal(row!.logits[0], 2)
+  assert.deepEqual(live, { buffers: 0, syncs: 0 })
+  // Without a mask in force there's one selection, and no unmasked candidates.
+  Object.assign(engine, { allowedEnabled: false })
+  allowedFlags.length = 0
+  const [plain] = await engine.pick(0, 1, 1, 1, [], false, 0, 0, true)
+  assert.equal(plain!.unmasked, undefined)
+  assert.deepEqual(allowedFlags, [0, 0])
+})

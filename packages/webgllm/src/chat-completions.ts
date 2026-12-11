@@ -442,8 +442,9 @@ export function planCompletion(params: ChatCompletionCreateParams): CompletionPl
     ...(effort !== undefined && { reasoningEffort: effort }),
     ...(continueFinalMessage !== undefined && { continueFinalMessage }),
     ...(!addGenerationPrompt && continueFinalMessage === undefined && { addGenerationPrompt: false }),
-    // Thinking switched off ignores a budget.
-    ...(budget !== undefined && thinking !== false && { thinkingBudgetTokens: budget }),
+    // A budget applies with thinking switched off too, where the model takes one: a thought the
+    // model opens itself is held to it (llama.cpp passes it whenever the template has think tags).
+    ...(budget !== undefined && (thinking !== false || meta.reasoning?.budget) && { thinkingBudgetTokens: budget }),
     ...(outputSchema && { outputSchema }),
     ...(maxTokens !== undefined && { maxTokens }),
     ...(stops.length && { stop: stops }),

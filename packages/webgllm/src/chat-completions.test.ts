@@ -124,11 +124,13 @@ test("reasoning_effort as llama.cpp reads it: \"none\" or \"off\" turns thinking
   assert.equal(code(() => planCompletion({ model: QWEN, messages: hi, reasoning_effort: 1 as never })), "TypeError")
 })
 
-test("the thinking budget: llama.cpp's reasoning_budget_tokens or thinking_budget_tokens; skipped for a model that doesn't think", () => {
+test("the thinking budget: llama.cpp's reasoning_budget_tokens or thinking_budget_tokens; held with thinking off; skipped for a model that doesn't think", () => {
   assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning_budget_tokens: 64 }).generate.thinkingBudgetTokens, 64)
   assert.equal("thinking" in planCompletion({ model: QWEN, messages: hi, reasoning_budget_tokens: 64 }).generate, false, "a budget only")
   assert.equal(planCompletion({ model: QWEN, messages: hi, thinking_budget_tokens: 32 }).generate.thinkingBudgetTokens, 32)
   assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning_budget_tokens: 64, thinking_budget_tokens: 32 }).generate.thinkingBudgetTokens, 64)
+  // With thinking off, a thought the model opens itself is held to it, as llama.cpp passes a budget whenever the template has think tags.
+  assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning_effort: "none", reasoning_budget_tokens: 64 }).generate.thinkingBudgetTokens, 64)
   assert.equal("thinkingBudgetTokens" in planCompletion({ model: QWEN, messages: hi, reasoning_budget_tokens: -1 }).generate, false)
   assert.equal("thinkingBudgetTokens" in planCompletion({ model: LFM2, messages: hi, reasoning_budget_tokens: 64 }).generate, false)
   // OpenRouter's reasoning object isn't llama.cpp's: ignored, as there.

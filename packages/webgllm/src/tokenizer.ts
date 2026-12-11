@@ -12,6 +12,7 @@
 import { Template } from "@huggingface/jinja"
 import { chatTemplateOf } from "./chat-template.js"
 import { Tokenizer as HfTokenizer } from "@huggingface/tokenizers"
+import { convertedVocabIds, endOfGenerationIds, type VocabIds } from "./end-of-generation.js"
 
 /**
  * A tool call in a past assistant turn. Its arguments as JSON text (as the
@@ -110,6 +111,13 @@ export type StreamDecoder = {
    * character is still split across ids (or for a skipped special token).
    */
   push: (id: number) => string
+  /**
+   * As push, saying also whether the piece ends with a special token's text
+   * (`special`: that text), where the decoder renders special tokens: the
+   * reply readers can tell a tag's token from the same text written in
+   * ordinary tokens.
+   */
+  pushPiece: (id: number) => { text: string; special?: string }
   /** Returns whatever is held back (an unfinished character as U+FFFD). */
   flush: () => string
   /** Starts over, for the next reply. */
@@ -132,9 +140,21 @@ export type Tokenizer = {
     ids: ArrayLike<number>,
     options?: { skipSpecialTokens?: boolean }
   ) => string
+  /**
+   * `special: "preserved"`: a special token's text is left out unless it's
+   * one of `preservedTokens`, as llama.cpp's server renders a reply
+   * (common_token_to_piece with special only for preserved tokens).
+   */
   createStreamDecoder: (options?: {
     skipSpecialTokens?: boolean
+    special?: "preserved"
   }) => StreamDecoder
+  /**
+   * The special tokens a reply's text keeps: the chat format's preserved
+   * tokens, as llama.cpp's chat handler names them (its think tags and tool
+   * call markers), those that are one token.
+   */
+  preservedTokens: ReadonlySet<number>
   /** The prompt for `messages`, as transformers' apply_chat_template writes it. */
   applyChatTemplate: (
     messages: Array<ChatMessage>,
@@ -156,6 +176,9 @@ export type Tokenizer = {
   /** Ids `isSpecial` is true of: those decode skips when asked to. */
   isSpecial: (id: number) => boolean
   specialTokens: SpecialTokenIds
+  /** The tokens that end a reply: llama.cpp's end-of-generation set (see end-of-generation.ts). */
+  endOfGeneration: ReadonlySet<number>
+  isEndOfGeneration: (id: number) => boolean
   /**
    * Whether it writes a turn's second tool call too: llama.cpp's
    * supports_parallel_tool_calls, the default for parallel calls.
@@ -174,6 +197,10 @@ export type TokenizerFiles = {
   tokenizerConfig?: Record<string, unknown>
   /** chat_template.jinja; tokenizer_config.json's `chat_template` if left out. */
   chatTemplate?: string
+  /** A GGUF model's header ids (eos, eot, eom, FIM): llama.cpp reads them there. */
+  vocabIds?: VocabIds
+  /** config.json, parsed: its eos_token_id where tokenizer_config.json names none (llama.cpp's converter). */
+  modelConfig?: Record<string, unknown>
 }
 
 /** LFM3's special tokens, for a tokenizer_config.json that doesn't name them. */
@@ -263,6 +290,31 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
     toolCallEnd: idOf("</tool_call>")
   }
 
+  const endOfGeneration: ReadonlySet<number> = endOfGenerationIds(
+    files.vocabIds ?? convertedVocabIds({ tokenizerJson: files.tokenizerJson, tokenizerConfig: config, modelConfig: files.modelConfig, nameOf: tokenName }),
+    { tokenToId: (text) => hf.token_to_id(text), idToToken: (id) => hf.id_to_token(id) }
+  )
+
+  // The chat format's preserved tokens, as llama.cpp's chat handler names them: LFM2's
+  // (common/parsers/lfm2.cpp, its tool-list markers where the template writes them), else
+  // the think tags and tool call markers its template analysis finds (common/chat-diff-analyzer.cpp);
+  // those that are one token (common_sampling_add_preserved_tokens).
+  const lfm2Tokens = chatTemplate.includes("<|tool_list_start|>") && chatTemplate.includes("<|tool_list_end|>")
+  const lfm2 = lfm2Tokens || (chatTemplate.includes("List of tools: ") && !chatTemplate.includes("<|tool_list_start|>"))
+  const preservedTexts = lfm2
+    ? ["<|tool_call_start|>", "<|tool_call_end|>", "<think>", "</think>", ...(lfm2Tokens ? ["<|tool_list_start|>", "<|tool_list_end|>"] : [])]
+    : [...(thinks ? ["<think>", "</think>"] : []), ...(chatTemplate.includes("<tool_call>") ? ["<tool_call>", "</tool_call>"] : [])]
+  const preservedTokens = new Set<number>()
+  for (const text of preservedTexts) {
+    const ids = hf.encode(text, { add_special_tokens: false }).ids
+    if (ids.length === 1) preservedTokens.add(ids[0]!)
+  }
+  // Tokens llama.cpp always renders, whatever their kind (its gpt-oss rule in src/llama-vocab.cpp).
+  const alwaysRendered = new Set(["<|channel|>", "<|message|>", "<|start|>", "<|constrain|>"].map((t) => hf.token_to_id(t)).filter((id): id is number => id !== undefined))
+  // A control token (a special added token, or an end of generation, which llama.cpp makes one) has no text in a
+  // reply unless it's preserved (tools/server/server-context.cpp, accept_special_token; src/llama-vocab.cpp token_to_piece).
+  const rendered = (id: number) => !(specialIds.has(id) || endOfGeneration.has(id)) || preservedTokens.has(id) || alwaysRendered.has(id)
+
   const encode = (text: string, options?: { addSpecialTokens?: boolean }) =>
     text === ""
       ? []
@@ -316,24 +368,31 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
    * end in U+FFFD (a character split across ids, which byte-fallback and
    * byte-level tokens do).
    */
-  const createStreamDecoder = (options?: { skipSpecialTokens?: boolean }) => {
+  const createStreamDecoder = (options?: { skipSpecialTokens?: boolean; special?: "preserved" }) => {
     let ids: Array<number> = []
     let prefix = ""
     let prefixIndex = 0
-    const run = (all: Array<number>) => decode(all, options)
+    const preserving = options?.special === "preserved"
+    const run = (all: Array<number>) => preserving ? decode(all.filter(rendered), { skipSpecialTokens: false }) : decode(all, options)
+    const push = (id: number) => {
+      ids.push(id)
+      const text = run(ids)
+      if (text.length <= prefix.length || text.endsWith("�")) return ""
+      const piece = text.startsWith(prefix)
+        ? text.slice(prefix.length)
+        : text.slice(commonPrefix(text, prefix))
+      const nextIndex = ids.length - prefixIndex
+      ids = ids.slice(prefixIndex)
+      prefix = run(ids)
+      prefixIndex = nextIndex
+      return piece
+    }
     return {
-      push(id: number) {
-        ids.push(id)
-        const text = run(ids)
-        if (text.length <= prefix.length || text.endsWith("�")) return ""
-        const piece = text.startsWith(prefix)
-          ? text.slice(prefix.length)
-          : text.slice(commonPrefix(text, prefix))
-        const nextIndex = ids.length - prefixIndex
-        ids = ids.slice(prefixIndex)
-        prefix = run(ids)
-        prefixIndex = nextIndex
-        return piece
+      push,
+      pushPiece(id: number) {
+        const text = push(id)
+        const special = preserving && specialIds.has(id) && rendered(id) ? hf.id_to_token(id) : undefined
+        return special !== undefined && text.endsWith(special) ? { text, special } : { text }
       },
       flush() {
         const text = run(ids)
@@ -654,7 +713,10 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
     idToToken: (id) => hf.id_to_token(id),
     tokenBytes,
     isSpecial: (id) => specialIds.has(id),
+    preservedTokens,
     specialTokens,
+    endOfGeneration,
+    isEndOfGeneration: (id) => endOfGeneration.has(id),
     vocabSize,
     constraintTokenizer: {
       // What the schema constraint reads (src/constraint: the decoder's

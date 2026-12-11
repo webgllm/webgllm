@@ -24,17 +24,18 @@ import type { ModelFile } from "./model-meta.js"
 import { WEBGLLM } from "./protocol.js"
 import type { FinishReason, RunTimings, TokenLogprob, WorkerRequest, WorkerResponse } from "./protocol.js"
 import { DraftPolicy, draftTimes, lookupDraft, type DraftTimes } from "./draft.js"
-import { createSampler, draw, drawAt, logprobsOf, verify, verifyAt, type Sampling } from "./sampler.js"
+import { createSampler, draw, drawAt, grammarMixture, logprobsOf, verify, verifyAt, type Sampling } from "./sampler.js"
 import { resolveSampling, samplingFromGenerationConfig, samplingFromGgufKeys } from "./model-sampling.js"
 import { download, incumbentGpuTuning, previousGpuTuning, readGpuNotes, saveManifest, sharedGpuTuning, storedFile, writeGpuNote } from "./storage.js"
 import { loadTokenizer } from "./tokenizer.js"
+import { ggufVocabIds } from "./end-of-generation.js"
 import type { Tokenizer } from "./tokenizer.js"
 import { closesWithText, createThinkingSplitter, createThinkingTracker, THINK_OPEN } from "./reply.js"
 import { withSpaceBeforeCalls } from "./tool-calls.js"
 import { callVocab, ToolCallGrammar } from "./tool-call-grammar.js"
-import { createThinkingBudget, templateClosing } from "./thinking-budget.js"
+import { createThinkingBudget, generationPromptTokens } from "./thinking-budget.js"
 import { outputTokenLimit } from "./generation-limits.js"
-import { createConstraint } from "./constraint/index.js"
+import { createConstraint, tokenAllowed } from "./constraint/index.js"
 import { StructuredGeneration, maskLogits } from "./structured-generation.js"
 import { withPromptCachePolicy } from "./prompt-cache-policy.js"
 import { PrefixStore, savePromptPrefix } from "./prefix-store.js"
@@ -552,7 +553,9 @@ async function load(
         string,
         unknown
       >,
-      ...(templateFile && { chatTemplate: await templateFile.text() })
+      ...(templateFile && { chatTemplate: await templateFile.text() }),
+      // The end-of-generation ids llama.cpp reads: a GGUF header's, else its converter's (config.json's eos too).
+      ...(ggufHeader ? { vocabIds: ggufVocabIds(ggufHeader.metadata) } : { modelConfig: JSON.parse(await weightFiles[0].text()) as Record<string, unknown> })
     })
     const gpuScope = `${engine.gpu.limits.renderer}|${navigator.userAgent}|`
     const passes = plain ? "plain" : "mrt"
@@ -1255,11 +1258,14 @@ async function generate(request: GenerateRequest) {
   // (A raw prompt is written back as it is: no thinking of the chat template's to announce.)
   const startsInThinking = !raw && think !== null &&
     prompt.lastIndexOf(think) > Math.max(prompt.lastIndexOf(tokenizer.specialTokens.thinkEnd ?? -1), prompt.lastIndexOf(tokenizer.specialTokens.imStart ?? -1))
+  // The budget as llama.cpp's reasoning-budget sampler keeps it, fed the generation prompt's tokens first.
+  // (A raw prompt has no chat template's generation prompt.)
+  const noBytes = new Uint8Array(0)
   const thinkingBudget = createThinkingBudget(
     request.thinkingBudgetTokens,
     tokenizer.specialTokens,
-    startsInThinking,
-    request.thinkingBudgetTokens === undefined ? undefined : templateClosing(tokenizer)
+    () => raw ? [] : generationPromptTokens(tokenizer, chat, { ...(tools && { tools }), ...templateOptions }),
+    (t) => tokenizer.isSpecial(t) || tokenizer.isEndOfGeneration(t) ? noBytes : tokenizer.tokenBytes(t)
   )
   // LFM2.5 Thinking writes its opening marker itself; its template ends at
   // assistant\n. Seed that expected marker so the answer grammar never suppresses reasoning.
@@ -1272,7 +1278,7 @@ async function generate(request: GenerateRequest) {
   const schemaAt = performance.now()
   const structured = answerSchema === undefined ? undefined : new StructuredGeneration(
     await createConstraint({ schema: answerSchema, tokenizer: tokenizer.constraintTokenizer }),
-    tokenizer.specialTokens.eos,
+    tokenizer.endOfGeneration,
     tokenizer.specialTokens.thinkEnd,
     startsInThinking || openThinking,
     tokenizer.vocabSize
@@ -1294,7 +1300,7 @@ async function generate(request: GenerateRequest) {
       vocab: callVocab(tokenizer),
       start: callStart,
       end: callEnd,
-      eos: tokenizer.specialTokens.eos,
+      eog: [...tokenizer.endOfGeneration],
       think: tokenizer.specialTokens.think,
       thinkEnd: tokenizer.specialTokens.thinkEnd,
       startsInThinking,
@@ -1480,7 +1486,8 @@ async function generate(request: GenerateRequest) {
   let scored: { token: number; of: (token: number) => TokenLogprob } | undefined
   // A token's own bytes: a character split across tokens decodes to nothing alone.
   const logprobEntry = (token: number, logprob: number) => ({
-    token: tokenizer.decode([token]),
+    // (A control token's text is left out, as llama.cpp's server reports it: populate_token_probs, special off.)
+    token: tokenizer.decode([token], { skipSpecialTokens: true }),
     logprob,
     bytes: Array.from(tokenizer.tokenBytes(token))
   })
@@ -1626,10 +1633,9 @@ async function generate(request: GenerateRequest) {
   // out from it, and it looped until max_tokens instead.
   // "required" before its call: every token but the end of the reply.
   let noEnd: Uint32Array | null = null
-  const eosToken = tokenizer.specialTokens.eos
-  if (!called && eosToken >= 0 && eosToken < vocab) {
+  if (!called) {
     noEnd = new Uint32Array(Math.ceil(vocab / 32)).fill(0xffffffff)
-    noEnd[eosToken >>> 5] &= ~(1 << (eosToken & 31))
+    for (const end of tokenizer.endOfGeneration) if (end >= 0 && end < vocab) noEnd[end >>> 5] &= ~(1 << (end & 31))
   }
   // (The last mask with the end taken out, by the mask it came from: the same array while that is.)
   let endless: { from: Uint32Array; mask: Uint32Array } | undefined
@@ -1644,11 +1650,9 @@ async function generate(request: GenerateRequest) {
   // which the schema would never see (see closesWithText).
   const closingRefused = () => closesWithText(tokenizer, vocab, (t) => tokenizer.isSpecial(t) ? undefined : tokenizer.tokenBytes(t), thought.closing)
   const updateAllowed = () => {
-    // JSON literals are governed by their grammar. Only unconstrained replies
-    // reserve control markers: after an explicit budgeted reasoning span closes.
-    // A tool call's mask, where one is being written, decides alone.
+    // JSON literals are governed by their grammar. A tool call's mask, where one is being written, decides alone.
     const call = grammar?.mask() ?? null
-    const open = call ?? (structured ? structured.mask(structured.answering ? undefined : closingRefused()) : thinkingBudget?.closedControlMask(vocab) ?? null)
+    const open = call ?? (structured ? structured.mask(structured.answering ? undefined : closingRefused()) : null)
     const mask = !called && noEnd && !structured && !call ? withoutEnd(open) : open
     if (structured?.answering || call || appliedMask !== mask) engine.setAllowedTokens(mask)
     appliedMask = mask
@@ -1677,17 +1681,19 @@ async function generate(request: GenerateRequest) {
       if (guess && engine.guessing) guessed = engine.guessedToken
       return { ids: Int32Array.of(token), p: Float32Array.of(1) }
     }
+    // Under a mask, the token is drawn as llama.cpp draws it with a grammar: without the mask, and again
+    // with it only where the mask refuses that token (see grammarMixture).
     if (onGpu) {
-      const { ids, logits } = await engine.candidates(
+      const { ids, logits, unmasked } = await engine.candidates(
         r,
         sampling.top_k,
         penalty(),
         guess,
-        presence()
+        presence(),
+        !!mask
       )
       if (guess && engine.guessing) guessed = engine.guessedToken
-      const d = sampler.distribution(logits)
-      return { ids: Int32Array.from(d.ids, (i) => ids[i]), p: d.p }
+      return mixed(ids, logits, unmasked, mask)
     }
     let logits = await engine.logits(r)
     if (logits.length > vocab) logits.fill(-Infinity, vocab)
@@ -1695,10 +1701,20 @@ async function generate(request: GenerateRequest) {
     // what the model's distribution is, before the sampler's own settings.
     if (processor) logits = processor.processLogits(logits)
     for (const [token, value] of bias) logits[token] += value
+    const free = mask ? logits.slice() : logits
     if (mask) maskLogits(logits, mask)
     const of = request.logprobs ? logprobsOf(logits, request.topLogprobs ?? 0, logprobEntry) : undefined
-    const d = sampler.distribution(logits, penalize())
+    const d = mask ? grammarMixture(sampler.distribution(free, penalize()), () => sampler.distribution(logits, penalize()), (t) => tokenAllowed(mask, t)) : sampler.distribution(logits, penalize())
     return of ? { ...d, of } : d
+  }
+  // GPU candidates as a distribution: with the mask's and without it, mixed as grammarMixture says.
+  const mixed = (ids: Int32Array, logits: Float32Array, unmasked: { ids: Int32Array; logits: Float32Array } | undefined, mask: Uint32Array | undefined | null) => {
+    const of = (from: { ids: Int32Array; logits: Float32Array }) => {
+      const d = sampler.distribution(from.logits)
+      return { ids: Int32Array.from(d.ids, (i) => from.ids[i]!), p: d.p }
+    }
+    if (!unmasked || !mask) return of({ ids, logits })
+    return grammarMixture(of(unmasked), () => of({ ids, logits }), (t) => tokenAllowed(mask, t))
   }
   // On the GPU: the distributions after rows 0..rows-1 of a batch whose
   // inputs after the first are `drafts`, in one pass and one readback.
@@ -1708,10 +1724,14 @@ async function generate(request: GenerateRequest) {
     guess: boolean,
     masks?: readonly Uint32Array[]
   ) => {
-    if (masks) engine.setAllowedTokenRows(masks)
-    else {
+    let rowMasks: readonly Uint32Array[] | null = null
+    if (masks) {
+      engine.setAllowedTokenRows(masks)
+      rowMasks = masks
+    } else {
       await grammar?.ready()
-      updateAllowed()
+      const mask = updateAllowed()
+      rowMasks = mask ? [mask] : null
     }
     // Each row's penalties as drawing the drafts one by one would give them.
     const seenRows = penalize() ? seen.ahead(drafts) : []
@@ -1738,13 +1758,12 @@ async function generate(request: GenerateRequest) {
       seenRows,
       guess,
       0,
-      presence()
+      presence(),
+      rowMasks !== null
     )
     if (guess && engine.guessing) guessed = engine.guessedToken
-    return picked.map(({ ids, logits }) => {
-      const d = sampler.distribution(logits)
-      return { ids: Int32Array.from(d.ids, (i) => ids[i]), p: d.p }
-    })
+    // (One mask is every row's; else row i has its own.)
+    return picked.map(({ ids, logits, unmasked }, i) => mixed(ids, logits, unmasked, rowMasks && rowMasks[rowMasks.length === 1 ? 0 : i]))
   }
 
   // Stop sequences end the answer (see stop-sequences.ts), but not inside a
@@ -1787,16 +1806,29 @@ async function generate(request: GenerateRequest) {
     callReader?.push(THINK_OPEN)
   }
 
-  // A zero budget may close a template-opened span before any sampling.
-  let token = openThinking ? think as number : thinkingBudget?.forcedToken ?? pick(await distribution(row, guessing()))
+  // A budget forcing its close (a zero budget, after a prompt that opened the thought) forces the first token.
+  // The budget's close, unless an answer's schema or a call being written refuses it: a close written as text ended
+  // the thought for them, not for the budget, and llama.cpp has no token both would allow.
+  const budgetForced = async () => {
+    const forced = thinkingBudget?.forcedToken ?? null
+    if (forced === null) return null
+    if (structured?.answering) return tokenAllowed(structured.mask(), forced) ? forced : null
+    if (!grammar) return forced
+    await grammar.ready()
+    const mask = grammar.mask()
+    return !mask || tokenAllowed(mask, forced) ? forced : null
+  }
+  let token = openThinking ? think as number : await budgetForced() ?? pick(await distribution(row, guessing()))
   stats.promptMs = performance.now() - promptStart
   if (request.reportPhases && !stopped.has(id)) {
     post({ type: "phase", id, phase: "generating" })
   }
   const firstTokenAt = performance.now()
   stats.firstTokenMs = firstTokenAt - requested
-  const decoder = tokenizer.createStreamDecoder({ skipSpecialTokens: false })
-  const eos = tokenizer.specialTokens.eos
+  // A special token's text only where the chat format preserves it (its think tags, its call markers), as llama.cpp's server writes a reply.
+  const decoder = tokenizer.createStreamDecoder({ special: "preserved" })
+  // Any end-of-generation token ends the reply, as llama.cpp's server stops on llama_vocab_is_eog.
+  const isEnd = (t: number) => tokenizer.isEndOfGeneration(t)
   // Prompt and reply so far, where drafts are looked up.
   const history = prompt.slice()
   // Writes out a token of the reply; false once the reply is over.
@@ -1805,20 +1837,20 @@ async function generate(request: GenerateRequest) {
     // (Whether this token is the answer's, before it may close the thinking.)
     const constrained = !!structured?.answering
     // (The token's text as the reply reader gets it, special tokens' included: the grammar reads thinking from it.)
-    const text = t === eos ? "" : decoder.push(t)
+    const text = isEnd(t) ? "" : decoder.push(t)
     // The thinking as the reply reader reads it: where a close written in
     // ordinary tokens ends it, the answer starts (its schema, a budget's
     // end), as the tool call grammar has it.
     const thinkingBefore = thought.thinking
-    if (t !== eos) thought.observe(text, tokenizer.tokenBytes(t))
+    if (!isEnd(t)) thought.observe(text, tokenizer.tokenBytes(t))
     const closedAsText = thinkingBefore && !thought.thinking
     structured?.observe(t, closedAsText)
     grammar?.observe(t, text)
     processor?.processSampledToken(t)
     // (A token the model didn't choose, like a forced close of its thinking, has no distribution: probability 1.)
-    if (scoring && t !== eos) waiting.push(scored?.token === t ? scored.of(t) : { ...logprobEntry(t, 0), top_logprobs: [] })
+    if (scoring && !isEnd(t)) waiting.push(scored?.token === t ? scored.of(t) : { ...logprobEntry(t, 0), top_logprobs: [] })
     scored = undefined
-    if (t === eos) {
+    if (isEnd(t)) {
       sawEos = true
       return false
     }
@@ -1827,7 +1859,7 @@ async function generate(request: GenerateRequest) {
     policy.drawn(t)
     history.push(t)
     // (A budget counts the thinking's tokens; else the tracker does.)
-    thinkingBudget?.observe(t, closedAsText)
+    thinkingBudget?.observe(t)
     // A "required" call is written once the answer has a call's opening
     // marker and then its closing one. What's answer and what's thinking is
     // read from the text as the reply reader reads it (tags split across
@@ -1869,7 +1901,7 @@ async function generate(request: GenerateRequest) {
           !draftsNext()
         const guess = more && guessing()
         const d = await distribution(0, guess)
-        token = thinkingBudget?.forcedToken ?? pick(d)
+        token = await budgetForced() ?? pick(d)
         if (!guess) scoreGuess(d, token)
         policy.alone(performance.now() - stepStart)
         going = emit(token)
@@ -1911,8 +1943,8 @@ async function generate(request: GenerateRequest) {
       // A drafted thinking token may have just used the remaining budget.
       // Stop before accepting another; accept(kept) below rewinds its cache.
       // (First: the budget's close comes next whatever a mask would allow.)
-      const forced = thinkingBudget?.forcedToken
-      if (forced !== undefined && forced !== null) {
+      const forced = await budgetForced()
+      if (forced !== null) {
         next = forced
         break
       }
