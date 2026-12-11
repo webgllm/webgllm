@@ -58,8 +58,6 @@ export type CompletionPlan = {
 
 const unsupported = (message: string) => new WebGLLMError("unsupported-parameter", message)
 
-const REASONING_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh"])
-
 /** A number field: unset (undefined or null), or a finite number in range. */
 function numberField(
   body: Record<string, unknown>,
@@ -82,15 +80,21 @@ function numberField(
 }
 
 /**
- * A user message's content as the chat template takes it: its text, or,
- * with images, text and image parts. Images only where the model reads
- * them (`images`); audio is refused.
+ * A user message's content as the chat template takes it: its text, or its
+ * parts (text, and images where the model reads them: `images`); audio is
+ * refused. With images, the text is joined as llama.cpp joins a message
+ * with media into one string (common_chat_msg::to_json_oaicompat,
+ * common/chat.cpp): each text part after "\n", except next to an image; the
+ * images stay parts, where the template writes their placeholders (the
+ * tokens llama.cpp's mtmd writes at its media marker).
  */
 export function userContent(content: ChatCompletionUserContent | null | undefined, images: boolean): ChatMessage["content"] {
   if (!Array.isArray(content) || !content.some((part) => (part as { type?: unknown })?.type === "image_url"))
-    return contentText(content as ChatCompletionContent | null | undefined)
+    return contentOf(content as ChatCompletionContent | null | undefined)
   if (!images) throw unsupported("This model doesn't read images: pick one whose models.list() entry has supports.images.")
   const parts: Array<ChatContentPart> = []
+  let written = false
+  let afterImage = false
   for (const part of content as Array<{ type?: unknown; text?: unknown; image_url?: { url?: unknown; detail?: unknown } }>) {
     if (part?.type === "image_url") {
       const url = part.image_url?.url
@@ -100,46 +104,51 @@ export function userContent(content: ChatCompletionUserContent | null | undefine
       if (detail !== undefined && detail !== "auto" && detail !== "low" && detail !== "high")
         throw new TypeError('image_url.detail must be "auto", "low" or "high".')
       parts.push({ type: "image", image: url, ...(detail && detail !== "auto" && { detail }) })
+      written = true
+      afterImage = true
     } else if (part?.type === "text" && typeof part.text === "string") {
+      const text: string = (written && !afterImage ? "\n" : "") + part.text
       const last = parts[parts.length - 1]
-      if (last?.type === "text") last.text += part.text
-      else parts.push({ type: "text", text: part.text })
+      if (last?.type === "text") last.text += text
+      else parts.push({ type: "text", text })
+      written ||= text !== ""
+      afterImage = false
     } else throw unsupported(`Content parts of type "${String(part?.type)}" aren't supported: text and image_url are.`)
   }
   return parts
 }
 
-/** A message's text: a string, or its text parts joined. Images and audio are refused. */
-export function contentText(content: ChatCompletionContent | null | undefined): string {
+/**
+ * A message's content as llama.cpp reads it (common_chat_msgs_parse_oaicompat,
+ * common/chat.cpp): a string, or its text parts kept as parts; the template
+ * gets them as parts, or joined with "\n" if it takes only strings (see the
+ * tokenizer). Other parts, `refusal` too, are refused, as llama-server
+ * refuses them.
+ */
+export function contentOf(content: ChatCompletionContent | null | undefined): ChatMessage["content"] {
   if (content === undefined || content === null) return ""
   if (typeof content === "string") return content
   if (!Array.isArray(content)) throw new TypeError("A message's content must be a string or an array of parts.")
-  let text = ""
-  for (const part of content as Array<{ type?: unknown; text?: unknown; refusal?: unknown }>) {
-    if (part?.type === "text" && typeof part.text === "string") text += part.text
-    else if (part?.type === "refusal" && typeof part.refusal === "string") text += part.refusal
-    else throw unsupported(`Content parts of type "${String(part?.type)}" aren't supported: the models read text only.`)
-  }
-  return text
+  return (content as Array<{ type?: unknown; text?: unknown }>).map((part) => {
+    if (part?.type === "text" && typeof part.text === "string") return { type: "text", text: part.text }
+    throw unsupported(`Content parts of type "${String(part?.type)}" aren't supported: the models read text only.`)
+  })
 }
 
 /**
- * A past call's arguments as the template takes them: the JSON parsed (an
- * object, as llama.cpp parses them for templates that read objects). Text
- * that isn't JSON, such as a call cut off at the token limit, is `{}`:
- * llama.cpp refuses the request, and the templates fail on a string.
+ * A past call's arguments as llama.cpp keeps them
+ * (common_chat_msgs_parse_oaicompat): text as given, a value as its JSON.
+ * The template gets them parsed where it reads objects (see the tokenizer),
+ * and arguments that aren't JSON are an error there, as in llama.cpp.
  */
-function parseArguments(json: string): Record<string, unknown> {
-  try {
-    const args = JSON.parse(json) as unknown
-    return args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : {}
-  } catch {
-    return {}
-  }
+function argumentsText(args: unknown): string {
+  if (typeof args === "string") return args
+  if (args === undefined) throw new TypeError("A tool call's function.arguments is required.")
+  return JSON.stringify(args)
 }
 
 /** An assistant turn with tool calls, as `tool_calls`: the template writes them in its own format. */
-function assistantToolTurn(content: string, calls: Array<ParsedToolCall & { id: string }>): ChatMessage {
+function assistantToolTurn(content: ChatMessage["content"], calls: Array<{ id: string; name: string; args: string | Record<string, unknown> }>): ChatMessage {
   return {
     role: "assistant",
     content,
@@ -149,11 +158,11 @@ function assistantToolTurn(content: string, calls: Array<ParsedToolCall & { id: 
 
 /**
  * OpenAI messages as chat-template messages, as llama.cpp passes them to a
- * chat template: each message as given, its thinking as `reasoning_content`
- * and its tool calls as `tool_calls`, so the template decides what of them
- * it writes. One change: system and developer messages join into one
- * leading system message, since Qwen3.5's template refuses a system message
- * anywhere else.
+ * chat template: each message as given and where it is, developer as
+ * system (common/chat.cpp's map_developer_role_to_system), its thinking as
+ * `reasoning_content` and its tool calls as `tool_calls`, so the template
+ * decides what of them it writes. (A template without a system role gets
+ * the first system message merged into the next: see the tokenizer.)
  */
 export function toChatMessages(
   messages: Array<ChatCompletionMessageParam>,
@@ -161,38 +170,35 @@ export function toChatMessages(
   images = false
 ): Array<ChatMessage> {
   if (!Array.isArray(messages) || messages.length === 0) throw new TypeError("messages must be a non-empty array.")
-  const system: Array<string> = []
   const chat: Array<ChatMessage> = []
   for (const m of messages) {
+    // As llama-server requires (oaicompat_chat_params_parse): content on every message, content or tool_calls on an assistant's.
+    if (m && typeof m === "object" && !("content" in m) && (m.role !== "assistant" || !("tool_calls" in m))) {
+      throw new TypeError(m.role === "assistant" ? "Assistant message must contain either 'content' or 'tool_calls'!" : "All non-assistant messages must contain 'content'")
+    }
+    // A name on any message goes to the template, as llama.cpp passes it.
+    const name = (m as { name?: unknown } | undefined)?.name
+    const named = typeof name === "string" && name ? { name } : {}
     switch (m?.role) {
       case "system":
-      case "developer": {
-        const text = contentText(m.content)
-        if (text) system.push(text)
+      case "developer":
+        chat.push({ role: "system", content: contentOf(m.content), ...named })
         break
-      }
       case "user":
-        chat.push({ role: "user", content: userContent(m.content, images) })
+        chat.push({ role: "user", content: userContent(m.content, images), ...named })
         break
-      case "tool": {
-        const name = (m as { name?: unknown }).name
-        chat.push({
-          role: "tool",
-          content: contentText(m.content),
-          ...(m.tool_call_id && { tool_call_id: m.tool_call_id }),
-          ...(typeof name === "string" && name && { name })
-        })
+      case "tool":
+        chat.push({ role: "tool", content: contentOf(m.content), ...(m.tool_call_id && { tool_call_id: m.tool_call_id }), ...named })
         break
-      }
       case "assistant": {
-        const text = contentText(m.content)
+        const text = contentOf(m.content)
         const calls = (m.tool_calls ?? []).map((call) => {
           if (call?.type !== "function" || typeof call.function?.name !== "string") {
             throw unsupported("Assistant tool calls must be function calls.")
           }
-          return { id: call.id, name: call.function.name, args: parseArguments(call.function.arguments) }
+          return { id: call.id, name: call.function.name, args: argumentsText(call.function.arguments) }
         })
-        const turn: ChatMessage = calls.length ? assistantToolTurn(text, calls) : { role: "assistant", content: text }
+        const turn: ChatMessage = { ...(calls.length ? assistantToolTurn(text, calls) : { role: "assistant", content: text }), ...named }
         chat.push(m.reasoning_content ? { ...turn, reasoning_content: m.reasoning_content } : turn)
         break
       }
@@ -200,7 +206,19 @@ export function toChatMessages(
         throw unsupported(`Messages with role "${String((m as { role?: unknown })?.role)}" aren't supported.`)
     }
   }
-  return system.length ? [{ role: "system", content: system.join("\n\n") }, ...chat] : chat
+  return chat
+}
+
+/**
+ * llama.cpp's continue_final_message (common_chat_continuation_parse,
+ * common/chat.cpp): true (by the message: its thinking left open where it
+ * has no content), "content" or "reasoning_content"; false or null for none.
+ */
+function continuationOf(value: unknown): true | "content" | "reasoning" | undefined {
+  if (value === undefined || value === null || value === false) return undefined
+  if (value === true || value === "content") return value
+  if (value === "reasoning_content") return "reasoning"
+  throw new TypeError('Invalid continue_final_message: expected a boolean, "content" or "reasoning_content"')
 }
 
 function toTools(tools: Array<ChatCompletionTool>): Array<ChatTool> {
@@ -233,65 +251,44 @@ function toToolChoice(choice: unknown, tools: Array<ChatTool>): ToolChoice {
 }
 
 /**
- * The reasoning effort and thinking budget: OpenRouter's `reasoning: {
- * effort, max_tokens }` or OpenAI's `reasoning_effort`, and llama.cpp's
- * `reasoning_budget_tokens` (or `thinking_budget_tokens`; -1 for none).
- * OpenRouter's budget without an effort turns thinking on; llama.cpp's is
- * a budget only, as there. `given` is the effort as the request wrote it.
+ * llama.cpp's thinking budget: `reasoning_budget_tokens`, else
+ * `thinking_budget_tokens` (-1 for none), as llama-server reads them
+ * (oaicompat_chat_params_parse, tools/server/server-common.cpp).
  */
-function reasoningOf(body: Record<string, unknown>): { effort: unknown; given: unknown; budget: number | undefined } {
-  const llamaBudget =
+function budgetOf(body: Record<string, unknown>): number | undefined {
+  const budget =
     numberField(body, "reasoning_budget_tokens", { min: -1, integer: true }) ??
     numberField(body, "thinking_budget_tokens", { min: -1, integer: true })
-  const llama = llamaBudget === -1 ? undefined : llamaBudget
-  const reasoning = body.reasoning
-  if (reasoning === undefined || reasoning === null) return { effort: body.reasoning_effort, given: body.reasoning_effort, budget: llama }
-  if (typeof reasoning !== "object" || Array.isArray(reasoning)) throw new TypeError("reasoning must be an object.")
-  const fields = reasoning as Record<string, unknown>
-  const other = Object.keys(fields).find((key) => key !== "effort" && key !== "max_tokens")
-  if (other !== undefined) throw unsupported(`reasoning.${other} isn't supported.`)
-  const own = fields.effort ?? undefined
-  const openai = body.reasoning_effort ?? undefined
-  if (own !== undefined && openai !== undefined && own !== openai) {
-    throw new TypeError("reasoning.effort and reasoning_effort disagree.")
-  }
-  const budget = numberField({ "reasoning.max_tokens": fields.max_tokens }, "reasoning.max_tokens", { min: 0, integer: true })
-  if (budget !== undefined && llama !== undefined && budget !== llama) {
-    throw new TypeError("reasoning.max_tokens and reasoning_budget_tokens disagree.")
-  }
-  const given = own ?? openai
-  return { effort: given ?? (budget !== undefined ? "high" : undefined), given, budget: budget ?? llama }
+  return budget === -1 ? undefined : budget
 }
 
 /**
- * llama.cpp's `chat_template_kwargs`: more chat template variables, and
- * its `enable_thinking` (a boolean) for thinking.
+ * OpenAI's `reasoning_effort`, as llama-server reads it: any string. "none"
+ * or "off" turns thinking off; the rest only go to the template (see the
+ * tokenizer's reasoningEffort).
+ */
+function effortOf(body: Record<string, unknown>): string | undefined {
+  const effort = body.reasoning_effort
+  if (effort === undefined || effort === null) return undefined
+  if (typeof effort !== "string") throw new TypeError("reasoning_effort must be a string.")
+  return effort
+}
+
+/**
+ * llama.cpp's `chat_template_kwargs`: more chat template variables, all of
+ * them going to the template, and its `enable_thinking` (a boolean) for
+ * thinking.
  */
 function templateKwargsOf(body: Record<string, unknown>): { variables: Record<string, unknown>; enableThinking: boolean | undefined } {
   const kwargs = body.chat_template_kwargs
   if (kwargs === undefined || kwargs === null) return { variables: {}, enableThinking: undefined }
   if (typeof kwargs !== "object" || Array.isArray(kwargs)) throw new TypeError("chat_template_kwargs must be an object.")
-  const { enable_thinking, ...variables } = kwargs as Record<string, unknown>
-  if (enable_thinking !== undefined && enable_thinking !== null && typeof enable_thinking !== "boolean") {
+  const variables = kwargs as Record<string, unknown>
+  const enable = variables.enable_thinking
+  if (enable !== undefined && enable !== null && typeof enable !== "boolean") {
     throw new TypeError("chat_template_kwargs.enable_thinking must be a boolean.")
   }
-  return { variables, enableThinking: enable_thinking ?? undefined }
-}
-
-/**
- * The template's `enable_thinking` for the reasoning effort: "none" turns
- * thinking off where the model can switch it off (a model that always
- * thinks ignores it: OpenAI treats effort as a hint), any other level turns
- * it on where the model thinks at all; unset leaves the template's default.
- */
-function thinkingFor(effort: unknown, meta: WebGlModelMeta): boolean | undefined {
-  if (effort === undefined || effort === null) return undefined
-  if (typeof effort !== "string" || !REASONING_EFFORTS.has(effort)) {
-    throw new TypeError(`The reasoning effort must be one of ${[...REASONING_EFFORTS].join(", ")}.`)
-  }
-  if (!meta.reasoning) return undefined
-  if (effort === "none") return meta.reasoning.levels.off ? false : undefined
-  return true
+  return { variables, enableThinking: enable ?? undefined }
 }
 
 /**
@@ -375,10 +372,24 @@ export function planCompletion(params: ChatCompletionCreateParams): CompletionPl
 
   const chat = toChatMessages(body.messages as Array<ChatCompletionMessageParam>, meta.supports.input.includes("image"))
 
-  // A last assistant message is continued, as llama.cpp does: one, without tool calls.
-  if (chat.at(-1)?.role === "assistant") {
+  // The last message continued, as llama-server decides it (oaicompat_chat_params_parse,
+  // tools/server/server-common.cpp): as continue_final_message asks, or a last assistant
+  // message (prefill_assistant, on by default there), which turns the generation prompt off.
+  if (body.add_generation_prompt !== undefined && body.add_generation_prompt !== null && typeof body.add_generation_prompt !== "boolean") {
+    throw new TypeError("add_generation_prompt must be a boolean.")
+  }
+  let addGenerationPrompt = body.add_generation_prompt ?? true
+  let continueFinalMessage = continuationOf(body.continue_final_message)
+  if (continueFinalMessage === undefined && chat.at(-1)?.role === "assistant") {
     if (chat.at(-2)?.role === "assistant") throw new TypeError("Cannot have 2 or more assistant messages at the end of the list.")
-    if (chat.at(-1)?.tool_calls?.length) throw new TypeError("Cannot continue an assistant message that contains tool calls.")
+    continueFinalMessage = true
+    addGenerationPrompt = false
+  }
+  if (continueFinalMessage !== undefined && addGenerationPrompt) {
+    throw new TypeError("Cannot set both add_generation_prompt and continue_final_message to true.")
+  }
+  if (continueFinalMessage !== undefined && chat.at(-1)?.role === "assistant" && chat.at(-1)?.tool_calls?.length) {
+    throw new TypeError("Cannot continue an assistant message that contains tool calls.")
   }
   if (body.tools !== undefined && body.tools !== null && !Array.isArray(body.tools)) throw new TypeError("tools must be an array.")
   const offered = toTools((body.tools as Array<ChatCompletionTool> | null | undefined) ?? [])
@@ -387,18 +398,19 @@ export function planCompletion(params: ChatCompletionCreateParams): CompletionPl
   // "none" keeps the tools in the prompt, as llama.cpp does: only no call is constrained or read.
   const tools = offered
 
-  const { effort, given, budget } = reasoningOf(body)
+  const effort = effortOf(body)
+  const budgetTokens = budgetOf(body)
   const kwargs = templateKwargsOf(body)
-  // As llama.cpp reads them: the kwargs' enable_thinking, which effort "none" overrides.
-  const thinking = effort === "none" ? thinkingFor(effort, meta) : (kwargs.enableThinking ?? thinkingFor(effort, meta))
-  // The effort goes to the template too, under both names llama.cpp gives it ("none" doesn't).
-  const templateVariables = {
-    ...kwargs.variables,
-    ...(typeof given === "string" && given !== "none" && { reasoning_effort: given, reasoning_strength: given })
-  }
-  if (budget !== undefined && thinking !== false && !meta.reasoning?.budget) {
-    throw unsupported(`${model} doesn't take a thinking budget.`)
-  }
+  // As llama-server sets enable_thinking: the kwargs' (llama.cpp's
+  // --reasoning default aside), which effort "none" or "off" turns off,
+  // whatever the model. Unset, the template's default: whether its handler
+  // supports thinking (see the tokenizer), which for webgllm's models is
+  // whether the model thinks; the sampling table follows that value.
+  const thinking = effort === "none" || effort === "off" ? false : kwargs.enableThinking
+  const thinks = thinking ?? meta.reasoning !== undefined
+  const templateVariables = kwargs.variables
+  // A budget for a model that doesn't think is skipped, as llama.cpp skips it for a template without thinking tags.
+  const budget = meta.reasoning ? budgetTokens : undefined
 
   const maxTokens =
     numberField(body, "max_completion_tokens", { min: 0, integer: true }) ??
@@ -424,9 +436,12 @@ export function planCompletion(params: ChatCompletionCreateParams): CompletionPl
   const generate: GenerateFields = {
     chat,
     tools,
-    sampling: samplingFor(body, meta, thinking),
+    sampling: samplingFor(body, meta, thinks),
     ...(thinking !== undefined && { thinking }),
     ...(Object.keys(templateVariables).length && { templateVariables }),
+    ...(effort !== undefined && { reasoningEffort: effort }),
+    ...(continueFinalMessage !== undefined && { continueFinalMessage }),
+    ...(!addGenerationPrompt && continueFinalMessage === undefined && { addGenerationPrompt: false }),
     // Thinking switched off ignores a budget.
     ...(budget !== undefined && thinking !== false && { thinkingBudgetTokens: budget }),
     ...(outputSchema && { outputSchema }),

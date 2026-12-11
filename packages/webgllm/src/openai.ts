@@ -97,7 +97,8 @@ export type ResponseFormat =
     }
 
 /** OpenAI's effort levels: "none" turns thinking off, any other turns it on. */
-export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
+/** A reasoning effort: "none" or "off" turn thinking off; any level goes to the chat template, as in llama.cpp. */
+export type ReasoningEffort = "none" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | (string & {})
 
 export type ChatCompletionCreateParamsBase = {
   /**
@@ -131,17 +132,12 @@ export type ChatCompletionCreateParamsBase = {
    */
   parallel_tool_calls?: boolean
   /**
-   * "none" turns thinking off (models that can't switch it off ignore it),
-   * any other level turns it on; the template gets it as `reasoning_effort`.
+   * As llama.cpp reads it: "none" or "off" turns thinking off (the
+   * template's `enable_thinking` is false); any other level leaves thinking
+   * as it is and goes to the chat template as `reasoning_effort` and
+   * `reasoning_strength`, refused only where the template raises on it.
    */
   reasoning_effort?: ReasoningEffort | null
-  /**
-   * OpenRouter's reasoning settings: `effort` as `reasoning_effort` (they
-   * must agree when both are set), and `max_tokens`, the thinking budget:
-   * thinking closes after that many tokens, then the model answers. A
-   * budget without an effort turns thinking on.
-   */
-  reasoning?: { effort?: ReasoningEffort | null; max_tokens?: number | null } | null
   /** Only 1 (or unset) is supported. */
   n?: number | null
   /**
@@ -166,12 +162,24 @@ export type ChatCompletionCreateParamsBase = {
   /** False: don't reuse or keep the prompt's cache across calls. */
   cache_prompt?: boolean | null
   /**
-   * More chat template variables, by their names in the template. Its
-   * `enable_thinking` (a boolean) turns thinking on or off, unless
-   * `reasoning_effort` is "none".
+   * Continue the last message (llama.cpp's): true (its thinking left open
+   * where it has no content yet), "content" or "reasoning_content". Needs
+   * `add_generation_prompt: false`. Left out, a last assistant message is
+   * continued, as llama.cpp does by default.
+   */
+  continue_final_message?: boolean | "content" | "reasoning_content" | null
+  /** False: the prompt ends after the chat, with no assistant turn opened (llama.cpp's; true by default). */
+  add_generation_prompt?: boolean | null
+  /**
+   * More chat template variables, by their names in the template, over
+   * webgllm's own (as llama.cpp's). Its `enable_thinking` (a boolean) turns
+   * thinking on or off, unless `reasoning_effort` is "none" or "off".
    */
   chat_template_kwargs?: Record<string, unknown> | null
-  /** The thinking budget, as `reasoning.max_tokens` but without turning thinking on; -1 for none. */
+  /**
+   * The thinking budget: thinking closes after that many tokens, then the
+   * model answers; -1 for none. Skipped for a model that doesn't think.
+   */
   reasoning_budget_tokens?: number | null
   /** Another name for `reasoning_budget_tokens`. */
   thinking_budget_tokens?: number | null

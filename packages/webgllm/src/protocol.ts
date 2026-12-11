@@ -158,9 +158,22 @@ export type WorkerRequest =
       thinking?: boolean
       /**
        * More chat template variables, by their names in the template:
-       * llama.cpp's `chat_template_kwargs` and its `reasoning_effort`.
+       * llama.cpp's `chat_template_kwargs`.
        */
       templateVariables?: Record<string, unknown>
+      /**
+       * Continue the chat's last message (llama.cpp's continue_final_message;
+       * see the tokenizer's continueFinalMessage). Unset: a last assistant
+       * message is continued, as llama.cpp's prefill_assistant does.
+       */
+      continueFinalMessage?: true | "content" | "reasoning"
+      /** False: no generation prompt after the chat (llama.cpp's add_generation_prompt). */
+      addGenerationPrompt?: boolean
+      /**
+       * The request's `reasoning_effort`, for the template as llama.cpp gives
+       * it (see the tokenizer's `reasoningEffort` option).
+       */
+      reasoningEffort?: string
       /** Close thinking at this many content tokens, then continue the answer. */
       thinkingBudgetTokens?: number
       /** JSON Schema enforced during answer token selection. */

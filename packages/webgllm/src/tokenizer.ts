@@ -13,11 +13,15 @@ import { Template } from "@huggingface/jinja"
 import { chatTemplateOf } from "./chat-template.js"
 import { Tokenizer as HfTokenizer } from "@huggingface/tokenizers"
 
-/** A tool call in a past assistant turn; arguments as an object. */
+/**
+ * A tool call in a past assistant turn. Its arguments as JSON text (as the
+ * request gave them) or a value; the template gets them parsed where it
+ * reads objects, else as text, as llama.cpp passes them.
+ */
 export type ChatToolCall = {
   id?: string
   type?: "function"
-  function: { name: string; arguments: Record<string, unknown> }
+  function: { name: string; arguments: string | unknown }
 }
 
 /**
@@ -54,19 +58,29 @@ export type ChatTool = {
 
 export type ChatTemplateOptions = {
   tools?: Array<ChatTool>
-  /** The template's `enable_thinking`; its default (true) when left out. */
+  /** The template's `enable_thinking`; left out, whether the template supports thinking (llama-server's default). */
   enableThinking?: boolean
   /** Ends the prompt with the assistant's turn opening; false by default. */
   addGenerationPrompt?: boolean
   /** Keeps the thinking of earlier turns too (`preserve_thinking`). */
   preserveThinking?: boolean
   /**
-   * A last assistant message is continued, as llama.cpp's
-   * `continue_final_message` does: the chat before it, the assistant's turn
-   * opening, then its thinking (an open `<think>` where it has thinking and
-   * no text yet) and text, with nothing closing the turn.
+   * The last message is continued, as llama.cpp's `continue_final_message`
+   * does: the chat before it, then the generation prompt of the template's
+   * handler with the message's thinking and text ("content") or its thinking
+   * left open ("reasoning"). `true` picks "reasoning" for a message with
+   * thinking and no content, else "content".
    */
-  continueFinalMessage?: boolean
+  continueFinalMessage?: boolean | "content" | "reasoning"
+  /**
+   * The request's `reasoning_effort`, as llama-server gives it to the
+   * template (oaicompat_chat_params_parse, tools/server/server-common.cpp):
+   * "none" or "off" as `reasoning_effort` only where the template renders
+   * that level (else any `reasoning_effort` variable is dropped), any other
+   * level as `reasoning_effort`, refused where the template raises on it.
+   * (Turning thinking off for "none" is `enableThinking`'s.)
+   */
+  reasoningEffort?: string
   /** More template variables, by their names in the template. */
   [variable: string]: unknown
 }
@@ -142,8 +156,6 @@ export type Tokenizer = {
   /** Ids `isSpecial` is true of: those decode skips when asked to. */
   isSpecial: (id: number) => boolean
   specialTokens: SpecialTokenIds
-  /** Whether the chat template writes past turns' `tool_calls` (found once, by rendering one). */
-  writesToolCalls: () => boolean
   /**
    * Whether it writes a turn's second tool call too: llama.cpp's
    * supports_parallel_tool_calls, the default for parallel calls.
@@ -211,6 +223,12 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
   const template = new Template(chatTemplate)
   // Whether the template writes thoughts in `<think>` tags (llama.cpp finds the same by reading it).
   const thinks = chatTemplate.includes("<think>")
+  const handler = templateHandlerOf(chatTemplate)
+  // llama-server's default `enable_thinking`: whether the template's handler
+  // supports thinking (common_chat_templates_support_enable_thinking). The
+  // LFM2 handler always does; Qwen3-Coder's and the generic one where the
+  // template writes `<think>`.
+  const supportsThinking = handler === "lfm2" || thinks
 
   const added =
     (files.tokenizerJson as { added_tokens?: Array<AddedTokenJson> })
@@ -220,8 +238,7 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
   // Avoid building a second large token-to-id Map just to find its limit.
   const vocabSize = hf.model?.vocab.length ?? 0
 
-  // The named special tokens, as the template sees them: transformers
-  // passes its special_tokens_map (bos_token, image_token, ...).
+  // The named special tokens, from tokenizer_config.json (bos and eos go to the template; see renderChat).
   const named: Record<string, string> = { ...DEFAULT_SPECIAL_TOKENS }
   for (const [key, value] of Object.entries(config)) {
     const name = key.endsWith("_token") ? tokenName(value) : undefined
@@ -337,37 +354,246 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
     }
   }
 
+  /*
+   * A continued last message, as llama.cpp master's handler for the template
+   * writes it: the chat before the message (no generation prompt), then the
+   * handler's own generation prompt with the message's thinking and text
+   * ("content"), or its thinking alone, left open ("reasoning"; what `true`
+   * picks when the message has thinking and no content). Text parts join
+   * with "\n\n" (common_chat_msg::render_content).
+   * - LFM2/LFM2.5 (common/parsers/lfm2.cpp): `<|im_start|>assistant\n<think>`
+   *   + thinking + `</think>` + text, think tags whatever the template.
+   * - Qwen3-Coder (common/parsers/qwen3-coder.cpp): `<|im_start|>assistant\n`,
+   *   then where the template thinks `<think>\n` + thinking + `\n</think>\n\n`
+   *   (Qwen3.5), or `<think>` + thinking + `</think>` where its generation
+   *   prompt with thinking off ends in `<think></think>` (LFM3), then text.
+   * - Others (common/chat-auto-parser-generator.cpp): the template's
+   *   generation prompt cut where it opens a thought, then `<think>` +
+   *   thinking + `</think>`, then text.
+   */
   const applyChatTemplate = (
     messages: Array<ChatMessage>,
     options: ChatTemplateOptions = {}
   ): string => {
     const { continueFinalMessage, ...rest } = options
     const final = messages[messages.length - 1]
-    if (continueFinalMessage && final?.role === "assistant") {
-      // As llama.cpp builds it: the chat before the message, the generation
-      // prompt (what add_generation_prompt adds), cut where it opens a
-      // thought, then the thought and the text.
-      const before = messages.slice(0, -1)
-      const closed = renderChat(before, { ...rest, addGenerationPrompt: false })
-      const opened = renderChat(before, { ...rest, addGenerationPrompt: true })
-      let n = 0
-      while (n < closed.length && n < opened.length && closed[n] === opened[n]) n++
-      let generation = opened.slice(n)
-      const text = typeof final.content === "string"
-        ? final.content
-        : final.content.map((part) => (part.type === "text" ? part.text : "")).join("\n")
-      const thinking = final.reasoning_content ?? ""
-      const inThinking = thinking !== "" && text === ""
+    if (!continueFinalMessage || !final) return renderChat(messages, rest)
+    const before = messages.slice(0, -1)
+    const closed = renderChat(before, { ...rest, addGenerationPrompt: false })
+    const text = typeof final.content === "string"
+      ? final.content
+      : final.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n\n")
+    const hasContent = typeof final.content === "string" ? final.content !== "" : final.content.length > 0
+    const reasoning = final.reasoning_content ?? ""
+    const mode = continueFinalMessage === true ? (reasoning !== "" && !hasContent ? "reasoning" : "content") : continueFinalMessage
+    const content = mode === "content"
+    let generation: string
+    if (handler === "lfm2") {
+      generation = "<|im_start|>assistant\n<think>" + reasoning + (content ? "</think>" + text : "")
+    } else if (handler === "qwen3-coder") {
+      generation = "<|im_start|>assistant\n"
+      if (thinks) {
+        const compact = compactThinking()
+        generation += (compact ? "<think>" : "<think>\n") + reasoning + (content ? (compact ? "</think>" : "\n</think>\n\n") : "")
+      }
+      if (content) generation += text
+    } else {
+      generation = generationPrompt(before, rest)
       if (thinks) {
         const at = generation.indexOf("<think>")
         if (at >= 0) generation = generation.slice(0, at)
-        generation += "<think>" + thinking + (inThinking ? "" : "</think>")
+        generation += "<think>" + reasoning + (content ? "</think>" : "")
       }
-      return closed + generation + (inThinking ? "" : text)
+      if (content) generation += text
     }
-    return renderChat(messages, rest)
+    return closed + generation
   }
 
+  /** What add_generation_prompt adds after `messages` (common_chat_template_generation_prompt). */
+  const generationPrompt = (messages: Array<ChatMessage>, options: ChatTemplateOptions) => {
+    const closed = renderChat(messages, { ...options, addGenerationPrompt: false })
+    const opened = renderChat(messages, { ...options, addGenerationPrompt: true })
+    let n = 0
+    while (n < closed.length && n < opened.length && closed[n] === opened[n]) n++
+    return opened.slice(n)
+  }
+
+  // Whether the template writes thinking compactly: its generation prompt with thinking off ends in `<think></think>`.
+  let compact: boolean | undefined
+  const compactThinking = () => {
+    if (compact === undefined) {
+      try {
+        compact = generationPrompt([{ role: "user", content: "x" }], { enableThinking: false }).endsWith("<think></think>")
+      } catch {
+        // A template that can't render without thinking keeps the default layout.
+        compact = false
+      }
+    }
+    return compact
+  }
+
+  /*
+   * What the template does with its input, found once by rendering probe
+   * chats, as llama.cpp's capability checks find it (caps_get,
+   * common/jinja/caps.cpp: the same probe chats and context). llama.cpp
+   * watches which values the template reads; webgllm sees what the render
+   * writes, the closest @huggingface/jinja allows: a value counts as read
+   * where it shows up in the output.
+   */
+  const probe = (messages: Array<Record<string, unknown>>, extra: Record<string, unknown> = {}, tools?: Array<unknown>) => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        return template.render(toJson({ messages, tools: tools ?? [], bos_token: "", eos_token: "", add_generation_prompt: true, ...extra }) as Record<string, unknown>)
+      } catch {
+        // Like llama.cpp: once more with an empty reasoning_content on the assistant turns that lack one.
+        if (attempt > 0 || !messages.some((m) => m.role === "assistant" && !("reasoning_content" in m))) return undefined
+        messages = messages.map((m) => (m.role === "assistant" && !("reasoning_content" in m) ? { ...m, reasoning_content: "" } : m))
+      }
+    }
+    return undefined
+  }
+  let capabilities: {
+    systemRole: boolean
+    stringContent: boolean
+    typedContent: boolean
+    objectArguments: boolean
+    parallelToolCalls: boolean
+  } | undefined
+  const caps = () => {
+    if (capabilities) return capabilities
+    const MARK = "WEBGLLM_PROBE_MARKER"
+    // Content: parts count as read where their text is written and not the parts themselves (a template's `| tojson`).
+    const asString = probe([{ role: "user", content: MARK }])
+    const asParts = probe([{ role: "user", content: [{ type: "text", text: MARK }] }])
+    const typedContent = asParts !== undefined && asParts.includes(MARK) && !/["']type["']/.test(asParts)
+    const system = probe([{ role: "system", content: "System " + MARK }, { role: "user", content: "User message" }])
+    // Tool calls, in llama.cpp's probe chats: a past call with object arguments (read where the value is written),
+    // then two calls with arguments as the template takes them (parallel calls: the second call is written).
+    const tool = { type: "function", function: { name: "tool1", description: "Tool description", parameters: { type: "object", properties: { arg: { type: "string", description: "Arg description" } }, required: ["arg"] } } }
+    const callChat = (calls: Array<{ name: string; arguments: unknown }>) => [
+      { role: "user", content: "User message" },
+      { role: "assistant", content: "", tool_calls: calls.map((c, i) => ({ id: `call0000${i + 1}`, type: "function", function: c })) },
+      { role: "tool", content: "Tool response", tool_call_id: "call00001" },
+      { role: "assistant", content: "The tool response was 'tool response'" },
+      { role: "user", content: "User message" }
+    ]
+    const objectArguments = probe(callChat([{ name: "tool1", arguments: { arg: MARK } }]), {}, [tool])?.includes(MARK) ?? false
+    const args = objectArguments ? { arg: "value" } : '{"arg": "value"}'
+    const parallel = probe(callChat([{ name: "tool1", arguments: args }, { name: "webgllm_probe_second", arguments: args }]), {}, [tool])
+    capabilities = {
+      objectArguments,
+      parallelToolCalls: parallel?.includes("webgllm_probe_second") ?? false,
+      // A template that can't render the probe tells nothing: it keeps llama.cpp's default (true).
+      systemRole: system === undefined || system.includes(MARK),
+      stringContent: asString !== undefined && (asString.includes(MARK) || !typedContent),
+      typedContent
+    }
+    return capabilities
+  }
+
+  /*
+   * The reasoning effort levels the template renders apart, lowest to
+   * highest, and those it raises on (caps_get's reasoning effort checks,
+   * common/jinja/caps.cpp): a level that renders as an unknown level does
+   * isn't one; levels that render alike are one, under the highest name; a
+   * level that raises is rejected ("none" aside, which turns thinking off),
+   * unless the template renders no level at all.
+   */
+  let efforts: { levels: Array<string>; rejected: Array<string> } | undefined
+  const effortLevels = () => {
+    if (efforts) return efforts
+    const render = (effort: string) =>
+      probe([{ role: "user", content: "User message" }], { enable_thinking: true, reasoning_effort: effort, reasoning_strength: effort })
+    const unknown = render("REASONING_EFFORT_UNKNOWN")
+    const levels: Array<string> = []
+    const renders: Array<string> = []
+    const rejected: Array<string> = []
+    for (const level of ["none", "minimal", "low", "medium", "high", "xhigh", "max"]) {
+      const rendered = render(level)
+      if (rendered === undefined) {
+        if (level !== "none") rejected.push(level)
+        continue
+      }
+      if (rendered === unknown) continue
+      const at = renders.indexOf(rendered)
+      if (at >= 0) levels[at] = level
+      else {
+        renders.push(rendered)
+        levels.push(level)
+      }
+    }
+    efforts = { levels, rejected: levels.length ? rejected : [] }
+    return efforts
+  }
+
+  /*
+   * The messages as llama.cpp hands them to the template
+   * (common_chat_templates_apply_jinja, common/chat.cpp): content as the
+   * template takes it (messages_inp_normalizer: parts joined with "\n" for a
+   * template that takes only strings, a string as one text part for one
+   * that takes only parts, as given for one that takes both), and a
+   * template without a system role gets the first message, if it's a system
+   * one, merged into the next with "\n", or dropped when it's the only one.
+   * Past calls' arguments are as the template reads them, and the LFM2
+   * handler's templates get the thinking as `thinking` too.
+   */
+  const prepare = (messages: Array<ChatMessage>): Array<ChatMessage> => {
+    const { stringContent, typedContent, objectArguments } = caps()
+    let out = messages.map((m): ChatMessage => {
+      if (typedContent && !stringContent && typeof m.content === "string") return { ...m, content: [{ type: "text", text: m.content }] }
+      // (Images stay parts: the template writes their placeholders.)
+      if (stringContent && !typedContent && Array.isArray(m.content) && m.content.every((part) => part.type === "text")) {
+        return { ...m, content: m.content.map((part) => (part as { text: string }).text).join("\n") }
+      }
+      return m
+    }).map((m): ChatMessage => {
+      // The LFM2/LFM2.5 handler copies the thinking to `thinking`, which LFM2.5's templates read (common/parsers/lfm2.cpp).
+      if (handler === "lfm2" && typeof m.reasoning_content === "string" && m.reasoning_content) m = { ...m, thinking: m.reasoning_content }
+      if (!m.tool_calls?.length) return m
+      // Arguments as the template reads them (func_args_not_string): parsed where it reads objects, else the JSON text.
+      return {
+        ...m,
+        tool_calls: m.tool_calls.map((call) => {
+          const args = call.function.arguments
+          if (!objectArguments) return typeof args === "string" ? call : { ...call, function: { ...call.function, arguments: JSON.stringify(args) } }
+          if (typeof args !== "string") return call
+          try {
+            return { ...call, function: { ...call.function, arguments: JSON.parse(args) as unknown } }
+          } catch (error) {
+            throw new TypeError(`Failed to parse tool call arguments as JSON: ${(error as Error).message}`)
+          }
+        })
+      }
+    })
+    if (!caps().systemRole && out[0]?.role === "system") {
+      const [first, second, ...rest] = out
+      if (!second) out = []
+      else {
+        if (typeof first.content !== "string" || typeof second.content !== "string") {
+          throw new TypeError("A system message merged into the next message must be text, as must that message.")
+        }
+        out = [{ ...second, content: first.content + "\n" + second.content }, ...rest]
+      }
+    }
+    return out
+  }
+
+  // The model's bos and eos tokens as the template sees them: llama.cpp
+  // passes the vocabulary's, "" where it has none (Qwen3.5 has no bos).
+  const bosToken = specialTokens.bos === null ? "" : (named.bos_token ?? "")
+  const eosToken = named.eos_token ?? ""
+
+  /*
+   * The template's variables as llama.cpp master sets them
+   * (common_chat_template_direct_apply_impl, common/chat.cpp): the messages,
+   * bos/eos, `enable_thinking` always (its default whether the template
+   * supports thinking), `tools` only when there are some, `datetime` and
+   * `date_string`, then the request's chat_template_kwargs over all of
+   * them, and `add_generation_prompt` only when true. A boolean
+   * `preserve_reasoning` also sets the names templates read it by, and a
+   * `reasoning_effort` also `reasoning_strength` (common/jinja/caps.cpp),
+   * under the kwargs. bos/eos come from the model, not the kwargs.
+   */
   const renderChat = (
     messages: Array<ChatMessage>,
     options: ChatTemplateOptions
@@ -377,52 +603,47 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
       enableThinking,
       addGenerationPrompt,
       preserveThinking,
-      ...extra
+      reasoningEffort,
+      ...variables
     } = options
-    // Plain JSON, as transformers' templates get from Python: no undefined
-    // values (absent keys instead), no class instances.
-    const context = toJson({
-      ...named,
-      ...extra,
-      messages,
-      add_generation_prompt: addGenerationPrompt ?? false,
-      ...(enableThinking !== undefined && { enable_thinking: enableThinking }),
-      ...(preserveThinking !== undefined && {
-        preserve_thinking: preserveThinking
-      })
-    }) as Record<string, unknown>
-    // transformers passes `tools=None` when there are none.
-    context.tools = tools && tools.length > 0 ? toJson(tools) : null
+    if (typeof reasoningEffort === "string") {
+      const { levels, rejected } = effortLevels()
+      if (reasoningEffort === "none" || reasoningEffort === "off") {
+        if (levels.includes(reasoningEffort)) variables.reasoning_effort = reasoningEffort
+        else delete variables.reasoning_effort
+      } else if (reasoningEffort) {
+        if (rejected.includes(reasoningEffort)) {
+          throw new TypeError(`reasoning_effort "${reasoningEffort}" is not supported by the chat template, supported levels: ${levels.join(", ")}`)
+        }
+        variables.reasoning_effort = reasoningEffort
+      }
+    }
+    const inp: Record<string, unknown> = {
+      messages: prepare(messages),
+      bos_token: bosToken,
+      eos_token: eosToken,
+      enable_thinking: enableThinking ?? supportsThinking,
+      ...(tools && tools.length > 0 && { tools }),
+      ...dateVariables(new Date()),
+      ...(preserveThinking !== undefined && { preserve_thinking: preserveThinking }),
+      ...variables
+    }
+    if (addGenerationPrompt) inp.add_generation_prompt = true
+    const aliases: Record<string, unknown> = {}
+    if (typeof inp.preserve_reasoning === "boolean") {
+      const keep = inp.preserve_reasoning
+      Object.assign(aliases, { preserve_thinking: keep, clear_thinking: !keep, truncate_history_thinking: !keep, drop_thinking: !keep })
+    }
+    if (typeof inp.reasoning_effort === "string" && inp.reasoning_effort) {
+      Object.assign(aliases, { reasoning_effort: inp.reasoning_effort, reasoning_strength: inp.reasoning_effort })
+    }
+    // Plain JSON, as the templates get it: no undefined values, no class instances.
+    const context = toJson({ ...aliases, ...inp, bos_token: bosToken, eos_token: eosToken }) as Record<string, unknown>
     return template.render(context)
   }
 
-  // A past turn with two calls, rendered once: whether the template writes
-  // the first (tool_calls at all) and the second (parallel calls), as
-  // llama.cpp's capability checks find them.
-  let written: { first: boolean; second: boolean } | undefined
-  const probeToolCalls = () => {
-    if (!written) {
-      const call = (id: string, name: string) => ({ id, type: "function" as const, function: { name, arguments: { arg: "value" } } })
-      const probe: Array<ChatMessage> = [
-        { role: "user", content: "x" },
-        { role: "assistant", content: "", tool_calls: [call("c1", "webgllm_probe_first"), call("c2", "webgllm_probe_second")] },
-        { role: "tool", content: "y", tool_call_id: "c1" },
-        { role: "tool", content: "z", tool_call_id: "c2" }
-      ]
-      try {
-        const text = renderChat(probe, {})
-        written = { first: text.includes("webgllm_probe_first"), second: text.includes("webgllm_probe_second") }
-      } catch {
-        // A template that can't render the probe: llama.cpp takes it as no tool calls, nor parallel ones.
-        written = { first: false, second: false }
-      }
-    }
-    return written
-  }
-
   return {
-    writesToolCalls: () => probeToolCalls().first,
-    writesParallelToolCalls: () => probeToolCalls().second,
+    writesParallelToolCalls: () => caps().parallelToolCalls,
     encode,
     decode,
     createStreamDecoder,
@@ -445,6 +666,37 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
       special_token_ids: [...specialIds]
     }
   }
+}
+
+/**
+ * The handler llama.cpp master picks for a template, from its source
+ * (common_chat_template_detect_params_init, common/chat.cpp), of those that
+ * decide how webgllm's templates are written: LFM2's (`<|tool_list_start|>`
+ * and `<|tool_list_end|>`, common/parsers/lfm2.cpp), LFM2.5's (the same
+ * handler: "List of tools: " without the list tokens), Qwen3-Coder's (XML
+ * calls: LFM3, Qwen3.5; common/parsers/qwen3-coder.cpp), else the generic
+ * one (the autoparser). The handlers llama.cpp checks before these match
+ * templates webgllm doesn't run.
+ */
+export type TemplateHandler = "lfm2" | "qwen3-coder" | "auto"
+
+export function templateHandlerOf(source: string): TemplateHandler {
+  if (source.includes("<|tool_list_start|>") && source.includes("<|tool_list_end|>")) return "lfm2"
+  if (source.includes("List of tools: ") && !source.includes("<|tool_list_start|>")) return "lfm2"
+  if (
+    source.includes("<tool_call>") && source.includes("<function=") && source.includes("<parameter=") &&
+    !source.includes("'<tool_call><function=' ~ tool_call.name ~ '>'")
+  ) return "qwen3-coder"
+  return "auto"
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/** llama.cpp's `datetime` ("%b %d %Y") and `date_string` ("%d %b %Y"), in local time (common_chat_extra_context). */
+export function dateVariables(now: Date): { datetime: string; date_string: string } {
+  const day = String(now.getDate()).padStart(2, "0")
+  const month = MONTHS[now.getMonth()]
+  return { datetime: `${month} ${day} ${now.getFullYear()}`, date_string: `${day} ${month} ${now.getFullYear()}` }
 }
 
 /** A special token's text from tokenizer_config.json (a string or an AddedToken). */

@@ -67,7 +67,9 @@ test("a completion loads its model, then answers with thinking split out", async
   assert.equal(mine.length, 1)
   assert.equal(progress.length, 1)
   const generate = workers.of(QWEN)!.generations()[0]!
-  assert.equal(generate.thinking, true)
+  // The effort goes to the template; thinking stays the template's default, as llama.cpp leaves it.
+  assert.equal(generate.reasoningEffort, "high")
+  assert.equal("thinking" in generate, false)
   // Loaded already: no progress for the next call.
   await client.chat.completions.create({ model: QWEN, messages: hi }, { onProgress: (p) => mine.push(p) })
   assert.equal(mine.length, 1)
