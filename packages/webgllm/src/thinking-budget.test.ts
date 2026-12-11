@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { describe, test } from "node:test"
-import { BUDGET_WRAP_UP, budgetWrapUp, createThinkingBudget, templateClosing } from "./thinking-budget.js"
+import { createThinkingBudget, templateClosing } from "./thinking-budget.js"
 
 // Synthetic ids for LFM3's single-token thinking delimiters and generated text.
 const markers = { think: 64400, thinkEnd: 64401 }
@@ -240,10 +240,9 @@ describe("templateClosing", () => {
   })
 })
 
-describe("wrapping up before the close", () => {
+describe("closing at the budget", () => {
   const markers = { think: 31, thinkEnd: 32 }
   const closing = [5, 32, 6]
-  const wrapUp = [7, 8]
   const drain = (b: ReturnType<typeof createThinkingBudget> & object) => {
     const forced: number[] = []
     for (let token = b.forcedToken; token !== null; token = b.forcedToken) {
@@ -253,51 +252,17 @@ describe("wrapping up before the close", () => {
     return forced
   }
 
-  test("after some thinking, the wrap-up goes into the thinking before the close", () => {
-    const b = createThinkingBudget(2, markers, true, closing, wrapUp)!
+  test("after some thinking, the budget writes the template's close and nothing before it, as llama.cpp does", () => {
+    const b = createThinkingBudget(2, markers, true, closing)!
     b.observe(10)
     b.observe(11)
-    assert.deepEqual(drain(b), [7, 8, 5, 32, 6])
-    assert.equal(b.stats.thinkingTokens, 2, "the wrap-up isn't counted as thinking")
+    assert.deepEqual(drain(b), closing)
+    assert.equal(b.stats.thinkingTokens, 2, "the close isn't counted as thinking")
     assert.ok(b.closedControlMask(64))
   })
 
-  test("the wrap-up is left out where the output limit wouldn't hold it, the close and as long an answer", () => {
-    // 2 thinking tokens written; the wrapped close is 5 tokens, the wrap-up 2: it needs 7 left.
-    const tight = createThinkingBudget(2, markers, true, closing, wrapUp)!
-    tight.setOutputLimit(8)
-    tight.observe(10)
-    tight.observe(11)
-    assert.deepEqual(drain(tight), closing, "6 left: the close alone")
-    const roomy = createThinkingBudget(2, markers, true, closing, wrapUp)!
-    roomy.setOutputLimit(9)
-    roomy.observe(10)
-    roomy.observe(11)
-    assert.deepEqual(drain(roomy), [7, 8, 5, 32, 6], "7 left: the wrap-up fits")
-  })
-
-  test("a zero budget closes with no wrap-up: there's nothing to wrap up", () => {
-    const b = createThinkingBudget(0, markers, true, closing, wrapUp)!
+  test("a zero budget writes the close alone", () => {
+    const b = createThinkingBudget(0, markers, true, closing)!
     assert.deepEqual(drain(b), closing)
   })
-
-  test("a wrap-up holding a marker is refused", () => {
-    assert.throws(() => createThinkingBudget(1, markers, true, closing, [7, 32]), /wrap-up/)
-    assert.throws(() => createThinkingBudget(1, markers, true, closing, [31]), /wrap-up/)
-  })
-})
-
-test("budgetWrapUp encodes the wrap-up once per tokenizer", () => {
-  let calls = 0
-  const tokenizer = { encode: (text: string) => { calls++; return [text.length] } }
-  assert.deepEqual(budgetWrapUp(tokenizer), [BUDGET_WRAP_UP.length])
-  budgetWrapUp(tokenizer)
-  assert.equal(calls, 1)
-})
-
-test("the wrap-up says to act, a tool call included, not to answer: told to answer now, LFM3 asked instead of calling the tool it had settled on", () => {
-  assert.match(BUDGET_WRAP_UP, /^\n\nI'm out of thinking time/)
-  assert.match(BUDGET_WRAP_UP, /act now/)
-  assert.match(BUDGET_WRAP_UP, /tool call/)
-  assert.doesNotMatch(BUDGET_WRAP_UP, /answer now/)
 })

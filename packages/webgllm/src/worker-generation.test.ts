@@ -27,7 +27,7 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
   import { adaptivePrefixFor } from './checkpoint-policy.js';
   import { modelMeta } from './model-meta.js';
   import { anchorFor, readPrompt, systemPrefixFor, templateFramingFor } from './prompt.js';
-  import { budgetWrapUp, createThinkingBudget, templateClosing, zeroBudgetClose } from './thinking-budget.js';
+  import { createThinkingBudget, templateClosing, zeroBudgetClose } from './thinking-budget.js';
   import { outputTokenLimit } from './generation-limits.js';
   import { StructuredGeneration, maskLogits } from './structured-generation.js';
   import { withPromptCachePolicy } from './prompt-cache-policy.js';
@@ -364,15 +364,15 @@ test("required with a thinking budget: a close written as text ends the budgeted
 test("required with a thinking budget: a drafted token that spends the budget is followed by the budget's close, as without drafts", async () => {
   // The prompt holds "a b c d </thi nk> Hello", so a thought of "a b c d" drafts "</thi nk> Hello …"; the budget runs out at "</thi".
   const prompt = [2, 20, id("a"), id("b"), id("c"), id("d"), id("</thi"), id("nk>"), id("Hello"), 2, 20, THINK]
-  // The budget's close (the wrap-up, then </think>) takes positions 5 to 8; the call comes after it.
-  const ranked = [[id("a")], [id("b")], [id("c")], [id("d")], [id("</thi")], [id("nk>")], [id("Hello")], [id("Hello")], [id("Hello")], ...CALL.map((t) => [t])]
+  // The budget's close (</think>) takes position 5; the call comes after it.
+  const ranked = [[id("a")], [id("b")], [id("c")], [id("d")], [id("</thi")], [id("nk>")], ...CALL.map((t) => [t])]
   const texts: Array<string> = []
   for (const speculative of [false, true]) {
     const s = scripted([], { ranked, drafting: true, prompt })
     await s.generate(request({ tools: [weather], toolChoice: "required", thinking: true, thinkingBudgetTokens: 5, speculative }))
     texts.push(text(s.messages))
   }
-  assert.equal(texts[0], "<think>abcd</thi hm\n\n</think>" + callText)
+  assert.equal(texts[0], "<think>abcd</thi</think>" + callText)
   assert.equal(texts[1], texts[0], "the same reply with drafts")
 })
 
@@ -391,16 +391,13 @@ test("a structured answer starts where a close written as text ends the thought,
     }
 })
 
-// A zero budget's wrap-up in this tokenizer: " hm\n\n", after an id with no text.
-const WRAP_UP = [2, id(" hm"), id("\n\n")]
-
-test("a zero budget's wrap-up goes in the prompt: the reply shows only the empty thought's close", async () => {
+test("a zero budget closes the empty thought at the reply's first token, with nothing written in it", async () => {
   for (const speculative of [false, true]) {
     const s = scripted([id("Hello"), id(" world")], { prompt: [2, 20, THINK] })
     await s.generate(request({ thinking: true, thinkingBudgetTokens: 0, speculative }))
     assert.equal(text(s.messages), "<think></think>Hello world", `speculative: ${speculative}`)
     assert.deepEqual(splitThinking(text(s.messages)), { thinking: "", answer: "Hello world" })
-    assert.deepEqual(s.model.cached.slice(0, 7), [2, 20, THINK, ...WRAP_UP, THINK_END], "the wrap-up is read as prompt, the close is the reply's")
+    assert.deepEqual(s.model.cached.slice(0, 4), [2, 20, THINK, THINK_END], "the prompt as the template wrote it, then the close")
     const stats = done(s.messages).stats
     assert.equal(stats.thinkingTokens, 0)
     assert.equal(stats.thinkingBudgetExhausted, true)
@@ -427,32 +424,12 @@ test("a zero budget with a structured answer: the answer starts right after the 
   assert.deepEqual(j.accepted, [...json, EOS])
 })
 
-test("a zero budget near the end of the context still answers: the wrap-up goes only where an answer still fits", async () => {
-  // Four tokens left after the prompt: the close and an answer, as without the wrap-up (four tokens itself here).
+test("a zero budget near the end of the context still answers", async () => {
   const s = scripted([id("Hello")], { prompt: [2, 20, THINK], contextLength: 7 })
   await s.generate(request({ thinking: true, thinkingBudgetTokens: 0 }))
   assert.equal(splitThinking(text(s.messages)).answer, "Hello")
   assert.equal(done(s.messages).finishReason, "stop")
-  assert.deepEqual(s.model.cached.slice(0, 4), [2, 20, THINK, THINK_END], "no wrap-up")
-})
-
-test("a zero budget's wrap-up never takes from a requested output limit the context holds", async () => {
-  // 11 tokens left after the prompt: the wrap-up (3) would leave 8, short of the 9 asked for (the close, 7 words, the end).
-  const answer = [id("Hello"), id(" world"), id("."), id(" more"), id("a"), id("b"), id("c")]
-  const s = scripted(answer, { prompt: [2, 20, THINK], contextLength: 14 })
-  await s.generate(request({ thinking: true, thinkingBudgetTokens: 0, maxTokens: 9 }))
-  assert.equal(splitThinking(text(s.messages)).answer, "Hello world. moreabc")
-  assert.equal(done(s.messages).finishReason, "stop")
-  assert.deepEqual(s.model.cached.slice(0, 4), [2, 20, THINK, THINK_END], "no wrap-up")
-  // With room for both, the wrap-up goes in.
-  const roomy = scripted(answer, { prompt: [2, 20, THINK], contextLength: 15 })
-  await roomy.generate(request({ thinking: true, thinkingBudgetTokens: 0, maxTokens: 9 }))
-  assert.equal(done(roomy.messages).finishReason, "stop")
-  assert.deepEqual(roomy.model.cached.slice(0, 7), [2, 20, THINK, ...WRAP_UP, THINK_END])
-  // Nothing asked for, and the wrap-up would fill the context: the empty reply the request gets without it.
-  const none = scripted([], { prompt: [2, 20, THINK], contextLength: 6 })
-  await none.generate(request({ thinking: true, thinkingBudgetTokens: 0, maxTokens: 0 }))
-  assert.equal(done(none.messages).finishReason, "length")
+  assert.deepEqual(s.model.cached.slice(0, 4), [2, 20, THINK, THINK_END])
 })
 
 test("a zero budget's reply that spells <think> in ordinary tokens is answer text, not a thought", async () => {

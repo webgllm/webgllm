@@ -7,13 +7,6 @@ export class ThinkingBudget {
   private closingMask: Uint32Array | undefined
   /** How much of the close has been written once the budget ran out (-1: not closing). */
   private step = -1
-  /** The close being written: the wrap-up and `closing`, or `closing` alone after no thinking. */
-  private active: readonly number[]
-  private readonly wrappedClosing: readonly number[]
-  private readonly wrapUpLength: number
-  /** Tokens the reply has written, forced ones included, against `outputLimit`. */
-  private written = 0
-  private outputLimit = Infinity
 
   constructor(
     readonly limit: number,
@@ -27,41 +20,16 @@ export class ThinkingBudget {
      * the marker leaves Qwen3.5 mid-sentence and it carries on reasoning in
      * its answer.
      */
-    private readonly closing: readonly number[] = [thinkEnd],
-    /**
-     * Written into the thinking before `closing` (`budgetWrapUp`): cut off
-     * mid-thought, LFM2.5 Thinking carries on reasoning in its answer even
-     * after the template's close. Left out when no thinking was written.
-     */
-    wrapUp: readonly number[] = []
+    private readonly closing: readonly number[] = [thinkEnd]
   ) {
     this.inThinking = startsInThinking
     this.exhausted = startsInThinking && limit === 0
-    this.wrappedClosing = [...wrapUp, ...closing]
-    this.wrapUpLength = wrapUp.length
-    this.active = closing
-  }
-
-  /** The reply's output limit in tokens, thinking and close included (the wrap-up is written only where it fits). */
-  setOutputLimit(limit: number) {
-    this.outputLimit = limit
-  }
-
-  /**
-   * The close a budget running out now would write. The wrap-up only after
-   * some thinking, and only where the output limit still holds it, the
-   * close, and an answer at least as long as the wrap-up: else the close
-   * alone, so the answer isn't spent on the wrap-up.
-   */
-  private get nextClose() {
-    if (this.tokens === 0) return this.closing
-    return this.outputLimit - this.written >= this.wrappedClosing.length + this.wrapUpLength ? this.wrappedClosing : this.closing
   }
 
   /** Consult before sampling or accepting a speculative token. */
   get forcedToken(): number | null {
-    if (this.step >= 0) return this.step < this.active.length ? this.active[this.step] : null
-    return this.inThinking && this.tokens >= this.limit ? this.nextClose[0] : null
+    if (this.step >= 0) return this.step < this.closing.length ? this.closing[this.step] : null
+    return this.inThinking && this.tokens >= this.limit ? this.closing[0] : null
   }
 
   /**
@@ -73,10 +41,7 @@ export class ThinkingBudget {
   observe(token: number, closedAsText = false) {
     const forced = this.forcedToken
     const closingStep = forced !== null && token === forced
-    if (closingStep) {
-      if (this.step < 0) this.active = this.nextClose
-      this.step = Math.max(this.step, 0) + 1
-    }
+    if (closingStep) this.step = Math.max(this.step, 0) + 1
     if (token === this.think) {
       this.inThinking = true
       this.step = -1
@@ -87,7 +52,6 @@ export class ThinkingBudget {
     // The close's own text isn't thinking.
     else if (this.inThinking && !closingStep) this.tokens++
     if (this.inThinking && this.tokens >= this.limit) this.exhausted = true
-    this.written++
   }
 
   /**
@@ -119,8 +83,7 @@ export function createThinkingBudget(
   limit: number | undefined,
   markers: { think: number | null; thinkEnd: number | null },
   startsInThinking: boolean,
-  closing?: readonly number[],
-  wrapUp?: readonly number[]
+  closing?: readonly number[]
 ): ThinkingBudget | null {
   if (limit === undefined) return null
   if (!Number.isSafeInteger(limit) || limit < 0) {
@@ -137,10 +100,7 @@ export function createThinkingBudget(
   if (closing && (closing.filter((id) => id === thinkEnd).length !== 1 || closing.includes(think))) {
     throw new Error("A thinking budget's closing must hold the </think> marker exactly once, and no <think>.")
   }
-  if (wrapUp && (wrapUp.includes(think) || wrapUp.includes(thinkEnd))) {
-    throw new Error("A thinking budget's wrap-up can't hold a <think> or </think> marker.")
-  }
-  return new ThinkingBudget(limit, think, thinkEnd, startsInThinking, closing, wrapUp)
+  return new ThinkingBudget(limit, think, thinkEnd, startsInThinking, closing)
 }
 
 type ClosingTokenizer = {
@@ -179,22 +139,4 @@ export function templateClosing(tokenizer: ClosingTokenizer): readonly number[] 
   }
   closings.set(tokenizer, closing)
   return closing
-}
-
-/**
- * What a budget writes into the thinking before closing it, so the model
- * knows to act on what it has rather than go on reasoning (Qwen's guidance
- * for thinking budgets does the same). It says to act, not to answer: told
- * to "answer now", LFM3 often turned a tool call it had settled on into a
- * question to the user.
- */
-export const BUDGET_WRAP_UP = "\n\nI'm out of thinking time, so I'll act now on my best reading of the request: a tool call if one is needed, otherwise a reply."
-
-const wrapUps = new WeakMap<object, readonly number[]>()
-
-/** `BUDGET_WRAP_UP`'s tokens. */
-export function budgetWrapUp(tokenizer: Pick<ClosingTokenizer, "encode">): readonly number[] {
-  let ids = wrapUps.get(tokenizer)
-  if (!ids) wrapUps.set(tokenizer, ids = tokenizer.encode(BUDGET_WRAP_UP, { addSpecialTokens: false }))
-  return ids
 }
