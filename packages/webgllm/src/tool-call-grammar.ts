@@ -852,7 +852,7 @@ export class ToolCallGrammar {
     // qwen3-coder handler has it (thinking_end_tags "</think>", "<tool_call>"; its grammar watches for the marker
     // from the first token). LFM2's thinking ends at `</think>` alone (common/parsers/lfm2.cpp).
     // (Its tags are special tokens alone there, matched by id as llama.cpp's p.token matches them; LFM2's are text.)
-    this.thinking = createThinkingTracker({ startsInThinking: o.startsInThinking, ...(o.format !== "lfm2" && { callOpens: "<tool_call>", tags: "token" as const }) })
+    this.thinking = createThinkingTracker({ startsInThinking: o.startsInThinking, format: o.format })
     this.tools = o.tools.map(toolSchema)
     const reasoning = o.required && o.thinks ? [o.think, o.thinkEnd].filter((t): t is number => t !== null) : []
     this.opaque = o.format === "lfm2" ? [] : [o.start, o.end, ...reasoning]

@@ -30,7 +30,7 @@ import { download, incumbentGpuTuning, previousGpuTuning, readGpuNotes, saveMani
 import { loadTokenizer } from "./tokenizer.js"
 import { ggufVocabIds } from "./end-of-generation.js"
 import type { Tokenizer } from "./tokenizer.js"
-import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, placeTokens, THINK_OPEN, thoughtTokens } from "./reply.js"
+import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, placeTokens, textOf, THINK_OPEN, thoughtTokens } from "./reply.js"
 import { createReplyReader, readsToolCalls } from "./chat-completions.js"
 import { withSpaceBeforeCalls } from "./tool-calls.js"
 import { callVocab, ToolCallGrammar } from "./tool-call-grammar.js"
@@ -1273,7 +1273,6 @@ async function generate(request: GenerateRequest) {
   // (A raw prompt has no chat template's generation prompt.)
   const noBytes = new Uint8Array(0)
   const utf8 = new TextEncoder()
-  const utf8Length = (text: string) => utf8.encode(text).length
   const thinkingBudget = createThinkingBudget(
     thinkingBudgetTokens,
     tokenizer.specialTokens,
@@ -1707,14 +1706,15 @@ async function generate(request: GenerateRequest) {
     if (endless?.from !== mask) endless = { from: mask, mask: mask.map((word, i) => word & noEnd![i]) }
     return endless.mask
   }
-  // The thinking as the reply reader reads it (where a budget doesn't count its tokens, the count too).
+  // The thinking as the reply reader reads it, a splitter of the reply's format reading the reply's text: what the
+  // budget opens, counts and ends with, what the masks below refuse by, and what a structured answer starts after.
   // (In the XML format a call's opening marker ends a thought too: see tool-call-grammar.ts.)
   const format = modelMeta(request.model).toolFormat ?? "lfm3"
   const callOpens = format !== "lfm2" ? "<tool_call>" : undefined
   // (The XML format's tags are special tokens alone, as llama.cpp's qwen3-coder parser matches them; LFM2's are text.)
-  const thought = createThinkingTracker({ startsInThinking, ...(callOpens && { callOpens, tags: "token" as const }) })
+  const thought = createThinkingTracker({ startsInThinking, format })
   // The rest of a `</think>` the reply has begun in text, as ordinary tokens: what LFM2's budget forces when it runs
-  // out there (see ThinkingBudget.observeText), so the tag is whole and nothing lands in the middle of it.
+  // out there (see ThinkingBudget.observe), so the tag is whole and nothing lands in the middle of it.
   const completeClose = (held: number) => tokenizer.encode("</think>".slice(held), { addSpecialTokens: false })
   // In a structured answer's reasoning: the tokens that would close it and go on with answer text the schema
   // would never see. LFM2's: a close written as text with text after it (see closesWithText); its tags are text
@@ -1964,7 +1964,9 @@ async function generate(request: GenerateRequest) {
     // tokens), the answer starts (its schema, a budget's end), as the tool
     // call grammar has it.
     const thinkingBefore = thought.thinking
-    if (!isEnd(t)) thought.observe(text, tokenizer.tokenBytes(t), special)
+    // (A token's own bytes say where its text is: a control token's, none; see placeTokens.)
+    const bytes = special ? utf8.encode(special) : isEnd(t) || tokenizer.isSpecial(t) ? noBytes : tokenizer.tokenBytes(t)
+    if (!isEnd(t)) thought.observe(text, bytes, special)
     const closedAsText = thinkingBefore && !thought.thinking
     structured?.observe(t, closedAsText)
     grammar?.observe(t, text)
@@ -1980,16 +1982,15 @@ async function generate(request: GenerateRequest) {
     // (A token that decoded to nothing yet holds a character's first bytes: it's placed with the token that completes it.)
     const place = { from: written, to: written, forced: thinkingBudget?.forcedToken === t }
     replyTokens.push(place)
-    undecoded.push({ place, ...(special ? { bytes: utf8Length(special), text: special } : { bytes: tokenizer.isSpecial(t) ? 0 : tokenizer.tokenBytes(t).length }) })
+    const own = special ?? textOf(bytes)
+    undecoded.push({ place, bytes: bytes.length, ...(own !== undefined && { text: own }) })
     if (text) placeTokens(text, written, undecoded.splice(0))
     if (onGpu) for (const [token, state] of seen.push([t], true)) engine.setSeenState(token, state)
     else sampler.see([t], true)
     policy.drawn(t)
     history.push(t)
-    // (A budget counts the thinking's tokens; else the tracker does.) Where the tags are text (LFM2's), the budget
-    // follows the thought as the tracker reads it, opened and closed in any tokens (see observeText).
-    if (callOpens) thinkingBudget?.observe(t)
-    else thinkingBudget?.observeText(t, thought, completeClose)
+    // The budget opens, counts and ends with the thought as the reader reads it (see ThinkingBudget.observe).
+    thinkingBudget?.observe(t, thought, completeClose)
     refuseThinkOnceEnded()
     // A "required" call is written once the answer has a call's opening
     // marker and then its closing one. What's answer and what's thinking is

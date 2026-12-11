@@ -30,7 +30,7 @@ function indexOfBytes(bytes: Uint8Array, needle: Uint8Array) {
   return -1
 }
 
-/** Length of the longest end of `bytes` that could be the start of `needle`. */
+/** ASCII whitespace. */
 const blank = (b: number) => b === 0x20 || b === 0x0a || b === 0x09 || b === 0x0d
 /** By vocabulary: the tokens with a `>` (the only ones that can end a close) and their bytes, and the answers by `held`. */
 const closingRefused = new WeakMap<object, { candidates: Array<[number, Uint8Array]>; refused: Array<Array<number>> }>()
@@ -97,15 +97,6 @@ export function opensWithText(key: object, size: number, bytesOf: (id: number) =
   return (answers[held] = refused)
 }
 
-function partialBytes(bytes: Uint8Array, needle: Uint8Array) {
-  for (let n = Math.min(needle.length - 1, bytes.length); n > 0; n--) {
-    let match = true
-    for (let j = 0; j < n; j++) if (bytes[bytes.length - n + j] !== needle[j]) { match = false; break }
-    if (match) return n
-  }
-  return 0
-}
-
 /**
  * A piece of a reply. `tags`: where in `text` a special token's text starts
  * (the XML format's tags are those alone, see createThinkingSplitter).
@@ -126,113 +117,116 @@ export function tagsIn(text: string): Array<number> {
   return at
 }
 
+/** A token's bytes' own text where they're whole UTF-8 (undefined: bytes no decoder shows as they are). */
+const strict = new TextDecoder("utf-8", { fatal: true })
+export const textOf = (bytes: Uint8Array) => {
+  try {
+    return strict.decode(bytes)
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * Whether a reply is inside a thought, token by token, and how many of its
- * tokens are the thought's text, as the splitter below reads it. A `<think>`
- * opens a thought only as the reply's first text; anywhere else it's text,
- * the answer's or the thought's. A `</think>` closes one. With `tags:
- * "token"` (the XML format) the tags are special tokens alone, passed to
- * observe as `special`; else (LFM2) they're read from the text, as written
- * in any tokens, and a token is the thought's when any of its text is.
+ * tokens are the thought's, as the reply reader reads it: a splitter of the
+ * reply's format (createThinkingSplitter) takes in the reply's text, and
+ * the thought is where its tags put it (`onTag`, `pending`), so the two
+ * can't disagree. A token is the thought's when any of its text is (where
+ * its bytes are in the text: see placeTokens), or when it holds bytes no
+ * text has shown yet inside a thought (no tag's: a tag is ASCII, which
+ * UTF-8 never splits or hides). The template's opening `<think>`
+ * (`startsInThinking`) is read first, as the page's reader is given it.
  */
-export function createThinkingTracker(o: { startsInThinking: boolean; tags?: "token"; callOpens?: string }) {
-  let thinking = o.startsInThinking
-  let canThink = !o.startsInThinking
-  // The reply's text while a `<think>` still opens a thought.
-  let lead = ""
-  let counted = 0
-  // Inside a thought, by bytes (each token's own, wherever the stream decoder
-  // puts its text): the end that may be the start of a `</think>` written as
-  // text, and the tokens that lie wholly in it, not yet counted. (A token may
-  // be counted for its first bytes and still hold the start of the close,
-  // like LFM3's " </".) The close is ASCII, which UTF-8 never splits or
-  // hides, so it's found in the bytes where the reader finds it in the text.
-  let tail = new Uint8Array(0)
-  let heldTokens: Array<number> = []
-
-  /** Takes in a thought's bytes, one token's (or what's after a tag written as text, as part of its token). */
-  const thoughtBytes = (bytes: Uint8Array) => {
-    const all = new Uint8Array(tail.length + bytes.length)
-    all.set(tail)
-    all.set(bytes, tail.length)
-    const close = indexOfBytes(all, CLOSE_BYTES)
-    // Bytes before the close (or before what may begin one) are the thought's;
-    // each token with any of them is counted. Held tokens end the tail; this one ends `all`.
-    const known = close >= 0 ? close : all.length - partialBytes(all, CLOSE_BYTES)
-    const tokens = [...heldTokens, bytes.length]
-    let at = tail.length - heldTokens.reduce((sum, n) => sum + n, 0)
-    let i = 0
-    for (; i < tokens.length && at < known; i++) {
-      counted++
-      at += tokens[i]
+export function createThinkingTracker(o: { startsInThinking: boolean; format: ToolFormat }) {
+  // Where the thought's text starts (after its `<think>`; -1: none yet) and where it ended (its end tag's start; -1: not).
+  let thoughtFrom = -1
+  let thoughtTo = -1
+  const splitter = createThinkingSplitter({
+    format: o.format,
+    onTag: (from, to) => {
+      if (thoughtFrom < 0) thoughtFrom = to
+      else if (thoughtTo < 0) thoughtTo = from
     }
-    if (close >= 0) {
-      thinking = false
-      tail = new Uint8Array(0)
-      heldTokens = []
-      return
-    }
-    tail = all.slice(known)
-    heldTokens = tokens.slice(i)
+  })
+  /** The reply's text taken in so far (the template's opening included). */
+  let written = 0
+  if (o.startsInThinking) {
+    splitter.push(THINK_OPEN, [0])
+    written = THINK_OPEN.length
   }
+  /** Tokens whose bytes no text has shown yet, with their byte counts (see placeTokens), and those bytes' count. */
+  let unplaced: Array<{ place: { from: number; to: number }; bytes: number; text?: string }> = []
+  let unplacedBytes = 0
+  /** Tokens placed in the text whose part in the thought isn't known yet: before it opens, or at a tag it waits on. */
+  let undecided: Array<{ from: number; to: number }> = []
+  let counted = 0
+
+  /** Counts the placed tokens the thought holds, drops those it never will, keeps those it still may. */
+  const settle = () => {
+    const state = splitter.state
+    if (state === "start") return
+    // (Inside a thought, text at a tag it may end at waits; bytes no text has shown after it show it isn't one.)
+    const waiting = state === "thinking" && splitter.pending >= 0 && unplacedBytes === 0
+    const end = thoughtTo >= 0 ? thoughtTo : waiting ? splitter.pending : Infinity
+    let i = 0
+    for (; i < undecided.length; i++) {
+      const { from, to } = undecided[i]!
+      if (waiting && from >= end) break
+      if (thoughtFrom >= 0 && from < end && (to > thoughtFrom || (to === from && from >= thoughtFrom))) counted++
+    }
+    undecided = i === undecided.length ? [] : undecided.slice(i)
+  }
+  const closing = () => (splitter.state === "thinking" && splitter.pending >= 0 && unplacedBytes === 0 ? written - splitter.pending : 0)
 
   return {
     get thinking() {
-      return thinking
+      return splitter.state === "thinking"
     },
-    /** Inside a thought, how many bytes of a `</think>` written as text its end holds (0 outside one). */
+    /** Whether the reply is past its thought, or past where one could open: in the answer. */
+    get answering() {
+      return splitter.state === "answer"
+    },
+    /** Inside a thought, how many characters (ASCII: bytes) of a `</think>` written as text its end holds (0 outside one). */
     get closing() {
-      return thinking ? tail.length : 0
+      return closing()
     },
     /**
      * While the reply's text can still open a thought written as text (LFM2's tags, not the XML format's tokens):
-     * how many bytes of a `<think>` it holds (0 before any text); else null.
+     * how many characters (ASCII: bytes) of a `<think>` it holds (0 before any text); else null.
      */
     get opening() {
-      return o.tags !== "token" && canThink ? lead.length : null
+      return o.format === "lfm2" && splitter.state === "start" && unplacedBytes === 0 ? written : null
     },
     /** Inside a thought, its tokens wholly in the start of a `</think>` written as text, not yet counted (0 outside one). */
     get held() {
-      return thinking ? heldTokens.length : 0
+      return closing() > 0 ? undecided.length : 0
     },
     /** The thought's tokens so far (a reply that ends in a thought: all its text is). */
     get tokens() {
-      return counted + (thinking ? heldTokens.length : 0)
+      return counted + (splitter.state === "thinking" ? undecided.length + unplaced.length : 0)
     },
     /**
-     * Takes in a token of the reply: its text as the reply reader gets it,
-     * which says where a thought opens, and its own bytes, which say what of
-     * the thought is whose (the text's, without them).
+     * Takes in a token of the reply: its text as the reply reader gets it
+     * (`special`: a special token's own text, at its end; the XML format's
+     * tags are those alone), and its own bytes (none for a token with no
+     * text, like a control token), which say where in the text it is.
      */
     observe(text: string, bytes: Uint8Array = utf8.encode(text), special?: string) {
-      if (o.tags === "token") {
-        // The XML format: tags are special tokens alone, as llama.cpp master's qwen3-coder parser matches them
-        // (p.token): a `<think>` token as the reply's first opens a thought, a `</think>` or `<tool_call>` token
-        // ends it; the same characters in ordinary tokens are text.
-        if (canThink) {
-          if (!text) return
-          canThink = false
-          thinking = special === THINK_OPEN && text === THINK_OPEN
-          return
-        }
-        if (!thinking) return
-        if (special === THINK_CLOSE || (o.callOpens !== undefined && special === o.callOpens)) thinking = false
-        else counted++
-        return
+      const own = special ?? textOf(bytes)
+      const size = special !== undefined ? utf8.encode(special).length : bytes.length
+      unplaced.push({ place: { from: written, to: written }, bytes: size, ...(own !== undefined && { text: own }) })
+      unplacedBytes += size
+      // (Tokens of no bytes, no text after them: where the text is now.)
+      if (text || unplacedBytes === 0) {
+        if (text) placeTokens(text, written, unplaced)
+        for (const part of unplaced) undecided.push(part.place)
+        unplaced = []
+        unplacedBytes = 0
       }
-      if (canThink) {
-        lead += text
-        if (lead.startsWith(THINK_OPEN)) {
-          thinking = true
-          canThink = false
-          // (Text after the tag in the same token is the thought's.)
-          const rest = lead.slice(THINK_OPEN.length)
-          if (rest) thoughtBytes(utf8.encode(rest))
-        } else if (!THINK_OPEN.startsWith(lead)) canThink = false
-        return
-      }
-      if (!thinking) return
-      thoughtBytes(bytes)
+      splitter.push(text, special !== undefined ? [text.length - special.length] : [])
+      written += text.length
+      settle()
     }
   }
 }
@@ -387,7 +381,13 @@ function xmlSplitter(watch: SplitterWatch = {}) {
     return pieces
   }
 
-  return { push, flush, get pending() { return pending } }
+  return {
+    push,
+    flush,
+    get pending() { return pending },
+    /** Whether it's before the reply's first text decides (start), in a thought, or in the answer. */
+    get state() { return state }
+  }
 }
 
 /** LFM2's splitter: tags as text (see createThinkingSplitter). */
@@ -479,7 +479,13 @@ function textSplitter(watch: SplitterWatch = {}) {
     return answer(rest)
   }
 
-  return { push, flush, get pending() { return pending } }
+  return {
+    push,
+    flush,
+    get pending() { return pending },
+    /** Whether it's before the reply's first text decides (start), in a thought, or in the answer. */
+    get state() { return state }
+  }
 }
 
 /**
@@ -499,8 +505,8 @@ export function splitThinking(text: string, o: { format?: ToolFormat; tags?: Rea
  * `parts` are the tokens' places and byte counts, in order (tokens that decoded to nothing yet, a character's first
  * bytes, then the one that completed it). A token spans the characters any of its bytes are in; one of no bytes sits
  * where its place in the bytes is. Where the bytes don't add up to the text's (a decoder that changed them, as an
- * unfinished character's become "\uFFFD"), a token whose own text is known (`text`: a special token's) has that,
- * and each other with bytes spans the rest of the piece.
+ * unfinished character's become "\uFFFD"), the last tokens whose own text is known (`text`: a special token's, or
+ * whole UTF-8 bytes') and ends the piece have that, and each other with bytes spans the rest of the piece.
  */
 export function placeTokens(text: string, at: number, parts: ReadonlyArray<{ place: { from: number; to: number }; bytes: number; text?: string }>) {
   // Each character's first byte and its place in the text.
@@ -517,15 +523,18 @@ export function placeTokens(text: string, at: number, parts: ReadonlyArray<{ pla
   }
   chars.push(c)
   if (parts.reduce((n, p) => n + p.bytes, 0) !== b) {
-    // (A token whose own text is known, a special token's at the piece's end, has that text alone; the rest share
-    // what's before it.)
-    const last = parts[parts.length - 1]
-    const own = last?.text !== undefined && text.endsWith(last.text) ? last : undefined
-    const end = at + text.length - (own ? own.text!.length : 0)
-    for (const part of parts) {
-      if (part === own) Object.assign(part.place, { from: end, to: at + text.length })
-      else Object.assign(part.place, { from: at, to: part.bytes === 0 ? at : end })
+    // (The last tokens whose own text is known, and is what the piece ends with, have that text alone; the rest
+    // share what's before them.)
+    let end = at + text.length
+    let k = parts.length
+    while (k > 0) {
+      const own = parts[k - 1]!.text
+      if (own === undefined || !text.slice(0, end - at).endsWith(own)) break
+      Object.assign(parts[k - 1]!.place, { from: end - own.length, to: end })
+      end -= own.length
+      k--
     }
+    for (const part of parts.slice(0, k)) Object.assign(part.place, { from: at, to: part.bytes === 0 ? at : end })
     return
   }
   /** The character a byte is in (the text's end past it). */

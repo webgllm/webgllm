@@ -11,7 +11,7 @@ import { createRequire } from "node:module"
 import type { WorkerRequest, WorkerResponse } from "./protocol.js"
 import type { Constraint } from "./constraint/index.js"
 import { PrefixStore } from "./prefix-store.js"
-import { splitThinking } from "./reply.js"
+import { createThinkingSplitter, createThinkingTracker, splitThinking } from "./reply.js"
 import { loadTokenizer } from "./tokenizer.js"
 import { createReplyReader, planCompletion } from "./chat-completions.js"
 import { LFM3_BUDGET_MESSAGE } from "./model-meta.js"
@@ -32,7 +32,7 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
   import { adaptivePrefixFor } from './checkpoint-policy.js';
   import { modelMeta } from './model-meta.js';
   import { anchorFor, readPrompt, systemPrefixFor, templateFramingFor } from './prompt.js';
-  import { createThinkingBudget, generationPromptTokens } from './thinking-budget.js';
+  import { createThinkingBudget as createThinkingBudgetOf, generationPromptTokens } from './thinking-budget.js';
   import { outputTokenLimit } from './generation-limits.js';
   import { StructuredGeneration, maskLogits } from './structured-generation.js';
   import { tokenAllowed } from './constraint/index.js';
@@ -49,7 +49,7 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
   import { createSampler, draw, drawAt, grammarMixture, logprobsOf, verify, verifyAt } from './sampler.js';
   import { resolveSampling } from './model-sampling.js';
   import { DraftPolicy, draftTimes, lookupDraft } from './draft.js';
-  import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, placeTokens, THINK_OPEN, thoughtTokens } from './reply.js';
+  import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, placeTokens, textOf, THINK_OPEN, thoughtTokens } from './reply.js';
   import { createReplyReader, readsToolCalls } from './chat-completions.js';
   const MAX_CHUNKS = 64, TUNING = { draftMatch: 2, draftStart: 4, guessDrafts: 0 };
   const DRAFTS = 7, GUESS_MIN_HITS = 0.6, GUESS_WINDOW = 16;
@@ -65,6 +65,15 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
     const draftCosts = state.draftCosts ?? new WeakMap();
     const startLoad = async () => state.model, createConstraint = async () => state.constraint();
     const requestedContext = (request) => request.contextLength;
+    // (Each token the budget takes in, and its state after it: see budgetSteps.)
+    const createThinkingBudget = (...args) => {
+      const budget = createThinkingBudgetOf(...args);
+      if (budget) for (const name of ["observe"]) {
+        const of = budget[name].bind(budget);
+        budget[name] = (token, ...rest) => { of(token, ...rest); state.budgetSteps.push({ token, state: budget.state }) };
+      }
+      return budget;
+    };
     ${source.slice(start, end)}
     generate.forward = forwardTokens;
     generate.reset = resetChat;
@@ -246,9 +255,11 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
   const model = { model: "LiquidAI/LFM3-1.7B-GGUF", engine, tokenizer, cached: [] as number[], claimed: 0, prefixes: new PrefixStore(() => {}) }
   // Batches priced as cheap beside a token alone, so drafts are checked as soon as they're found.
   const draftCosts = new WeakMap([[engine, { single: 1000, batch: [null, ...Array(7).fill(1)], samples: 5 }]])
-  const state = { draftCosts, stopped, messages, model, constraint: options.constraint, processors: options.processors, claims, reclaimBytes: options.growBy === undefined ? undefined : 32 * 2 ** 20 }
+  // (The budget's state after each token it took in.)
+  const budgetSteps: Array<{ token: number; state: string }> = []
+  const state = { draftCosts, stopped, messages, model, constraint: options.constraint, processors: options.processors, claims, reclaimBytes: options.growBy === undefined ? undefined : 32 * 2 ** 20, budgetSteps }
   const generate = makeGenerate(state) as ((r: Request) => Promise<void>) & { forward: (r: Forward) => Promise<void>; reset: (r: Extract<WorkerRequest, { type: "reset" }>) => void }
-  return { generate, messages, masks, stepMasks, seen, penalties, reads, claims, model, refused, stopped }
+  return { generate, messages, masks, stepMasks, seen, penalties, reads, claims, model, refused, stopped, budgetSteps }
 }
 
 type Request = Extract<WorkerRequest, { type: "generate" }>
@@ -1135,11 +1146,15 @@ test("property: the refused <think> and the budget agree, on every sampling path
     // The reply's tokens through a budget of their own, fed the generation prompt as the worker feeds its own.
     const reply = s.model.cached.slice(prompt.length)
     const budget = new ThinkingBudget(thinking ? limit : 0, THINK, THINK_END, (t) => new TextEncoder().encode(TEXT[t] ?? ""))
-    budget.prefill(prompt.slice(prompt.lastIndexOf(2)))
+    const opening = prompt.slice(prompt.lastIndexOf(2))
+    budget.prefill(opening)
+    // (Read as the worker reads it: its tags are special tokens.)
+    const thought = createThinkingTracker({ startsInThinking: opening.lastIndexOf(THINK) > opening.lastIndexOf(THINK_END), format: "lfm3" })
     let ended = budget.ended
     for (const t of reply) {
       if (ended) assert.notEqual(t, THINK, `${label}: a <think> after the thought ended`)
-      budget.observe(t)
+      if (t !== EOS) thought.observe(TEXT[t] ?? "", new TextEncoder().encode(TEXT[t] ?? ""), t < 10 && TEXT[t] ? TEXT[t] : undefined)
+      budget.observe(t, thought, () => [])
       ended = budget.ended
     }
     // Refused on the GPU exactly when the thought ended (the CPU path refuses it in its own logits).
@@ -1693,6 +1708,115 @@ test("a long reply's work per token stays the same however long it gets: LFM2, L
         const long = await time(format, 50_000, stops, budget)
         assert.ok(long / short < 9, `${format.name} stops ${stops} budget ${budget}: ${short.toFixed(0)} ms for 12,500 tokens, ${long.toFixed(0)} ms for 50,000`)
       }
+})
+
+test("property: the budget is in a thought exactly while the page's reader is, and past it exactly when the reader is, at every token (LFM2 and LFM3 opening their own thought or given one, a prompt that closed it, Qwen3.5's prompt; tags as special tokens or text in any bytes, in place or out of it; characters split across tokens; control tokens; thinking off or a budget), on every sampling path, speculative or not", async () => {
+  const random = seededUniforms(41)
+  const formats = [
+    { name: "LFM2", model: LFM2_MODEL, reader: "lfm2" as const, prompt: [2, 20, 21] },
+    { name: "LFM2 given a thought", model: LFM2_MODEL, reader: "lfm2" as const, prompt: [2, 20, THINK] },
+    { name: "LFM2 after a closed thought", model: LFM2_MODEL, reader: "lfm2" as const, prompt: [2, 20, THINK, THINK_END] },
+    { name: "LFM3", model: "LiquidAI/LFM3-1.7B-GGUF", reader: "lfm3" as const, prompt: [2, 20, THINK] },
+    { name: "LFM3 opening its own thought", model: "LiquidAI/LFM3-1.7B-GGUF", reader: "lfm3" as const, prompt: [2, 20, 21] },
+    { name: "LFM3 after a closed thought", model: "LiquidAI/LFM3-1.7B-GGUF", reader: "lfm3" as const, prompt: [2, 20, THINK, THINK_END] },
+    { name: "Qwen3.5's prompt", model: "LiquidAI/LFM3-1.7B-GGUF", reader: "lfm3" as const, prompt: [2, 20, THINK, id("\n\n")] }
+  ]
+  const texts = ["a", " b", "\n", " ", "<", "</", "<think>", "</think>", "<tool_call>", "é", "😊"]
+  const utf8 = new TextEncoder()
+  const FREE = 10 + words.length
+  let skipped = 0
+  for (let run = 0; run < 420; run++) {
+    let n = 0
+    const r = () => random(run * 4096 + n++)
+    const pick = <T>(xs: readonly T[]) => xs[Math.floor(r() * 0.999999 * xs.length)]!
+    const format = formats[run % formats.length]!
+    const thinking = r() >= 0.25
+    const limit = Math.floor(r() * 5)
+    const parts = [
+      ...(r() < 0.6 ? [pick(["<think>", THINK] as const)] : []),
+      ...Array.from({ length: Math.floor(r() * 5) }, () => pick([...texts, 2, 8] as const)),
+      ...(r() < 0.7 ? [pick(["</think>", THINK_END, TOOL_CALL] as const)] : []),
+      ...Array.from({ length: Math.floor(r() * 4) }, () => pick([...texts, THINK, THINK_END, 8] as const))
+    ]
+    // Text in tokens of 1 to 4 bytes (a character's bytes split among them, a tag's too); special and control tokens alone.
+    const added: number[] = []
+    const reply: number[] = []
+    let full = true
+    let pending: number[] = []
+    const flushText = () => {
+      for (let at = 0; at < pending.length;) {
+        const piece = Uint8Array.from(pending.slice(at, at + 1 + Math.floor(r() * 4)))
+        let t = added.find((k) => BYTES[k]!.length === piece.length && BYTES[k]!.every((b, i) => b === piece[i]))
+        if (t === undefined) {
+          t = FREE + added.length
+          if (t >= 64) full = false
+          BYTES[t] = piece
+          added.push(t)
+        }
+        reply.push(t)
+        at += piece.length
+      }
+      pending = []
+    }
+    for (const part of parts) {
+      if (typeof part === "number") {
+        flushText()
+        reply.push(part)
+      } else pending.push(...utf8.encode(part))
+    }
+    flushText()
+    reply.push(id("Hello"))
+    const path = PATHS[run % PATHS.length]!
+    const speculative = run % 2 === 0
+    const label = `run ${run}: ${format.name} ${JSON.stringify(parts)} in ${JSON.stringify(reply.map((t) => TEXT[t] ?? Array.from(BYTES[t] ?? [])))} thinking ${thinking} budget ${limit} ${path.label} speculative ${speculative}`
+    try {
+      if (!full) {
+        skipped++
+        continue
+      }
+      // Each position: the planned token, else (refused) a plain word.
+      const s = withMessage(scripted([], { ranked: [...reply.map((t) => [t, id("b")]), [EOS]], prompt: [...format.prompt, ...reply, ...format.prompt], drafting: speculative }))
+      // Half the runs: a decoder as the tokenizer's (tokenizer.ts), which shows bytes no character continues as
+      // "\uFFFD" as soon as text comes after them, not at the next special token.
+      if (run % 4 >= 2) s.model.tokenizer.createStreamDecoder = () => {
+        let ids: number[] = []
+        let shown = ""
+        const bytesOf = (t: number) => BYTES[t] ?? utf8.encode(TEXT[t] ?? "")
+        const pushPiece = (t: number): { text: string; special?: string } => {
+          ids.push(t)
+          const all = new TextDecoder().decode(Uint8Array.from(ids.flatMap((k) => [...bytesOf(k)])))
+          if (all.length <= shown.length || all.endsWith("\uFFFD")) return { text: "" }
+          const text = all.slice(shown.length)
+          shown = all
+          const special = t < 10 ? TEXT[t] : undefined
+          return special !== undefined && text.endsWith(special) ? { text, special } : { text }
+        }
+        return { push: (t: number) => pushPiece(t).text, pushPiece, flush: () => "" }
+      }
+      await s.generate(request({ model: format.model, thinking, ...(thinking && { thinkingBudgetTokens: limit, thinkingBudgetMessage: " more" }), speculative, ...path.extra }))
+      assert.equal(s.messages.find((m) => m.type === "error"), undefined, label)
+      // The page's reader reads the reply's text as a decoder shows it, token by token (a thought the template
+      // opened is announced first): after each, whether it's in a thought, or past one.
+      const reader = createThinkingSplitter({ format: format.reader })
+      const opened = format.prompt.lastIndexOf(THINK) > format.prompt.lastIndexOf(THINK_END)
+      if (opened) reader.push("<think>", [0])
+      // (The worker's own stream decoder, which shows a character's bytes once the last of them comes.)
+      const decoder = s.model.tokenizer.createStreamDecoder()
+      const closedByPrompt = format.prompt.at(-1) === THINK_END
+      for (const [i, step] of s.budgetSteps.entries()) {
+        const t = step.token
+        const { text: piece, special } = t === EOS ? { text: "" } : decoder.pushPiece(t)
+        reader.push(piece, special !== undefined ? [piece.length - special.length] : [])
+        const where = `${label}: after token ${i} (${JSON.stringify(piece)}, of ${JSON.stringify(s.budgetSteps.map((x) => TEXT[x.token] ?? Array.from(BYTES[x.token] ?? [])))}) the budget is ${step.state}, the reader ${reader.state}`
+        assert.equal(["counting", "waiting", "forcing"].includes(step.state), reader.state === "thinking", where)
+        // (A thought the prompt closed has ended before the reply's text decides anything.)
+        assert.equal(step.state === "done", reader.state === "answer" || (closedByPrompt && reader.state === "start"), where)
+      }
+    } finally {
+      for (const t of added) delete BYTES[t]
+    }
+  }
+  assert.ok(skipped < 60, `${skipped} runs skipped for room in the scripted vocabulary`)
 })
 
 test("property: a stop sequence cut from any reply (LFM2, LFM3, Qwen3.5's prompt; tools read or not; thought, answer and calls; tags as tokens or text, in place or out of it) posts the text the stop filter cuts, ending only where the page's reader, reading the whole reply, has no tag or marker it reads (nor one it waits on); and what the reader then shows is the start of what it shows of the whole reply", async () => {
