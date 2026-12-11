@@ -1933,10 +1933,10 @@ async function generate(request: GenerateRequest) {
     else sampler.see([t], true)
     policy.drawn(t)
     history.push(t)
-    // (A budget counts the thinking's tokens; else the tracker does.)
-    thinkingBudget?.observe(t)
-    // A thought opened in text (LFM2's tags are text: see the tracker) starts the budget as the token would.
-    if (!thinkingBefore && thought.thinking && t !== think) thinkingBudget?.open()
+    // (A budget counts the thinking's tokens; else the tracker does.) Where the tags are text (LFM2's), the budget
+    // follows the thought as the tracker reads it, opened and closed in any tokens (see observeText).
+    if (callOpens) thinkingBudget?.observe(t)
+    else thinkingBudget?.observeText(t, thought.thinking, thought.tokens)
     refuseThinkOnceEnded()
     // A "required" call is written once the answer has a call's opening
     // marker and then its closing one. What's answer and what's thinking is

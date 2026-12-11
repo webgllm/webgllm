@@ -83,15 +83,53 @@ export class ThinkingBudget {
   }
 
   /**
-   * A thought the reply opened in text: LFM2's tags are text, and its reply
-   * reader opens a thought at a `<think>` written in any tokens
-   * (common/parsers/lfm2.cpp, p.literal), so the budget starts there as at
-   * the token. A deliberate deviation from llama.cpp master, whose budget
-   * starts at the `<think>` token alone: a thought opened in text ran
-   * unbounded there while its parser read it as reasoning.
+   * A token of the reply where the chat format's tags are text (LFM2's: its
+   * reply reader matches `<think>` and `</think>` written in any tokens,
+   * common/parsers/lfm2.cpp, p.literal), with the thought as that reader
+   * reads it after the token: whether the reply is in one, and how many of
+   * the reply's tokens it holds (a token wholly inside a tag is none; one
+   * with text after `<think>` or before `</think>` is one). The budget opens,
+   * counts and ends with that thought: a `<think>` or `</think>` written in
+   * ordinary tokens opens or ends it as the token would, and nothing is
+   * forced past the reader's close. A deliberate deviation from llama.cpp
+   * master, whose budget matches the tags' tokens alone: a thought opened in
+   * text ran unbounded there while its parser read it as reasoning, and one
+   * closed in text was still counted, its forced close landing in the answer.
    */
-  open() {
-    if (this.state === "idle") this.startCounting()
+  observeText(token: number, thinking: boolean, thoughtTokens: number) {
+    if (this.spent) this.exhausted = true
+    switch (this.state) {
+      case "idle":
+        if (!thinking) return
+        this.state = "counting"
+        this.count(token, thoughtTokens)
+        return
+      case "done":
+        return
+      case "counting":
+      case "waiting":
+        if (!thinking) {
+          this.tokens = thoughtTokens
+          this.state = "done"
+          return
+        }
+        this.count(token, thoughtTokens)
+        return
+      case "forcing":
+        // (The forced tokens don't count; the reader's close, wherever it comes, ends the forcing.)
+        this.at++
+        if (!thinking || this.ends(token) || this.at >= this.forced.length) this.state = "done"
+    }
+  }
+
+  /** The thought's tokens so far, as the reader counts them: at the budget, after a whole UTF-8 character, the forcing. */
+  private count(token: number, thoughtTokens: number) {
+    this.tokens = thoughtTokens
+    this.remaining = this.limit - thoughtTokens
+    if (this.remaining > 0) return
+    // (No thought's token yet: the budget of 0 at the opening forces at once.)
+    if (this.tokens === 0 || utf8Complete(this.bytesOf(token))) this.force()
+    else this.state = "waiting"
   }
 
   /** A token of the reply. Only emitted tokens count; rejected drafts and pipeline guesses never do. */

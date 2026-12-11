@@ -76,7 +76,7 @@ const { makeGenerate } = await import(pathToFileURL(outfile).href)
 const EOS = 1, END_OF_TEXT = 7, THINK = 3, THINK_END = 4, TOOL_CALL = 5, TOOL_CALL_END = 6
 const TEXT: Record<number, string> = { [THINK]: "<think>", [THINK_END]: "</think>", [TOOL_CALL]: "<tool_call>", [TOOL_CALL_END]: "</tool_call>" }
 const words = ["Hello", " world", ".", " STOP", " more", "{", "\"city\"", ":", "\"Oslo\"", "}", " hm", "\n\n", "a", "b", "c", "d", "<thi", "nk>", "</thi",
-  "\n<function=get_weather>\n", "<parameter=city>\n", "Oslo", "\n</parameter>\n", "</function>\n", "nk>{", "<tool_c", "all>", "\"", "<", "thi"]
+  "\n<function=get_weather>\n", "<parameter=city>\n", "Oslo", "\n</parameter>\n", "</function>\n", "nk>{", "<tool_c", "all>", "\"", "<", "thi", "</", "think", ">", ">The", "The"]
 words.forEach((w, i) => { TEXT[10 + i] = w })
 const id = (w: string) => 10 + words.indexOf(w)
 const GENERATION = "\u0000generation prompt"
@@ -1283,4 +1283,40 @@ test("LFM2's tags are text: a <think> written in ordinary tokens opens the budge
       assert.equal(text(closed.messages), "<thiHello world", `${label}: after the prompt's close`)
       assert.deepEqual(read(closed.messages), { reasoning: "", content: "<thiHello world" }, `${label}: after the prompt's close`)
     }
+})
+
+
+// LFM2's tags as its reply reader reads them: text, in any tokens. Its reader, and the thought it streams.
+const LFM2_MODEL = "LiquidAI/LFM2.5-1.2B-Instruct-GGUF"
+const readLfm2 = (messages: WorkerResponse[]) => {
+  const reader = createReplyReader({ format: "lfm2", parseTools: false, streamToolCalls: false })
+  const deltas = messages.flatMap((m) => (m.type === "token" ? reader.push(m.text, m.special) : []))
+  const all = [...deltas, ...reader.finish({ finishReason: "stop" }).deltas]
+  return { reasoning: all.map((d) => ("reasoning_content" in d ? d.reasoning_content : "")).join(""), content: all.map((d) => ("content" in d ? d.content : "")).join("") }
+}
+/** A scripted model whose tokenizer reads `message` as its one token " more". */
+const withMessage = (s: ReturnType<typeof scripted>) => {
+  const encode = s.model.tokenizer.encode
+  s.model.tokenizer.encode = ((t: string) => (t === " more" ? [id(" more")] : encode(t))) as typeof encode
+  return s
+}
+
+test("LFM2's </think> written in ordinary tokens ends the budget's thought as the token would: nothing counted or forced after the reader's close, message or none, on every sampling path, speculative or not", async () => {
+  // A budget of 5 the thought doesn't reach: "a", then the close in text (split anywhere, text after it or none).
+  for (const close of [["</", "think", ">"], ["</", "think", ">The"], ["</thi", "nk>"], ["</thi", "nk>{"]])
+    for (const message of [undefined, " more"])
+      for (const path of PATHS)
+        for (const speculative of [false, true]) {
+          const label = `${JSON.stringify(close)}, message ${JSON.stringify(message)}, ${path.label}, speculative ${speculative}`
+          const after = close.join("").slice("</think>".length)
+          const ranked = [[THINK], [id("a")], ...close.map((p) => [id(p)]), [id("Hello")], [id(" world")], [id(".")], [id(".")]]
+          const s = withMessage(scripted([], { ranked, prompt: [2, 20, THINK, id("a"), ...close.map(id), id("Hello"), 2, 20, 21], drafting: speculative }))
+          await s.generate(request({ model: LFM2_MODEL, thinking: true, thinkingBudgetTokens: 5, ...(message && { thinkingBudgetMessage: message }), speculative, ...path.extra }))
+          assert.equal(s.messages.find((m) => m.type === "error"), undefined, label)
+          assert.equal(text(s.messages), `<think>a</think>${after}Hello world..`, label)
+          assert.deepEqual(readLfm2(s.messages), { reasoning: "a", content: `${after}Hello world..` }, label)
+          const { stats } = done(s.messages)
+          assert.equal(stats.thinkingTokens, 1, label)
+          assert.equal(stats.thinkingBudgetExhausted, false, label)
+        }
 })
