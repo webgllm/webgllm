@@ -46,20 +46,23 @@ test("past calls go to the template as tool_calls only: a template that doesn't 
   assert.doesNotMatch(withTemplate(TEMPLATES.lfm25Onnx).applyChatTemplate(chat), /get_weather/, "the ONNX template drops tool_calls")
 })
 
-test("LFM3: a turn that only calls tools is written with a space before the call, so after the result LFM3 replies", () => {
+test("LFM3 with thinking off: a turn that only calls tools is written with a space before the call, so after the result LFM3 replies", () => {
   const empty: ChatMessage = { ...call, content: null as never }
   const said: ChatMessage = { ...call, content: "Checking." }
   const chat: Array<ChatMessage> = [{ role: "user", content: "Weather?" }, call, { role: "tool", content: "18C", tool_call_id: "c" }, empty, { role: "tool", content: "18C", tool_call_id: "c" }, said, { role: "tool", content: "18C", tool_call_id: "c" }]
   const lfm3 = withTemplate(TEMPLATES.lfm3)
   // As the template writes it alone (llama.cpp too): `<think></think><tool_call>`, the way a turn with no thinking opens.
   assert.match(lfm3.applyChatTemplate(chat), /<think><\/think><tool_call>/)
-  const spaced = lfm3.applyChatTemplate(withSpaceBeforeCalls(chat, "lfm3"), { enableThinking: false, addGenerationPrompt: true })
+  const spaced = lfm3.applyChatTemplate(withSpaceBeforeCalls(chat, "lfm3", false), { enableThinking: false, addGenerationPrompt: true })
   assert.doesNotMatch(spaced, /<think><\/think><tool_call>/)
   assert.equal(spaced.match(/<think><\/think> <tool_call>/g)?.length, 2, "the empty and the null turn")
   assert.match(spaced, /<think><\/think>Checking\.<tool_call>/, "text is kept as it is")
   assert.ok(spaced.endsWith("<|im_start|>assistant\n<think></think>"), "the turn to write is left alone")
   // Other formats are left as they are.
-  for (const format of ["lfm2", "qwen3.5"] as const) assert.equal(withSpaceBeforeCalls(chat, format), chat)
+  for (const format of ["lfm2", "qwen3.5"] as const) assert.equal(withSpaceBeforeCalls(chat, format, false), chat)
+  // With thinking on (or left to the template, which thinks), the chat is the template's, as in llama.cpp.
+  assert.equal(withSpaceBeforeCalls(chat, "lfm3", true), chat)
+  assert.equal(withSpaceBeforeCalls(chat, "lfm3", undefined), chat)
 })
 
 test("a last assistant message is continued as llama.cpp master's handler for the template continues it", () => {

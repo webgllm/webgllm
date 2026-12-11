@@ -1214,9 +1214,9 @@ async function generate(request: GenerateRequest) {
   // The request's reasoning effort goes to the template with its variables (see the tokenizer's reasoningEffort).
   const variables = request.reasoningEffort === undefined ? request.templateVariables : { ...request.templateVariables, reasoningEffort: request.reasoningEffort }
   // Past calls as `tool_calls` (a template that doesn't write them drops them, as in llama.cpp),
-  // and for LFM3 a space before calls with no text (see withSpaceBeforeCalls).
+  // and for LFM3 with thinking off a space before calls with no text (see withSpaceBeforeCalls).
   const format = modelMeta(request.model).toolFormat ?? "lfm3"
-  const chat = raw ? request.chat : withSpaceBeforeCalls(request.chat, format)
+  const chat = raw ? request.chat : withSpaceBeforeCalls(request.chat, format, request.thinking)
   // A last assistant message is continued (llama.cpp's prefill_assistant, on by default there).
   // (Or as the request says: llama.cpp's continue_final_message and add_generation_prompt.)
   const continues = request.continueFinalMessage ?? (chat?.[chat.length - 1]?.role === "assistant" || undefined)

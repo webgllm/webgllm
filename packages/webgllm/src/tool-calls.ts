@@ -630,19 +630,22 @@ export function createToolCallSplitter(o: { markers?: Array<string>; format?: To
 }
 
 /**
- * The chat for LFM3's template (`toolFormat` "lfm3", the VL builds too): an
- * assistant turn that only calls tools gets a space for its text. With no
- * text the template writes it `<think></think><tool_call>…`, and a turn with
- * no thinking opens the same `<think></think>` (thinking off, or a zero
- * budget). After a tool result LFM3 then called a tool again instead of
- * replying: DeckGen's Gen, after a description change, called again 6 of 6
- * times, in llama.cpp too. Written `<think></think> <tool_call>…`, it replied
- * 6 of 6, in both. (`.`, newlines and thinking with no text still looped.)
+ * The chat for LFM3's template (`toolFormat` "lfm3", the VL builds too) with
+ * thinking off: an assistant turn that only calls tools gets a space for its
+ * text. With no text the template writes it `<think></think><tool_call>…`,
+ * the way a reply with thinking off opens, and after a tool result LFM3 then
+ * called a tool again instead of replying: DeckGen's Gen, after a description
+ * change, called again 12 of 12 times, as in llama.cpp master. Written
+ * `<think></think> <tool_call>…`, it replied 12 of 12, and where a call was
+ * the right step (adding a card it had just looked up) it still called 12 of
+ * 12. With thinking on, LFM3 replied either way, so the chat is left as the
+ * template writes it, as llama.cpp does.
  */
 export function withSpaceBeforeCalls<M extends { role: string; content: unknown; tool_calls?: ReadonlyArray<unknown> }>(
   chat: Array<M>,
-  format: ToolFormat
+  format: ToolFormat,
+  thinking: boolean | undefined
 ): Array<M> {
-  if (format !== "lfm3") return chat
+  if (format !== "lfm3" || thinking !== false) return chat
   return chat.map((m) => (m.role === "assistant" && m.tool_calls?.length && !m.content ? { ...m, content: " " } : m))
 }
