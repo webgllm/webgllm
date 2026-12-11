@@ -1,3 +1,45 @@
+## 0.4.1 (2026-12-11)
+
+### 🚀 Features
+
+- **thinking:** LFM3's own reasoning_budget_message, for a budget that cuts its thought ([17f68dd](https://github.com/webgllm/webgllm/commit/17f68dd))
+- **thinking:** reasoning_budget_message, as llama.cpp's ([97eb0d2](https://github.com/webgllm/webgllm/commit/97eb0d2))
+
+### 🩹 Fixes
+
+- **webgllm:** the thinking budget takes its thought from the reply reader ([c4dea39](https://github.com/webgllm/webgllm/commit/c4dea39))
+- **thinking:** the thinking tokens are those with text in the thought the page's reader showed; a tag token's own text is its alone ([2631d6d](https://github.com/webgllm/webgllm/commit/2631d6d))
+- **stop:** the stop guard is the page's own reply reader, read as the reply is written ([e2af741](https://github.com/webgllm/webgllm/commit/e2af741))
+- **stop:** a stop sequence is held back from a tag only where the reader reads it as one, a token or text alike ([ee04f12](https://github.com/webgllm/webgllm/commit/ee04f12))
+- **thinking:** a token with no bytes gets no place in the reply's text when decoding changed its bytes ([9b600b9](https://github.com/webgllm/webgllm/commit/9b600b9))
+- **thinking:** a token with no text in a thought is none of its reasoning tokens ([b62e980](https://github.com/webgllm/webgllm/commit/b62e980))
+- **stop:** LFM2's text tags are held back only where its reader reads them, so answer text that looks like a tag's start is cut by the stop sequence alone ([9a74c04](https://github.com/webgllm/webgllm/commit/9a74c04))
+- **thinking:** a token counts in the reasoning if any of its bytes are in the shown thought's characters ([7244c64](https://github.com/webgllm/webgllm/commit/7244c64))
+- **stop:** no stop sequence leaves a piece of a tag in the reply, wherever it starts or ends ([1c2fff7](https://github.com/webgllm/webgllm/commit/1c2fff7))
+- **thinking:** the thinking tokens are the tokens of the thought the reader shows, in every format: none for whitespace alone or an empty thought ([a69d5bb](https://github.com/webgllm/webgllm/commit/a69d5bb))
+- **thinking:** a stop sequence matching inside the budget's forced </think> ends the reply where the close began, so thinking off streams no reasoning ([d713a25](https://github.com/webgllm/webgllm/commit/d713a25))
+- **thinking:** LFM2's thinking tokens are the thought its reply reader streams, however the reply ends ([7ccb6cf](https://github.com/webgllm/webgllm/commit/7ccb6cf))
+- **thinking:** LFM2's budget doesn't count or cut a </think> it's writing in text ([8489eb0](https://github.com/webgllm/webgllm/commit/8489eb0))
+- **thinking:** a continued LFM2 thought's reasoning in the prompt spends the budget, as llama.cpp's prefill does ([0c424b9](https://github.com/webgllm/webgllm/commit/0c424b9))
+- **thinking:** with a budget of 0, LFM2 can't open a thought in text with the thought's text in the same token ([4c7f0e6](https://github.com/webgllm/webgllm/commit/4c7f0e6))
+- **thinking:** LFM2's budget ends where its reply reader closes the thought, </think> written in ordinary tokens too ([4d4dacf](https://github.com/webgllm/webgllm/commit/4d4dacf))
+- **thinking:** LFM2's <think> written in ordinary tokens opens the budget's thought, and is refused once it has ended ([2568145](https://github.com/webgllm/webgllm/commit/2568145))
+- **thinking:** a continued message's open thought doesn't take the close's place in a zero budget ([97a5272](https://github.com/webgllm/webgllm/commit/97a5272))
+- **thinking:** in the XML format a call's opening marker ends the budget's thought, as llama.cpp's end tags do ([29f33fd](https://github.com/webgllm/webgllm/commit/29f33fd))
+- **thinking:** once a budget's thought has ended, <think> is refused for the rest of the reply ([14e4851](https://github.com/webgllm/webgllm/commit/14e4851))
+- **tools:** a required XML call's grammar makes the thinking's tags opaque too, as llama.cpp's does ([083c0f6](https://github.com/webgllm/webgllm/commit/083c0f6))
+- **tools:** the XML format's call markers are opaque, so a second parallel call isn't refused ([afc02ad](https://github.com/webgllm/webgllm/commit/afc02ad))
+- **thinking:** thinking off holds a thought the model opens itself to a budget of 0 ([6e1936f](https://github.com/webgllm/webgllm/commit/6e1936f))
+
+### 🔥 Performance
+
+- **thinking:** a thought's leading whitespace is checked piece by piece, not rescanned whole ([2dfeab7](https://github.com/webgllm/webgllm/commit/2dfeab7))
+- **stop:** each token's stop and tag work looks at its own text, never the whole reply's ([43c7636](https://github.com/webgllm/webgllm/commit/43c7636))
+
+### ❤️ Thank You
+
+- daveycodez
+
 ## 0.4.0 (2026-12-11)
 
 ### 🩹 Fixes
