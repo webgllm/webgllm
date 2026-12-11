@@ -82,13 +82,19 @@ function numberField(
 /**
  * A user message's content as the chat template takes it: its text, or its
  * parts (text, and images where the model reads them: `images`); audio is
- * refused.
+ * refused. With images, the text is joined as llama.cpp joins a message
+ * with media into one string (common_chat_msg::to_json_oaicompat,
+ * common/chat.cpp): each text part after "\n", except next to an image; the
+ * images stay parts, where the template writes their placeholders (the
+ * tokens llama.cpp's mtmd writes at its media marker).
  */
 export function userContent(content: ChatCompletionUserContent | null | undefined, images: boolean): ChatMessage["content"] {
   if (!Array.isArray(content) || !content.some((part) => (part as { type?: unknown })?.type === "image_url"))
     return contentOf(content as ChatCompletionContent | null | undefined)
   if (!images) throw unsupported("This model doesn't read images: pick one whose models.list() entry has supports.images.")
   const parts: Array<ChatContentPart> = []
+  let written = false
+  let afterImage = false
   for (const part of content as Array<{ type?: unknown; text?: unknown; image_url?: { url?: unknown; detail?: unknown } }>) {
     if (part?.type === "image_url") {
       const url = part.image_url?.url
@@ -98,8 +104,16 @@ export function userContent(content: ChatCompletionUserContent | null | undefine
       if (detail !== undefined && detail !== "auto" && detail !== "low" && detail !== "high")
         throw new TypeError('image_url.detail must be "auto", "low" or "high".')
       parts.push({ type: "image", image: url, ...(detail && detail !== "auto" && { detail }) })
-    } else if (part?.type === "text" && typeof part.text === "string") parts.push({ type: "text", text: part.text })
-    else throw unsupported(`Content parts of type "${String(part?.type)}" aren't supported: text and image_url are.`)
+      written = true
+      afterImage = true
+    } else if (part?.type === "text" && typeof part.text === "string") {
+      const text: string = (written && !afterImage ? "\n" : "") + part.text
+      const last = parts[parts.length - 1]
+      if (last?.type === "text") last.text += text
+      else parts.push({ type: "text", text })
+      written ||= text !== ""
+      afterImage = false
+    } else throw unsupported(`Content parts of type "${String(part?.type)}" aren't supported: text and image_url are.`)
   }
   return parts
 }

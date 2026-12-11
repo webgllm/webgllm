@@ -240,3 +240,16 @@ test("reasoning_effort reaches the template as llama-server gives it, by the lev
   const lfm3 = withTemplate(TEMPLATES.lfm3)
   assert.equal(lfm3.applyChatTemplate(hi, { reasoningEffort: "max", addGenerationPrompt: true }), lfm3.applyChatTemplate(hi, { addGenerationPrompt: true }))
 })
+
+test("a message with images: its text as llama.cpp joins it around the media marker, the image where the marker is", async () => {
+  const { userContent } = await import("./chat-completions.js")
+  const content = userContent([
+    { type: "text", text: "Look:" },
+    { type: "image_url", image_url: { url: "data:image/png;base64,AA" } },
+    { type: "text", text: "What is it?" },
+    { type: "text", text: "Briefly." }
+  ], true)
+  // llama.cpp: "Look:<marker>What is it?\nBriefly.", the marker becoming <|vision_start|>, the image, <|vision_end|> (mtmd's Qwen3-VL wrap).
+  const qwen = withTemplate(TEMPLATES.qwen)
+  assert.match(qwen.applyChatTemplate([{ role: "user", content }]), /<\|im_start\|>user\nLook:<\|vision_start\|><\|image_pad\|><\|vision_end\|>What is it\?\nBriefly\.<\|im_end\|>/)
+})
