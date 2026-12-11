@@ -247,6 +247,24 @@ function toToolChoice(choice: unknown, tools: Array<ChatTool>): ToolChoice {
     if (!tools.some((t) => t.function.name === name)) throw new TypeError(`tool_choice names "${name}", which isn't in tools.`)
     return { name }
   }
+  // OpenAI's allowed_tools, as llama.cpp master reads it (common/chat.cpp common_chat_tool_choice_parse_oaicompat).
+  const allowed = choice as { type?: unknown; allowed_tools?: { mode?: unknown; tools?: unknown } }
+  if (allowed?.type === "allowed_tools") {
+    const { mode, tools: list } = allowed.allowed_tools ?? {}
+    if ((mode !== "auto" && mode !== "required") || !Array.isArray(list)) throw new TypeError("allowed_tools requires mode auto or required and a tools array.")
+    const names = list.map((t: { type?: unknown; function?: { name?: unknown } }) => {
+      if (t?.type !== "function" || typeof t.function?.name !== "string") throw new TypeError("allowed_tools entries must have type function and a name.")
+      return t.function.name
+    })
+    for (const name of names) {
+      if (tools.filter((t) => t.function.name === name).length !== 1) throw new TypeError(`tool_choice function name must match exactly one supplied tool: ${name}`)
+    }
+    if (!names.length) {
+      if (mode === "required") throw new TypeError("Required allowed_tools must contain at least one function.")
+      return "none"
+    }
+    return { mode, names }
+  }
   throw unsupported(`tool_choice ${JSON.stringify(choice)} isn't supported.`)
 }
 
@@ -423,7 +441,8 @@ export function planCompletion(params: ChatCompletionCreateParams): CompletionPl
   const stops = (stop ?? []).filter(Boolean) as Array<string>
   const outputSchema = outputSchemaFor(body.response_format)
   // A required or named call and a JSON answer can't both be the reply: refused, not one quietly dropped.
-  if (outputSchema && tools.length && toolChoice !== "auto" && toolChoice !== "none") {
+  const optional = toolChoice === "auto" || toolChoice === "none" || (typeof toolChoice === "object" && "mode" in toolChoice && toolChoice.mode === "auto")
+  if (outputSchema && tools.length && !optional) {
     throw new TypeError("response_format can't be combined with a required or named tool_choice: the reply is either the call or the JSON.")
   }
   if (body.cache_prompt !== undefined && body.cache_prompt !== null && typeof body.cache_prompt !== "boolean") {
@@ -508,8 +527,9 @@ export function createReplyReader(options: {
   streamToolCalls?: boolean
   newId?: () => string
 }) {
-  const thinking = createThinkingSplitter()
-  const tools = options.parseTools ? createToolCallSplitter() : null
+  // Thinking and answer as llama.cpp reads them in the model's format (see createThinkingSplitter).
+  const thinking = createThinkingSplitter(options.format ? { format: options.format } : {})
+  const tools = options.parseTools ? createToolCallSplitter(options.format ? { format: options.format } : {}) : null
   const newId = options.newId ?? (() => randomId("call_"))
   const streamer = tools && options.streamToolCalls
     ? createToolCallStreamer({ tools: options.tools ?? [], parallel: options.parallelToolCalls !== false, newId })
@@ -687,12 +707,13 @@ export async function planRepairs(
  * a note on what was wrong, and a call required, held to the tools as it's
  * written (see tool-call-grammar.ts). The draft keeps what the model got
  * right (calling from the bare prompt loses it), and appending keeps the
- * prompt's cache. Stop strings don't
- * apply to a call, and thinking closes at once where the model takes a
- * budget: it already thought in the reply being repaired.
+ * prompt's cache. The caller's stop strings
+ * apply, as to any reply (llama.cpp's server applies them to all text), and
+ * thinking closes at once where the model takes a budget: it already
+ * thought in the reply being repaired.
  */
 export function repairRequest(plan: CompletionPlan, repair: ToolRepair): GenerateFields {
-  const { stop: _stop, thinkingBudgetTokens: _budget, ...rest } = plan.generate
+  const { thinkingBudgetTokens: _budget, ...rest } = plan.generate
   const meta = modelMeta(plan.model)
   const names = plan.generate.tools.map((t) => t.function.name).join(", ")
   const attempt: ChatMessage =

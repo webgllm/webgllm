@@ -125,8 +125,51 @@ export function mayBeString(tool: ToolSchema, schema: unknown, path: ReadonlySet
   return true
 }
 
-/** Whether a parameter is declared a string, its references followed (llama.cpp's Python-style check: quoted only then). */
-export function isString(tool: ToolSchema, schema: unknown): boolean {
-  const node = followed(tool.root, schema)
-  return isObject(node) && node.type === "string"
+/** Whether a parameter is declared `"type": "string"`, as llama.cpp's Python-style grammar checks it (quoted only then). */
+export function isString(_tool: ToolSchema, schema: unknown): boolean {
+  return isObject(schema) && schema.type === "string"
+}
+
+export type ValueType = "string" | "number" | "integer" | "boolean" | "null" | "object" | "array"
+const ALL_TYPES: ReadonlyArray<ValueType> = ["string", "number", "integer", "boolean", "null", "object", "array"]
+const jsonType = (v: unknown): ValueType =>
+  v === null ? "null" : Array.isArray(v) ? "array" : typeof v === "string" ? "string" : typeof v === "boolean" ? "boolean" : typeof v === "number" ? (Number.isInteger(v) ? "integer" : "number") : "object"
+
+/**
+ * The JSON types a value held to `schema` may have, as llama.cpp's
+ * value_types (common/json-schema.cpp) reads them: a schema that says
+ * nothing (`{}`) any; "number" a number or an integer; an enum or a const
+ * its values' types; anyOf / oneOf the union, allOf (and a `$ref` beside
+ * other keywords) what they share. A reference that comes round again
+ * gives none.
+ */
+export function valueTypes(tool: ToolSchema, schema: unknown, path: ReadonlySet<unknown> = new Set()): Set<ValueType> {
+  if (schema === false) return new Set()
+  if (!isObject(schema)) return new Set(ALL_TYPES)
+  if (path.has(schema)) return new Set()
+  const within = new Set(path).add(schema)
+  const both = (a: Set<ValueType>, b: Set<ValueType>) => new Set([...a].filter((t) => b.has(t)))
+  if (typeof schema.$ref === "string") {
+    const { $ref, ...rest } = schema
+    const target = resolve(tool.root, $ref as string)
+    const types = target === undefined ? new Set(ALL_TYPES) : valueTypes(tool, target, within)
+    return Object.keys(rest).length ? both(types, valueTypes(tool, rest, within)) : types
+  }
+  let types: Set<ValueType>
+  if ("const" in schema) types = new Set([jsonType(schema.const)])
+  else if (Array.isArray(schema.enum)) types = new Set(schema.enum.map(jsonType))
+  else if (schema.type !== undefined) {
+    const listed = (Array.isArray(schema.type) ? schema.type : [schema.type]) as Array<string>
+    types = new Set(listed.flatMap((t): Array<ValueType> => (t === "number" ? ["number", "integer"] : ALL_TYPES.includes(t as ValueType) ? [t as ValueType] : [])))
+  } else if (["properties", "additionalProperties", "required"].some((key) => key in schema)) types = new Set(["object"])
+  else if (["items", "prefixItems"].some((key) => key in schema)) types = new Set(["array"])
+  else types = new Set(ALL_TYPES)
+  for (const key of ["anyOf", "oneOf"]) {
+    if (!Array.isArray(schema[key])) continue
+    const union = new Set<ValueType>()
+    for (const branch of schema[key] as Array<unknown>) valueTypes(tool, branch, within).forEach((t) => union.add(t))
+    types = both(types, union)
+  }
+  if (Array.isArray(schema.allOf)) for (const branch of schema.allOf) types = both(types, valueTypes(tool, branch, within))
+  return types
 }

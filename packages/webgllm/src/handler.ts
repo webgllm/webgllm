@@ -1195,10 +1195,10 @@ async function generate(request: GenerateRequest) {
   const compiledBefore = engine.gpu.compiled.count
   const toolPlan = planToolChoice(request.tools, request.toolChoice)
   const tools = toolPlan.tools.length ? toolPlan.tools : undefined
-  // "required": the model writes its call in its own format, after its
-  // thinking where it thinks and with no text before it (see
-  // tool-call-grammar.ts), and the reply can't end before a call is written
-  // to its closing marker (LFM3's `</tool_call>`, LFM2's `<|tool_call_end|>`).
+  // "required": the model writes its call in its own format (see
+  // tool-call-grammar.ts for the text it may write first), and the reply
+  // can't end before a call is written to its closing marker (LFM3's
+  // `</tool_call>`, LFM2's `<|tool_call_end|>`), as in llama.cpp.
   const callEnds = toolPlan.mode === "required"
     ? [tokenizer.specialTokens.toolCallEnd, tokenizer.tokenToId("<|tool_call_end|>")].filter((t): t is number => typeof t === "number" && t >= 0)
     : []
@@ -1295,6 +1295,7 @@ async function generate(request: GenerateRequest) {
     ? new ToolCallGrammar({
       format: callFormat,
       tools: toolPlan.callable ?? toolPlan.tools,
+      restricted: toolPlan.callable !== undefined,
       // Unset, as llama.cpp defaults it: whether the template writes a turn's second call.
       parallel: request.parallelToolCalls ?? tokenizer.writesParallelToolCalls(),
       vocab: callVocab(tokenizer),
@@ -1304,7 +1305,7 @@ async function generate(request: GenerateRequest) {
       think: tokenizer.specialTokens.think,
       thinkEnd: tokenizer.specialTokens.thinkEnd,
       startsInThinking,
-      // A required call is the reply: thinking first where the model thinks, then the call, no text before it.
+      // A required call: the reply can't end before it; in the XML format, a short line at most before it.
       required: toolPlan.mode === "required",
       opensThinking: !startsInThinking && think !== null && (request.thinking === true || mandatoryThinking),
       json: (schema) => createConstraint({ schema, tokenizer: tokenizer.constraintTokenizer })
@@ -1645,7 +1646,10 @@ async function generate(request: GenerateRequest) {
     return endless.mask
   }
   // The thinking as the reply reader reads it (where a budget doesn't count its tokens, the count too).
-  const thought = createThinkingTracker({ startsInThinking })
+  // (In the XML format a call's opening marker ends a thought too: see tool-call-grammar.ts.)
+  const format = modelMeta(request.model).toolFormat ?? "lfm3"
+  const callOpens = format !== "lfm2" ? "<tool_call>" : undefined
+  const thought = createThinkingTracker({ startsInThinking, ...(callOpens && { callOpens }) })
   // In a structured answer's reasoning: the tokens that would close it as text and go on with answer text,
   // which the schema would never see (see closesWithText).
   const closingRefused = () => closesWithText(tokenizer, vocab, (t) => tokenizer.isSpecial(t) ? undefined : tokenizer.tokenBytes(t), thought.closing)
@@ -1766,9 +1770,8 @@ async function generate(request: GenerateRequest) {
     return picked.map(({ ids, logits, unmasked }, i) => mixed(ids, logits, unmasked, rowMasks && rowMasks[rowMasks.length === 1 ? 0 : i]))
   }
 
-  // Stop sequences end the answer (see stop-sequences.ts), but not inside a
-  // constrained answer: the schema ends it, and a stop string cut from it
-  // would leave JSON that fails the schema.
+  // Stop sequences end the reply wherever they appear (see stop-sequences.ts),
+  // in a constrained answer too, as llama.cpp's server applies them.
   const stopFilter = createStopFilter(request.stop)
   let stopHit = false
   let sawEos = false
@@ -1777,18 +1780,11 @@ async function generate(request: GenerateRequest) {
   // and answer as the reply reader reads it (it gets the same text).
   let callTail = ""
   let callOpen = false
-  const callReader = called ? undefined : createThinkingSplitter()
-  let unfiltered = false
+  const callReader = called ? undefined : createThinkingSplitter({ format })
   /** Sends reply text; false once a stop sequence ended the reply. */
-  const send = (text: string, constrained = false) => {
-    if (constrained && stopFilter && !unfiltered) {
-      // What the filter holds back (whitespace after the thinking) first.
-      const held = stopFilter.flush()
-      if (held) postText(held)
-      unfiltered = true
-    }
+  const send = (text: string) => {
     track(text)
-    if (!stopFilter || unfiltered) {
+    if (!stopFilter) {
       postText(text)
       return true
     }
@@ -1834,8 +1830,6 @@ async function generate(request: GenerateRequest) {
   // Writes out a token of the reply; false once the reply is over.
   const emit = (t: number) => {
     stats.outputTokens++
-    // (Whether this token is the answer's, before it may close the thinking.)
-    const constrained = !!structured?.answering
     // (The token's text as the reply reader gets it, special tokens' included: the grammar reads thinking from it.)
     const text = isEnd(t) ? "" : decoder.push(t)
     // The thinking as the reply reader reads it: where a close written in
@@ -1879,7 +1873,7 @@ async function generate(request: GenerateRequest) {
         callTail = callTail.slice(-32)
       }
     }
-    if (text && !send(text, constrained)) return false
+    if (text && !send(text)) return false
     return stats.outputTokens < maxTokens
   }
   let going = emit(token)
@@ -2004,8 +1998,8 @@ async function generate(request: GenerateRequest) {
   // A guess still pending is for a token that wasn't drawn.
   engine.dropGuess()
   const rest = decoder.flush()
-  if (rest && !stopHit) send(rest, !!structured?.answering)
-  const held = stopHit || unfiltered ? "" : stopFilter?.flush()
+  if (rest && !stopHit) send(rest)
+  const held = stopHit ? "" : stopFilter?.flush()
   if (held) postText(held)
   // What's left: tokens whose text never made a message (an unfinished
   // character's); after a stop sequence, nothing past it.
@@ -2038,7 +2032,8 @@ async function generate(request: GenerateRequest) {
     model.claimed = engine.gpu.bytes
     void claimMemory(model.model, model.claimed)
   }
-  if (structured && !stopped.has(id) && !structured.complete) {
+  // (A stop sequence the caller set may end it first, as in llama.cpp: the text is what it is.)
+  if (structured && !stopped.has(id) && !stopHit && !structured.complete) {
     throw new Error("Structured output was truncated before the JSON Schema was satisfied (output token or context limit).")
   }
   // "length": maxTokens or the context ended it, not its end-of-turn token,

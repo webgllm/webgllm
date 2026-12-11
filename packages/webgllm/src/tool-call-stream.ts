@@ -5,19 +5,24 @@
  * it's generated.
  *
  * A call goes out (its id and name, and `{`) once its name is written; then
- * its arguments' JSON piece by piece, as parseToolCalls will read them: a
- * value that is a string (a parameter that may be one, in LFM3's XML; a
- * quoted value, in LFM2's Python style) as each character is written, any
- * other value whole once it ends. What it can't yet be sure of it holds back
- * (a possible closing tag, an escape not yet whole); what it can't read
- * ahead of the whole reply (a list or a dict, in LFM2's calls) ends the
- * stream there. Everything sent is the start of the call's arguments as the
- * reply's end reads them, and the rest goes out then (see createReplyReader).
+ * its arguments' JSON piece by piece, as parseToolCalls will read them and
+ * as llama.cpp master streams them (common/chat-peg-parser.cpp's mapper): a
+ * value that is a string (a parameter that may only be one, in LFM3's XML; a
+ * quoted value, in LFM2's Python style) as each character is written; a
+ * value that can't be a string (a JSON parameter in XML; a list or a dict
+ * in LFM2's calls) as its text is written, quotes normalized
+ * (normalize_quotes_to_json); an XML parameter that may be either, and an
+ * LFM2 bare value (a number, True), whole once it ends (only then is it
+ * known what it reads as). What it can't yet be
+ * sure of it holds back (a possible closing tag, an escape not yet whole,
+ * trailing spaces). Everything sent is the start of the call's arguments as
+ * the reply's end reads them, and the rest goes out then (see
+ * createReplyReader).
  */
 import type { ChatCompletionChunkToolCall } from "./openai.js"
 import type { ChatTool } from "./tokenizer.js"
-import { firstOf as first, parseValue, parseXmlValue } from "./tool-calls.js"
-import { mayBeString, toolSchema } from "./tool-schemas.js"
+import { firstOf as first, normalizeQuotesToJson, PARAMETER_CLOSE, pythonArgument, readXmlValue, xmlValueTypes } from "./tool-calls.js"
+import { toolSchema } from "./tool-schemas.js"
 
 /** A call as it has gone out so far. `closed`: all its arguments have. */
 export type StreamedCall = { id: string; name: string; arguments: string; closed: boolean }
@@ -27,7 +32,6 @@ const XML_END = "</tool_call>"
 const PY_START = "<|tool_call_start|>"
 const PY_END = "<|tool_call_end|>"
 const FUNCTION_END = "</function>"
-const PARAMETER_END = "</parameter>"
 
 /**
  * After a Python string's closing quote: the next argument, the call's end,
@@ -44,7 +48,8 @@ type State =
   | { at: "out" }
   | { at: "block"; functions: number }
   | { at: "function" }
-  | { at: "parameter"; key: string; string: boolean; start: number; sent: number }
+  | { at: "parameter"; key: string; mode: "string" | "json" | "whole"; start: number; sent: number }
+  | { at: "value"; bracket: boolean; sent: number }
   | { at: "list" }
   | { at: "arguments" }
   | { at: "string"; quote: string; sent: number }
@@ -83,6 +88,41 @@ export function createToolCallStreamer(options: {
   /** A value that isn't a string, as far as it's been read (it goes out whole). */
   let valueParts: Array<string> = []
   let out: Array<ChatCompletionChunkToolCall> = []
+  /** A value that goes out as written (see header): its text so far, and the JSON of it that went out. */
+  let raw = ""
+  let rawSent = ""
+  let rawLost = false
+  /** Where an LFM2 value's text stands: inside a quote, after a backslash, how deep in brackets. */
+  let quote: string | null = null
+  let escape = false
+  let depth = 0
+  const startRaw = () => {
+    raw = rawSent = ""
+    rawLost = false
+    quote = null
+    escape = false
+    depth = 0
+  }
+  /** Sends what more of the value's JSON `json` (all of it so far) adds to what went out. */
+  const sendRaw = (json: string) => {
+    if (rawLost) return
+    if (!json.startsWith(rawSent)) {
+      // (Text a later character reads otherwise: the end sends the value as it reads it, see createReplyReader.)
+      rawLost = true
+      return
+    }
+    send(json.slice(rawSent.length))
+    rawSent = json
+  }
+  /** The value's text so far as JSON, an escape not yet whole and trailing spaces held back. */
+  const partialJson = (text: string) => {
+    let end = text.length
+    while (end > 0 && /\s/.test(text[end - 1] as string) && quote === null) end--
+    let slashes = 0
+    while (slashes < end && text[end - 1 - slashes] === "\\") slashes++
+    if (slashes % 2) end--
+    return normalizeQuotesToJson(text.slice(0, whole(text, end)))
+  }
 
   const send = (text: string) => {
     const call = calls[calls.length - 1]
@@ -107,14 +147,11 @@ export function createToolCallStreamer(options: {
   }
   /** The text before this call's arguments: a comma after the first. */
   const comma = () => ((calls[calls.length - 1]?.arguments.length ?? 0) > 1 ? "," : "")
-  const isString = (key: string) => {
+  /** The types the open call's parameter `key` is read by (see readXmlValue). */
+  const typesOf = (key: string) => {
     const offered = options.tools.find((t) => t.function.name === calls[calls.length - 1]?.name)
-    if (!offered) return false
-    const tool = toolSchema(offered)
-    const declared = tool.properties.find(([name]) => name === key)
-    return declared !== undefined && mayBeString(tool, declared[1])
+    return xmlValueTypes(offered && toolSchema(offered), key)
   }
-
   /** One step of reading `m`; false when it needs more text. */
   const step = (): boolean => {
     switch (state.at) {
@@ -190,35 +227,47 @@ export function createToolCallStreamer(options: {
         // The value starts after one newline, if there is one.
         if (after >= m.length) return false
         const key = tag[1].trim()
-        const start = m[after] === "\n" ? after + 1 : after
-        const string = isString(key)
-        if (string) send(`${comma()}${JSON.stringify(key)}:"`)
-        state = { at: "parameter", key, string, start, sent: start }
+        // A string goes out as it's written, and JSON as its text is; a value that may be either once whole (see readXmlValue).
+        const types = typesOf(key)
+        const mode = !types.has("string") ? "json" : types.size === 1 ? "string" : "whole"
+        const start = mode !== "whole" && m[after] === "\n" ? after + 1 : after
+        if (mode === "string") send(`${comma()}${JSON.stringify(key)}:"`)
+        if (mode === "json") {
+          send(`${comma()}${JSON.stringify(key)}:`)
+          startRaw()
+        }
+        state = { at: "parameter", key, mode, start, sent: start }
         pos = start
         return true
       }
       case "parameter": {
-        // The value runs to its closing tag: it may hold any other (see parseToolCalls).
-        const found = first(m, pos, [PARAMETER_END])
+        // The value runs to its `\n</parameter>\n`: it may hold any other tag (see parseToolCalls).
+        const found = first(m, pos, [PARAMETER_CLOSE])
         if (found) {
-          // One newline before the closing tag isn't the value's.
-          const raw = valueParts.join("") + m.slice(state.start, found.at)
+          const text = valueParts.join("") + m.slice(state.start, found.at)
           valueParts = []
-          const value = raw.endsWith("\n") ? raw.slice(0, -1) : raw
-          if (state.string) send(`${escaped(value.slice(state.sent - state.start))}"`)
-          else send(`${comma()}${JSON.stringify(state.key)}:${JSON.stringify(parseXmlValue(value))}`)
-          pos = found.at + PARAMETER_END.length
+          if (state.mode === "string") send(`${escaped(text.slice(state.sent - state.start))}"`)
+          else if (state.mode === "json") {
+            raw += m.slice(state.sent, found.at)
+            // (Its JSON as the end reads it: the text as written, where it's JSON.)
+            sendRaw(readXmlValue(`\n${raw}`, typesOf(state.key)).json)
+          } else send(`${comma()}${JSON.stringify(state.key)}:${readXmlValue(text, typesOf(state.key)).json}`)
+          pos = found.at + PARAMETER_CLOSE.length
           state = { at: "function" }
           return true
         }
-        if (state.string) {
-          const end = whole(m, held(m, state.sent, [`\n${PARAMETER_END}`, PARAMETER_END]))
+        if (state.mode !== "whole") {
+          const end = whole(m, held(m, state.sent, [PARAMETER_CLOSE]))
           if (end > state.sent) {
-            send(escaped(m.slice(state.sent, end)))
+            if (state.mode === "string") send(escaped(m.slice(state.sent, end)))
+            else {
+              raw += m.slice(state.sent, end)
+              sendRaw(partialJson(raw))
+            }
             state.sent = end
           }
         }
-        pos = Math.max(state.start, m.length - `\n${PARAMETER_END}`.length)
+        pos = Math.max(state.start, m.length - PARAMETER_CLOSE.length)
         return false
       }
 
@@ -267,18 +316,49 @@ export function createToolCallStreamer(options: {
           state = { at: "string", quote: c, sent: at + 1 }
           return true
         }
-        if (c === "[" || c === "{") {
-          // Where a list or a dict ends depends on the whole reply's quotes: it goes out at the end.
-          state = { at: "done" }
+        // Any other value goes out as it's written (see the header).
+        send(`${comma()}${JSON.stringify(key[1])}:`)
+        startRaw()
+        pos = at
+        state = { at: "value", bracket: c === "[" || c === "{", sent: at }
+        return true
+      }
+      case "value": {
+        // A list or a dict ends at its closing bracket, outside its strings; any other value at a comma, the
+        // call's `)` or the block's end marker (see parseToolCalls).
+        let i = state.sent
+        let end = -1
+        for (; i < m.length; i++) {
+          const c = m[i] as string
+          if (state.bracket) {
+            if (escape) escape = false
+            else if (quote !== null) {
+              if (c === "\\") escape = true
+              else if (c === quote) quote = null
+            } else if (c === '"' || c === "'") quote = c
+            else if (c === "[" || c === "{") depth++
+            else if ((c === "]" || c === "}") && --depth === 0) {
+              end = i + 1
+              break
+            }
+          } else if (c === "," || c === ")" || m.startsWith(PY_END, i)) {
+            end = i
+            break
+          }
+        }
+        if (end < 0) {
+          // A bare value (a number, True…) goes out once it ends: what it reads as is known then.
+          const upTo = state.bracket ? m.length : held(m, state.sent, [PY_END])
+          raw += m.slice(state.sent, upTo)
+          state.sent = upTo
+          if (state.bracket) sendRaw(partialJson(raw))
           return false
         }
-        let bare = /^[^,)]*/.exec(m.slice(at))?.[0] ?? ""
-        // A bare value ends at a comma, the call's `)` or the block's end marker (see parseToolCalls).
-        const marker = bare.indexOf(PY_END)
-        if (marker >= 0) bare = bare.slice(0, marker)
-        else if (at + bare.length >= m.length) return false
-        send(`${comma()}${JSON.stringify(key[1])}:${JSON.stringify(parseValue(bare))}`)
-        pos = at + bare.length
+        raw += m.slice(state.sent, end)
+        // (Its JSON as the end reads it, see pythonArgument.)
+        quote = null
+        sendRaw(pythonArgument(raw).json)
+        pos = end
         state = { at: "between" }
         return true
       }
@@ -384,14 +464,14 @@ export function createToolCallStreamer(options: {
       out = []
       m += piece
       while (step());
-      // Drop what's been read: reading resumes at `pos` (a string from what went out of it).
-      if (state.at === "parameter" && !state.string && pos > state.start) {
+      // Drop what's been read: reading resumes at `pos` (a string or a value from what went out of it).
+      if (state.at === "parameter" && state.mode === "whole" && pos > state.start) {
         valueParts.push(m.slice(state.start, pos))
         state.start = pos
       }
-      // A string's text before what went out of it isn't needed again.
-      if (state.at === "parameter" && state.string) state.start = state.sent
-      if (state.at === "string") pos = state.sent
+      // A value's text before what went out of it isn't needed again.
+      if (state.at === "parameter" && state.mode !== "whole") state.start = state.sent
+      if (state.at === "string" || state.at === "value") pos = state.sent
       const keep = state.at === "parameter" ? Math.min(pos, state.start) : pos
       if (keep > 0) {
         m = m.slice(keep)

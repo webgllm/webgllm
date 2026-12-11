@@ -253,3 +253,34 @@ test("a message with images: its text as llama.cpp joins it around the media mar
   const qwen = withTemplate(TEMPLATES.qwen)
   assert.match(qwen.applyChatTemplate([{ role: "user", content }]), /<\|im_start\|>user\nLook:<\|vision_start\|><\|image_pad\|><\|vision_end\|>What is it\?\nBriefly\.<\|im_end\|>/)
 })
+
+test("XML values as llama.cpp's qwen3-coder parser reads them: by the parameter's types, to `\\n</parameter>\\n`", async () => {
+  const { parseToolCalls } = await import("./tool-calls.js")
+  const tools: Array<ChatTool> = [{
+    type: "function",
+    function: {
+      name: "f",
+      description: "",
+      parameters: { type: "object", properties: { s: { type: "string" }, either: { type: ["string", "integer"] }, any: {}, list: { type: "array" } } }
+    }
+  }]
+  const call = (body: string) => `<tool_call>\n<function=f>\n${body}</function>\n</tool_call>`
+  const read = (body: string) => parseToolCalls(call(body), false, tools)[0]!
+  // A string or others: JSON of the others first (no JSON string), then the text.
+  assert.deepEqual(read("<parameter=either>\n12\n</parameter>\n<parameter=any>\n{\"a\": 1}\n</parameter>\n").args, { either: 12, any: { a: 1 } })
+  assert.deepEqual(read("<parameter=either>\ntrue\n</parameter>\n<parameter=any>\n\"q\"\n</parameter>\n").args, { either: "true", any: "\"q\"" })
+  // (The JSON alternative starts with its newline: without one the value is the text.)
+  assert.deepEqual(read("<parameter=either>12\n</parameter>\n").args, { either: "12" })
+  // A string runs to `\n</parameter>\n`, so it may hold `</parameter>` itself; one leading newline isn't its.
+  assert.deepEqual(read("<parameter=s>\n\na</parameter> b\n</parameter>\n").args, { s: "\na</parameter> b" })
+  assert.deepEqual(read("<parameter=s>\n</parameter>\n").args, { s: "" })
+  // A JSON value keeps the model's spacing in the arguments, as llama.cpp's do.
+  assert.equal(read("<parameter=list>\n[1, 2]\n</parameter>\n<parameter=s>\nx\n</parameter>\n").json, '{"list":[1, 2],"s":"x"}')
+})
+
+test("a JSON value's text is quote-normalized as llama.cpp's normalize_quotes_to_json does", async () => {
+  const { normalizeQuotesToJson } = await import("./tool-calls.js")
+  assert.equal(normalizeQuotesToJson(`{'a': 'it\\'s', "b": [True, None, False]}`), `{"a": "it's", "b": [true, null, false]}`)
+  assert.equal(normalizeQuotesToJson(`['say "hi"']`), `["say \\"hi\\""]`)
+  assert.equal(normalizeQuotesToJson(`[Tr`), `[tr`)
+})

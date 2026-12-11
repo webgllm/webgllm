@@ -253,10 +253,10 @@ test("a stop sequence ends the reply before it, and is never sent", async () => 
   assert.equal(text(s.messages), "Hello world")
   assert.equal(done(s.messages).finishReason, "stop")
   assert.equal(done(s.messages).stats.outputTokens, 3)
-  // Not in the thinking.
+  // In the thinking too, as llama.cpp's server matches all the text.
   const t = scripted([THINK, id(" STOP"), THINK_END, id("\n\n"), id("Hello"), id(" STOP"), id(" more")])
   await t.generate(request({ stop: [" STOP"], thinking: true }))
-  assert.equal(text(t.messages), "<think> STOP</think>\n\nHello")
+  assert.equal(text(t.messages), "<think>")
   // A held-back partial match that doesn't complete is sent at the end.
   const u = scripted([id("Hello"), id(" STOP")])
   await u.generate(request({ stop: [" STOPPED"] }))
@@ -346,51 +346,51 @@ test("an automatic call is held to its tools once its opening marker is written,
   assert.ok(allows(s.stepMasks[2]!, id("\n<function=get_weather>\n")))
 })
 
-test("required: the call comes first, no text or stray closing marker before it, and no end before it's closed", async () => {
+test("required: a short line may come before the call (llama.cpp PR #33877), no `<` or second line, and no end before it's closed", async () => {
   const s = scripted([...CALL])
   await s.generate(request({ tools: [weather], toolChoice: "required" }))
   assert.equal(text(s.messages), callText)
-  // The first pick: only the call's opening marker.
-  assert.ok(allows(s.stepMasks[0]!, TOOL_CALL))
-  for (const token of [id("Hello"), id("<thi"), TOOL_CALL_END, THINK, EOS]) assert.ok(!allows(s.stepMasks[0]!, token), TEXT[token] ?? String(token))
+  assert.ok(allows(s.stepMasks[0]!, TOOL_CALL) && allows(s.stepMasks[0]!, id("Hello")))
+  for (const token of [id("<thi"), TOOL_CALL_END, THINK, EOS]) assert.ok(!allows(s.stepMasks[0]!, token), TEXT[token] ?? String(token))
   // Every pick before the closing marker refused the end; the one after it allows it.
   assert.deepEqual(s.stepMasks.map(blocksEnd), [...Array(CALL.length).fill(true), false])
+  const line = scripted([id("Hello"), ...CALL])
+  await line.generate(request({ tools: [weather], toolChoice: "required" }))
+  assert.equal(text(line.messages), "Hello" + callText)
 })
 
-test("required: a model that opens its own thought thinks first; a call written in the thinking doesn't let the reply end", async () => {
-  // A whole call inside the thinking: still refused after it, until one in the answer.
-  const script = [THINK, TOOL_CALL, id("a"), TOOL_CALL_END, THINK_END, ...CALL]
+test("required: a model that opens its own thought thinks first; a call written in the thinking ends it and is the call", async () => {
+  // llama.cpp master's qwen3-coder handler: <tool_call> ends the reasoning and starts the call.
+  const script = [THINK, id("a"), ...CALL]
   const thought = scripted(script)
   await thought.generate(request({ tools: [weather], toolChoice: "required", thinking: true }))
-  assert.equal(text(thought.messages), "<think><tool_call>a</tool_call></think>" + callText)
-  // The first pick: the thought's opening marker or the call's, nothing else.
-  assert.ok(allows(thought.stepMasks[0]!, THINK) && allows(thought.stepMasks[0]!, TOOL_CALL) && !allows(thought.stepMasks[0]!, id("Hello")))
-  // After the thought's close, only the call's opening marker.
-  assert.ok(!allows(thought.stepMasks[5]!, id("Hello")) && allows(thought.stepMasks[5]!, TOOL_CALL))
-  // Pick i draws token i+1 (pick 0 drew the first). The end is refused through the answer's call, then open.
+  assert.equal(text(thought.messages), "<think>a" + callText)
+  // The first pick: the thought's opening marker, the call's, or the line before it (the thought is optional).
+  assert.ok(allows(thought.stepMasks[0]!, THINK) && allows(thought.stepMasks[0]!, TOOL_CALL) && allows(thought.stepMasks[0]!, id("Hello")) && !allows(thought.stepMasks[0]!, TOOL_CALL_END))
+  // Inside the call (after its marker), only the call's text.
+  assert.ok(!allows(thought.stepMasks[3]!, id("Hello")) && allows(thought.stepMasks[3]!, id("\n<function=get_weather>\n")))
   const refused = thought.stepMasks.map(blocksEnd)
   assert.deepEqual(refused.slice(0, script.length), Array(script.length).fill(true))
-  assert.equal(refused[script.length], false, "open once the answer's call is closed")
+  assert.equal(refused[script.length], false, "open once the call is closed")
 })
 
 test("required: a close split across ordinary tokens is read as the reply reader reads it", async () => {
-  // A reply the template opens in a thought: a call inside it isn't the call, "</thi"+"nk>" closes it, then the call.
-  const script = [TOOL_CALL, id("a"), TOOL_CALL_END, id("</thi"), id("nk>"), ...CALL]
+  // A reply the template opens in a thought: "</thi"+"nk>" closes it, then a line or the call.
+  const script = [id("a"), id("</thi"), id("nk>"), ...CALL]
   const s = scripted(script, { prompt: [2, 20, THINK] })
   await s.generate(request({ tools: [weather], toolChoice: "required", thinking: true }))
-  assert.equal(text(s.messages), "<think><tool_call>a</tool_call></thi" + "nk>" + callText)
-  // After the split close, only the call's opening marker.
-  assert.ok(!allows(s.stepMasks[5]!, id("Hello")) && allows(s.stepMasks[5]!, TOOL_CALL))
+  assert.equal(text(s.messages), "<think>a</thi" + "nk>" + callText)
+  assert.ok(allows(s.stepMasks[3]!, id("Hello")) && allows(s.stepMasks[3]!, TOOL_CALL) && !allows(s.stepMasks[3]!, id("<thi")))
   const refused = s.stepMasks.map(blocksEnd)
   assert.deepEqual(refused.slice(0, script.length), Array(script.length).fill(true))
   assert.equal(refused[script.length], false)
 })
 
 test("required: a drafted </think> doesn't let the next token through on the thinking's mask", async () => {
-  // The prompt holds "a b c d </think> Hello", so a thought of "a b c d" drafts "</think> Hello …" after it.
-  const prompt = [2, 20, id("a"), id("b"), id("c"), id("d"), THINK_END, id("Hello"), 2, 20, THINK]
-  // The model would rather say "Hello" after its thought than call; under the required call's mask, it calls.
-  const ranked = [[id("a")], [id("b")], [id("c")], [id("d")], [THINK_END], [id("Hello"), TOOL_CALL], ...CALL.slice(1).map((t) => [t])]
+  // The prompt holds "a b c d </think> <thi", so a thought of "a b c d" drafts "</think> <thi …" after it.
+  const prompt = [2, 20, id("a"), id("b"), id("c"), id("d"), THINK_END, id("<thi"), 2, 20, THINK]
+  // The model would rather write "<thi" after its thought than call; the required call's mask refuses `<` there, so it calls.
+  const ranked = [[id("a")], [id("b")], [id("c")], [id("d")], [THINK_END], [id("<thi"), TOOL_CALL], ...CALL.slice(1).map((t) => [t])]
   for (const speculative of [false, true]) {
     const s = scripted([], { ranked, drafting: true, prompt })
     await s.generate(request({ tools: [weather], toolChoice: "required", thinking: true, speculative }))
@@ -565,20 +565,13 @@ test("a session too long for the model fails with context-length-exceeded", asyn
     (error as { code?: string }).code === "context-length-exceeded")
 })
 
-test("stop sequences don't apply inside a structured answer: it stays valid JSON", async () => {
+test("stop sequences apply inside a structured answer too, as llama.cpp's server applies them", async () => {
   const schema = { type: "object", properties: { city: { type: "string" } }, required: ["city"] }
-  for (const stop of [["{"], ["}"], ["Oslo"]]) {
-    const j = jsonConstraint(id("}"))
-    const s = scripted([...json], { constraint: () => j.constraint })
-    await s.generate(request({ outputSchema: schema, stop }))
-    assert.equal(text(s.messages), "{\"city\":\"Oslo\"}", `stop ${JSON.stringify(stop)}`)
-    assert.equal(done(s.messages).finishReason, "stop")
-  }
-  // Thinking before it is still sent as written.
   const j = jsonConstraint(id("}"))
-  const t = scripted([id(" hm"), THINK_END, ...json], { constraint: () => j.constraint })
-  await t.generate(request({ outputSchema: schema, stop: ["{"], thinking: true }))
-  assert.equal(text(t.messages), "<think> hm</think>{\"city\":\"Oslo\"}")
+  const s = scripted([...json], { constraint: () => j.constraint })
+  await s.generate(request({ outputSchema: schema, stop: ["\"Oslo\""] }))
+  assert.equal(text(s.messages), "{\"city\":")
+  assert.equal(done(s.messages).finishReason, "stop")
 })
 
 test("the repetition penalty counts the prompt's last tokens, as llama.cpp does", async () => {

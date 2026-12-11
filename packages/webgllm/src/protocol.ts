@@ -37,7 +37,11 @@ export type WorkerErrorCode =
  * come first); the reply can't end before a call. "any": a call to one of them as JSON held to their schemas (what
  * a repair asks for: see planRepairs). `{ name }`: that tool's call as JSON.
  */
-export type ToolChoice = "auto" | "none" | "required" | "any" | { name: string }
+/**
+ * Which tools a reply may call: OpenAI's choices, "any" (repairs), a named
+ * tool, or OpenAI's allowed_tools (`names`, with "auto" or "required").
+ */
+export type ToolChoice = "auto" | "none" | "required" | "any" | { name: string } | { mode: "auto" | "required"; names: Array<string> }
 
 /** Token counts and timings of one generation, measured in the worker. */
 export type RunTimings = {

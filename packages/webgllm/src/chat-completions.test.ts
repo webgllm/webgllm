@@ -210,6 +210,19 @@ test("json_schema objects that don't set additionalProperties are closed, as too
   assert.deepEqual(planCompletion({ model: LFM3, messages: hi, response_format: { type: "json_object" } }).generate.outputSchema, { type: "object" })
 })
 
+test("allowed_tools as llama.cpp master reads it: auto or required, names that each match one tool", () => {
+  const time = { type: "function" as const, function: { name: "get_time", parameters: { type: "object", properties: {} } } }
+  const allowed = (mode: string, names: Array<string>) => ({ type: "allowed_tools", allowed_tools: { mode, tools: names.map((name) => ({ type: "function", function: { name } })) } })
+  const plan = (tool_choice: unknown) => planCompletion({ model: LFM3, messages: hi, tools: [weather, time], tool_choice } as never)
+  assert.deepEqual(plan(allowed("required", ["get_time"])).generate.toolChoice, { mode: "required", names: ["get_time"] })
+  assert.deepEqual(plan(allowed("auto", ["get_time"])).generate.toolChoice, { mode: "auto", names: ["get_time"] })
+  // An empty list: "none" for auto, refused for required.
+  assert.equal(plan(allowed("auto", [])).generate.toolChoice, "none")
+  assert.equal(code(() => plan(allowed("required", []))), "TypeError")
+  assert.equal(code(() => plan(allowed("required", ["nope"]))), "TypeError")
+  assert.equal(code(() => plan(allowed("sometimes", ["get_time"]))), "TypeError")
+})
+
 test("tools and tool_choice", () => {
   const auto = planCompletion({ model: LFM3, messages: hi, tools: [weather] })
   assert.equal(auto.parseTools, true)
@@ -508,7 +521,7 @@ test("planRepairs: valid calls pass; bad arguments, unknown tools and unparsed m
   assert.deepEqual(await planRepairs([{ name: "odd", args: { a: 1 } }], undefined, [odd]), [])
 })
 
-test("repairRequest appends the failed call and a note, drops stop strings and closes thinking", () => {
+test("repairRequest appends the failed call and a note, keeps stop strings and closes thinking", () => {
   const qwen = planCompletion({ model: "unsloth/Qwen3.5-2B-GGUF", messages: hi, tools: [weatherTool], stop: ["END"], chat_template_kwargs: { enable_thinking: true }, reasoning_budget_tokens: 300 })
   const draft = { name: "get_weather", args: { town: "Paris" } }
   const request = repairRequest(qwen, { index: 0, problem: "invalid-arguments", choice: { name: "get_weather" }, draft })
@@ -520,7 +533,7 @@ test("repairRequest appends the failed call and a note, drops stop strings and c
   assert.match(String(note?.content ?? ""), /get_weather/)
   assert.deepEqual(request.tools, qwen.generate.tools)
   assert.deepEqual(request.toolChoice, { name: "get_weather" })
-  assert.equal(request.stop, undefined)
+  assert.deepEqual(request.stop, ["END"], "the caller's stops apply, as llama.cpp applies them to all text")
   assert.equal(request.thinkingBudgetTokens, 0)
   assert.equal(request.thinking, true)
   // Thinking off stays off, with no budget.
@@ -621,4 +634,25 @@ test("frequency_penalty goes to the sampler, as llama.cpp's penalty_freq", () =>
   assert.equal(planCompletion({ model: LFM3, messages: hi, frequency_penalty: 0.5 }).generate.sampling.frequency_penalty, 0.5)
   assert.equal(planCompletion({ model: LFM3, messages: hi, frequency_penalty: 0 }).generate.sampling.frequency_penalty, 0)
   assert.equal(code(() => planCompletion({ model: LFM3, messages: hi, frequency_penalty: 3 })), "RangeError")
+})
+
+test("reasoning and text around a call per format, as llama.cpp master's parsers read them", () => {
+  const call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>"
+  const raw = "<think>\nI'll look.\n</think>\n\nSure.\n\n" + call
+  for (const pieces of [[raw], [...raw]]) {
+    // XML (qwen3-coder): whitespace after <think> and the thought, one newline before </think>, and up to two before the call go.
+    const xml = readAll(pieces, { format: "lfm3", parseTools: true, tools: [weather] })
+    assert.equal(xml.reasoning, "I'll look.")
+    assert.equal(xml.content, "Sure.")
+    assert.equal(xml.toolCalls.length, 1)
+    // Three newlines: one stays.
+    assert.equal(readAll(["Sure.\n\n\n" + call], { format: "lfm3", parseTools: true, tools: [weather] }).content, "Sure.\n")
+    // No call: nothing trimmed at the end.
+    assert.equal(readAll(["Sure.\n\n"], { format: "lfm3", parseTools: true, tools: [weather] }).content, "Sure.\n\n")
+  }
+  // LFM2: as written.
+  const lfm2 = readAll(["<think>\nplan\n</think>\n\nSure.\n<|tool_call_start|>[get_weather(city=\"Oslo\")]<|tool_call_end|>"], { format: "lfm2", parseTools: true, tools: [weather] })
+  assert.equal(lfm2.reasoning, "\nplan\n")
+  assert.equal(lfm2.content, "\n\nSure.\n")
+  assert.equal(lfm2.toolCalls.length, 1)
 })
