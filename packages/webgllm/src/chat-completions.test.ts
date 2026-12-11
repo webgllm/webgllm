@@ -242,7 +242,7 @@ test("tools and tool_choice", () => {
   assert.deepEqual(bare.generate.tools[0]?.function, { name: "now", description: "", parameters: {} })
 })
 
-test("messages: system and developer stay where they are; parts stay parts; tool calls get object arguments", () => {
+test("messages: system and developer stay where they are; parts stay parts; call arguments stay their JSON text", () => {
   const chat = toChatMessages([
     { role: "system", content: "Be brief." },
     { role: "user", content: [{ type: "text", text: "Weather " }, { type: "text", text: "in Paris?" }] },
@@ -263,7 +263,7 @@ test("messages: system and developer stay where they are; parts stay parts; tool
       role: "assistant",
       content: "",
       reasoning_content: "Need the tool.",
-      tool_calls: [{ id: "call_1", type: "function", function: { name: "get_weather", arguments: { city: "Paris" } } }]
+      tool_calls: [{ id: "call_1", type: "function", function: { name: "get_weather", arguments: '{"city":"Paris"}' } }]
     },
     // A tool result's name only where the message gives one, as llama.cpp reads it.
     { role: "tool", content: "18C", tool_call_id: "call_1" }
@@ -290,19 +290,25 @@ test("messages: as llama.cpp passes them: thinking on every assistant turn, call
       role: "assistant",
       content: "",
       reasoning_content: "hmm",
-      tool_calls: [{ id: "c", type: "function", function: { name: "get_weather", arguments: { city: "Oslo" } } }]
+      tool_calls: [{ id: "c", type: "function", function: { name: "get_weather", arguments: '{"city":"Oslo"}' } }]
     },
     { role: "tool", content: "", tool_call_id: "c", name: "get_weather" },
     { role: "assistant", content: "It's 18C.", reasoning_content: "done" },
     { role: "user", content: "" },
     { role: "assistant", content: "" }
   ])
-  // Arguments that aren't JSON (a call cut off at the token limit) are {}: the templates fail on a string.
-  const cut = toChatMessages([
+  // Text is kept as given (the tokenizer parses it for templates that read objects); a value becomes its JSON.
+  const given = toChatMessages([
     { role: "user", content: "Weather?" },
-    { role: "assistant", content: "", tool_calls: [{ id: "c", type: "function", function: { name: "get_weather", arguments: '{"city":"Os' } }] }
+    { role: "assistant", content: "", tool_calls: [{ id: "c", type: "function", function: { name: "get_weather", arguments: '{"city":"Os' } }] },
+    { role: "assistant", content: "", tool_calls: [{ id: "d", type: "function", function: { name: "get_weather", arguments: { city: "Oslo" } as never } }] }
   ])
-  assert.deepEqual(cut[1]?.tool_calls?.[0]?.function.arguments, {})
+  assert.equal(given[1]?.tool_calls?.[0]?.function.arguments, '{"city":"Os')
+  assert.equal(given[2]?.tool_calls?.[0]?.function.arguments, '{"city":"Oslo"}')
+  assert.throws(
+    () => toChatMessages([{ role: "user", content: "x" }, { role: "assistant", content: "", tool_calls: [{ id: "c", type: "function", function: { name: "f" } }] } as never]),
+    TypeError
+  )
 })
 
 test("messages: a refusal part is refused, as llama-server refuses parts it doesn't read", () => {

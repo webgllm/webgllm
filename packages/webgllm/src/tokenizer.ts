@@ -13,11 +13,15 @@ import { Template } from "@huggingface/jinja"
 import { chatTemplateOf } from "./chat-template.js"
 import { Tokenizer as HfTokenizer } from "@huggingface/tokenizers"
 
-/** A tool call in a past assistant turn; arguments as an object. */
+/**
+ * A tool call in a past assistant turn. Its arguments as JSON text (as the
+ * request gave them) or a value; the template gets them parsed where it
+ * reads objects, else as text, as llama.cpp passes them.
+ */
 export type ChatToolCall = {
   id?: string
   type?: "function"
-  function: { name: string; arguments: Record<string, unknown> }
+  function: { name: string; arguments: string | unknown }
 }
 
 /**
@@ -391,7 +395,13 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
     }
     return undefined
   }
-  let capabilities: { systemRole: boolean; stringContent: boolean; typedContent: boolean } | undefined
+  let capabilities: {
+    systemRole: boolean
+    stringContent: boolean
+    typedContent: boolean
+    objectArguments: boolean
+    parallelToolCalls: boolean
+  } | undefined
   const caps = () => {
     if (capabilities) return capabilities
     const MARK = "WEBGLLM_PROBE_MARKER"
@@ -400,7 +410,22 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
     const asParts = probe([{ role: "user", content: [{ type: "text", text: MARK }] }])
     const typedContent = asParts !== undefined && asParts.includes(MARK) && !/["']type["']/.test(asParts)
     const system = probe([{ role: "system", content: "System " + MARK }, { role: "user", content: "User message" }])
+    // Tool calls, in llama.cpp's probe chats: a past call with object arguments (read where the value is written),
+    // then two calls with arguments as the template takes them (parallel calls: the second call is written).
+    const tool = { type: "function", function: { name: "tool1", description: "Tool description", parameters: { type: "object", properties: { arg: { type: "string", description: "Arg description" } }, required: ["arg"] } } }
+    const callChat = (calls: Array<{ name: string; arguments: unknown }>) => [
+      { role: "user", content: "User message" },
+      { role: "assistant", content: "", tool_calls: calls.map((c, i) => ({ id: `call0000${i + 1}`, type: "function", function: c })) },
+      { role: "tool", content: "Tool response", tool_call_id: "call00001" },
+      { role: "assistant", content: "The tool response was 'tool response'" },
+      { role: "user", content: "User message" }
+    ]
+    const objectArguments = probe(callChat([{ name: "tool1", arguments: { arg: MARK } }]), {}, [tool])?.includes(MARK) ?? false
+    const args = objectArguments ? { arg: "value" } : '{"arg": "value"}'
+    const parallel = probe(callChat([{ name: "tool1", arguments: args }, { name: "webgllm_probe_second", arguments: args }]), {}, [tool])
     capabilities = {
+      objectArguments,
+      parallelToolCalls: parallel?.includes("webgllm_probe_second") ?? false,
       // A template that can't render the probe tells nothing: it keeps llama.cpp's default (true).
       systemRole: system === undefined || system.includes(MARK),
       stringContent: asString !== undefined && (asString.includes(MARK) || !typedContent),
@@ -419,7 +444,7 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
    * one, merged into the next with "\n", or dropped when it's the only one.
    */
   const prepare = (messages: Array<ChatMessage>): Array<ChatMessage> => {
-    const { stringContent, typedContent } = caps()
+    const { stringContent, typedContent, objectArguments } = caps()
     let out = messages.map((m): ChatMessage => {
       if (typedContent && !stringContent && typeof m.content === "string") return { ...m, content: [{ type: "text", text: m.content }] }
       // (Images stay parts: the template writes their placeholders.)
@@ -427,6 +452,22 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
         return { ...m, content: m.content.map((part) => (part as { text: string }).text).join("\n") }
       }
       return m
+    }).map((m): ChatMessage => {
+      if (!m.tool_calls?.length) return m
+      // Arguments as the template reads them (func_args_not_string): parsed where it reads objects, else the JSON text.
+      return {
+        ...m,
+        tool_calls: m.tool_calls.map((call) => {
+          const args = call.function.arguments
+          if (!objectArguments) return typeof args === "string" ? call : { ...call, function: { ...call.function, arguments: JSON.stringify(args) } }
+          if (typeof args !== "string") return call
+          try {
+            return { ...call, function: { ...call.function, arguments: JSON.parse(args) as unknown } }
+          } catch (error) {
+            throw new TypeError(`Failed to parse tool call arguments as JSON: ${(error as Error).message}`)
+          }
+        })
+      }
     })
     if (!caps().systemRole && out[0]?.role === "system") {
       const [first, second, ...rest] = out
@@ -492,32 +533,8 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
     return template.render(context)
   }
 
-  // A past turn with two calls, rendered once: whether the template writes
-  // the first (tool_calls at all) and the second (parallel calls), as
-  // llama.cpp's capability checks find them.
-  let written: { first: boolean; second: boolean } | undefined
-  const probeToolCalls = () => {
-    if (!written) {
-      const call = (id: string, name: string) => ({ id, type: "function" as const, function: { name, arguments: { arg: "value" } } })
-      const probe: Array<ChatMessage> = [
-        { role: "user", content: "x" },
-        { role: "assistant", content: "", tool_calls: [call("c1", "webgllm_probe_first"), call("c2", "webgllm_probe_second")] },
-        { role: "tool", content: "y", tool_call_id: "c1" },
-        { role: "tool", content: "z", tool_call_id: "c2" }
-      ]
-      try {
-        const text = renderChat(probe, {})
-        written = { first: text.includes("webgllm_probe_first"), second: text.includes("webgllm_probe_second") }
-      } catch {
-        // A template that can't render the probe: llama.cpp takes it as no tool calls, nor parallel ones.
-        written = { first: false, second: false }
-      }
-    }
-    return written
-  }
-
   return {
-    writesParallelToolCalls: () => probeToolCalls().second,
+    writesParallelToolCalls: () => caps().parallelToolCalls,
     encode,
     decode,
     createStreamDecoder,

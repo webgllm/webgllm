@@ -124,22 +124,19 @@ export function contentOf(content: ChatCompletionContent | null | undefined): Ch
 }
 
 /**
- * A past call's arguments as the template takes them: the JSON parsed (an
- * object, as llama.cpp parses them for templates that read objects). Text
- * that isn't JSON, such as a call cut off at the token limit, is `{}`:
- * llama.cpp refuses the request, and the templates fail on a string.
+ * A past call's arguments as llama.cpp keeps them
+ * (common_chat_msgs_parse_oaicompat): text as given, a value as its JSON.
+ * The template gets them parsed where it reads objects (see the tokenizer),
+ * and arguments that aren't JSON are an error there, as in llama.cpp.
  */
-function parseArguments(json: string): Record<string, unknown> {
-  try {
-    const args = JSON.parse(json) as unknown
-    return args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : {}
-  } catch {
-    return {}
-  }
+function argumentsText(args: unknown): string {
+  if (typeof args === "string") return args
+  if (args === undefined) throw new TypeError("A tool call's function.arguments is required.")
+  return JSON.stringify(args)
 }
 
 /** An assistant turn with tool calls, as `tool_calls`: the template writes them in its own format. */
-function assistantToolTurn(content: ChatMessage["content"], calls: Array<ParsedToolCall & { id: string }>): ChatMessage {
+function assistantToolTurn(content: ChatMessage["content"], calls: Array<{ id: string; name: string; args: string | Record<string, unknown> }>): ChatMessage {
   return {
     role: "assistant",
     content,
@@ -187,7 +184,7 @@ export function toChatMessages(
           if (call?.type !== "function" || typeof call.function?.name !== "string") {
             throw unsupported("Assistant tool calls must be function calls.")
           }
-          return { id: call.id, name: call.function.name, args: parseArguments(call.function.arguments) }
+          return { id: call.id, name: call.function.name, args: argumentsText(call.function.arguments) }
         })
         const turn: ChatMessage = calls.length ? assistantToolTurn(text, calls) : { role: "assistant", content: text }
         chat.push(m.reasoning_content ? { ...turn, reasoning_content: m.reasoning_content } : turn)

@@ -186,3 +186,16 @@ test("text parts: as parts to templates that take them, joined with \"\\n\" for 
   const typed = withSource("{% for m in messages %}{% for p in m.content %}[{{ p.text }}]{% endfor %}{% endfor %}")
   assert.equal(typed.applyChatTemplate([{ role: "user", content: "Hi" }]), "[Hi]")
 })
+
+test("past calls' arguments: parsed for templates that read objects, as text for the others; text that isn't JSON is an error", () => {
+  const user: ChatMessage = { role: "user", content: "Weather?" }
+  const turn = (args: unknown): ChatMessage => ({ role: "assistant", content: "", tool_calls: [{ id: "c", type: "function", function: { name: "get_weather", arguments: args } }] })
+  // LFM3 reads objects: JSON text is parsed, as llama.cpp parses it.
+  const lfm3 = withTemplate(TEMPLATES.lfm3)
+  assert.match(lfm3.applyChatTemplate([user, turn('{"city":"Oslo"}')]), /<parameter=city>\nOslo\n<\/parameter>/)
+  assert.throws(() => lfm3.applyChatTemplate([user, turn('{"city":"Os')]), /Failed to parse tool call arguments as JSON/)
+  // A template that writes only text arguments gets the text, a value as its JSON.
+  const plain = withSource("{% for m in messages %}{% for c in m.tool_calls or [] %}[{% if c.function.arguments is string %}{{ c.function.arguments }}{% endif %}]{% endfor %}{% endfor %}")
+  assert.equal(plain.applyChatTemplate([user, turn('{"city": "Oslo"}')]), '[{"city": "Oslo"}]')
+  assert.equal(plain.applyChatTemplate([user, turn({ city: "Oslo" })]), '[{"city":"Oslo"}]')
+})
