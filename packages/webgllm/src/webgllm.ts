@@ -489,7 +489,7 @@ class Completions {
     let finishReason = last.finishReason
     let malformed = last.malformed
     if (plan.parseTools && plan.repairToolCalls) {
-      for (const repair of await planRepairs(calls, malformed, plan.generate.tools, last.finishReason)) {
+      for (const repair of await planRepairs(calls, malformed, plan.generate.tools, last.finishReason, plan.generate.toolChoice)) {
         throwIfAborted(signal)
         // The call is read from the repair's reply as any reply's is; its text and thinking aren't shown.
         const reader = createReplyReader({ format: modelMeta(plan.model).toolFormat ?? "lfm3", parseTools: true, parallelToolCalls: false, tools: plan.generate.tools })
@@ -520,7 +520,7 @@ class Completions {
         }
         if (!call) throw new Error("A tool call couldn't be repaired.")
         // Only a repair that checks out takes the call's place; otherwise the call stays as the model wrote it.
-        if ((await planRepairs([call], undefined, plan.generate.tools, done.finishReason)).length > 0) continue
+        if ((await planRepairs([call], undefined, plan.generate.tools, done.finishReason, plan.generate.toolChoice)).length > 0) continue
         calls[repair.index] = { name: call.name, args: call.args }
         malformed = undefined
       }
