@@ -29,7 +29,7 @@ import { download, incumbentGpuTuning, previousGpuTuning, readGpuNotes, saveMani
 import { loadTokenizer } from "./tokenizer.js"
 import type { Tokenizer } from "./tokenizer.js"
 import { closesWithText, createThinkingSplitter, createThinkingTracker, THINK_OPEN } from "./reply.js"
-import { withCallsInText, withSpaceBeforeCalls } from "./tool-calls.js"
+import { withSpaceBeforeCalls } from "./tool-calls.js"
 import { callVocab, ToolCallGrammar } from "./tool-call-grammar.js"
 import { createThinkingBudget, templateClosing } from "./thinking-budget.js"
 import { outputTokenLimit } from "./generation-limits.js"
@@ -1186,10 +1186,10 @@ async function generate(request: GenerateRequest) {
   // A raw prompt (OpenAI's Completions) is read as it is: no chat template, so nothing of a chat's framing to cache by.
   const raw = request.prompt !== undefined
   const variables = request.templateVariables
-  // Past calls as `tool_calls`, or in their turn's text where the template doesn't write those (see withCallsInText),
+  // Past calls as `tool_calls` (a template that doesn't write them drops them, as in llama.cpp),
   // and for LFM3 a space before calls with no text (see withSpaceBeforeCalls).
   const format = modelMeta(request.model).toolFormat ?? "lfm3"
-  const chat = raw ? request.chat : withSpaceBeforeCalls(tokenizer.writesToolCalls() ? request.chat : withCallsInText(request.chat, format), format)
+  const chat = raw ? request.chat : withSpaceBeforeCalls(request.chat, format)
   // A last assistant message is continued (llama.cpp's prefill_assistant, on by default there).
   const continues = chat?.[chat.length - 1]?.role === "assistant"
   const templateOptions = {

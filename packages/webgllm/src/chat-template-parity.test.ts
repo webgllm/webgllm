@@ -3,7 +3,7 @@ import { test } from "node:test"
 import hub from "./test-fixtures/hub.json" with { type: "json" }
 import { loadTokenizer } from "./tokenizer.js"
 import type { ChatMessage, ChatTool } from "./tokenizer.js"
-import { withCallsInText, withSpaceBeforeCalls } from "./tool-calls.js"
+import { withSpaceBeforeCalls } from "./tool-calls.js"
 
 const TEMPLATES = {
   lfm3: "https://huggingface.co/LiquidAI/LFM3-1.7B/resolve/main/chat_template.jinja",
@@ -35,23 +35,15 @@ const call: ChatMessage = {
   tool_calls: [{ id: "c", type: "function", function: { name: "get_weather", arguments: { city: "Oslo" } } }]
 }
 
-test("the templates that write past tool calls, and a turn's second one (llama.cpp's default for parallel calls)", () => {
-  for (const url of [TEMPLATES.lfm3, TEMPLATES.qwen, TEMPLATES.lfm25]) {
-    assert.equal(withTemplate(url).writesToolCalls(), true, url)
-    assert.equal(withTemplate(url).writesParallelToolCalls(), true, url)
-  }
-  assert.equal(withTemplate(TEMPLATES.lfm25Onnx).writesToolCalls(), false)
+test("the templates that write a turn's second tool call (llama.cpp's default for parallel calls)", () => {
+  for (const url of [TEMPLATES.lfm3, TEMPLATES.qwen, TEMPLATES.lfm25]) assert.equal(withTemplate(url).writesParallelToolCalls(), true, url)
   assert.equal(withTemplate(TEMPLATES.lfm25Onnx).writesParallelToolCalls(), false)
 })
 
-test("LFM2.5's template writes a past call itself; where a template can't, the call goes into the turn's text", () => {
+test("past calls go to the template as tool_calls only: a template that doesn't write them drops them, as in llama.cpp", () => {
   const chat: Array<ChatMessage> = [{ role: "user", content: "Weather?" }, call, { role: "tool", content: "18C", tool_call_id: "c" }]
   assert.match(withTemplate(TEMPLATES.lfm25).applyChatTemplate(chat), /<\|tool_call_start\|>\[get_weather\(city='Oslo'\)\]<\|tool_call_end\|>/)
-  const onnx = withTemplate(TEMPLATES.lfm25Onnx)
-  assert.doesNotMatch(onnx.applyChatTemplate(chat), /get_weather/, "the ONNX template drops tool_calls")
-  assert.match(onnx.applyChatTemplate(withCallsInText(chat, "lfm2")), /<\|tool_call_start\|>\[get_weather\(city="Oslo"\)\]<\|tool_call_end\|>/)
-  // Formats whose templates write tool_calls are left as they are.
-  assert.equal(withCallsInText(chat, "lfm3"), chat)
+  assert.doesNotMatch(withTemplate(TEMPLATES.lfm25Onnx).applyChatTemplate(chat), /get_weather/, "the ONNX template drops tool_calls")
 })
 
 test("LFM3: a turn that only calls tools is written with a space before the call, so after the result LFM3 replies", () => {

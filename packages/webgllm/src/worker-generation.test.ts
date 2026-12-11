@@ -34,7 +34,7 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
   import { PrefixStore, savePromptPrefix } from './prefix-store.js';
   import { persistPrefix, untilAborted } from './prefix-disk.js';
   import { planToolChoice } from './tool-choice.js';
-  import { withCallsInText, withSpaceBeforeCalls } from './tool-calls.js';
+  import { withSpaceBeforeCalls } from './tool-calls.js';
   import { callVocab, ToolCallGrammar } from './tool-call-grammar.js';
   import { createStopFilter } from './stop-sequences.js';
   import { DEFAULT_REPEAT_LAST_N, PenaltyWindow } from './penalty-window.js';
@@ -164,7 +164,6 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
     },
     vocabSize: 64,
     specialTokens: { think: THINK, thinkEnd: THINK_END, eos: EOS, imStart: 2, toolCall: TOOL_CALL, toolCallEnd: TOOL_CALL_END },
-    writesToolCalls: () => true,
     writesParallelToolCalls: () => true,
     isSpecial: (t: number) => t < 10,
     tokenToId: (token: string) => Object.entries(TEXT).find(([, text]) => text === token)?.[0] as number | undefined,

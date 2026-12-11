@@ -142,8 +142,6 @@ export type Tokenizer = {
   /** Ids `isSpecial` is true of: those decode skips when asked to. */
   isSpecial: (id: number) => boolean
   specialTokens: SpecialTokenIds
-  /** Whether the chat template writes past turns' `tool_calls` (found once, by rendering one). */
-  writesToolCalls: () => boolean
   /**
    * Whether it writes a turn's second tool call too: llama.cpp's
    * supports_parallel_tool_calls, the default for parallel calls.
@@ -421,7 +419,6 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
   }
 
   return {
-    writesToolCalls: () => probeToolCalls().first,
     writesParallelToolCalls: () => probeToolCalls().second,
     encode,
     decode,
