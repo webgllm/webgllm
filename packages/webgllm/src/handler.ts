@@ -30,7 +30,7 @@ import { download, incumbentGpuTuning, previousGpuTuning, readGpuNotes, saveMani
 import { loadTokenizer } from "./tokenizer.js"
 import { ggufVocabIds } from "./end-of-generation.js"
 import type { Tokenizer } from "./tokenizer.js"
-import { closesWithText, createThinkingSplitter, createThinkingTracker, THINK_OPEN } from "./reply.js"
+import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, THINK_OPEN } from "./reply.js"
 import { withSpaceBeforeCalls } from "./tool-calls.js"
 import { callVocab, ToolCallGrammar } from "./tool-call-grammar.js"
 import { createThinkingBudget, generationPromptTokens } from "./thinking-budget.js"
@@ -1278,7 +1278,11 @@ async function generate(request: GenerateRequest) {
     (t) => tokenizer.isSpecial(t) || tokenizer.isEndOfGeneration(t) ? noBytes : tokenizer.tokenBytes(t),
     // A message before the forced close, tokenized as llama.cpp's server does it (common_tokenize: no BOS, special
     // tokens' text read as those tokens). Not with thinking off, whose budget of 0 is webgllm's own.
-    request.thinking === false || !request.thinkingBudgetMessage ? [] : tokenizer.encode(request.thinkingBudgetMessage, { addSpecialTokens: false })
+    request.thinking === false || !request.thinkingBudgetMessage ? [] : tokenizer.encode(request.thinkingBudgetMessage, { addSpecialTokens: false }),
+    // In the XML format a call's opening marker ends the thought for the reply reader and the call's grammar, and
+    // for the budget too, as llama.cpp master's end tags have it (common/parsers/qwen3-coder.cpp: thinking_end_tags
+    // { "</think>", "<tool_call>" }): nothing is forced into the call's arguments. LFM2's end tag is `</think>` alone.
+    format !== "lfm2" && tokenizer.specialTokens.toolCall !== null ? [tokenizer.specialTokens.toolCall] : []
   )
   // LFM2.5 Thinking writes its opening marker itself; its template ends at
   // assistant\n. Seed that expected marker so the answer grammar never suppresses reasoning.
@@ -1627,7 +1631,8 @@ async function generate(request: GenerateRequest) {
   // call has its own mask.
   const untilCallEnd = (drafts: Array<number>) => {
     // (Nor where a structured answer's reasoning ends in the start of a close written as text: checked token by token.)
-    if (grammar?.holding || (structured && !structured.answering && thought.closing > 0)) return []
+    // (Nor while a refused thought could still open in text: each token's mask takes out what would complete it.)
+    if (grammar?.holding || (structured && !structured.answering && thought.closing > 0) || (thinkRefused && thought.opening !== null)) return []
     const opens = grammar ? drafts.indexOf(callStart as number) : -1
     if (opens >= 0) drafts = drafts.slice(0, opens)
     if (called) return drafts
@@ -1708,11 +1713,25 @@ async function generate(request: GenerateRequest) {
   // (p.until(think_end | p.token("<tool_call>"))), so only `</think>` closes it. (Its `</think>` is its token alone.)
   const callMarker = callOpens && tokenizer.specialTokens.toolCall !== null ? [tokenizer.specialTokens.toolCall] : []
   const closingRefused = () => callOpens ? callMarker : closesWithText(tokenizer, vocab, (t) => tokenizer.isSpecial(t) ? undefined : tokenizer.tokenBytes(t), thought.closing)
+  // Once `<think>` is refused (see refuseThinkOnceEnded), a reply that can still open a thought in text (LFM2's tags
+  // are text, read at the reply's start in any tokens) can't complete a `<think>` there either: the tokens with
+  // which the tracker, as the reply reader, would open one are taken out of the mask.
+  let unopened: { held: number; from: Uint32Array | null; mask: Uint32Array } | undefined
+  const withoutOpening = (mask: Uint32Array | null) => {
+    const held = thinkRefused ? thought.opening : null
+    if (held === null) return mask
+    if (unopened?.held !== held || unopened.from !== mask) {
+      const out = mask ? mask.slice() : new Uint32Array(Math.ceil(vocab / 32)).fill(0xffffffff)
+      for (const t of opensWithText(tokenizer, vocab, (t) => tokenizer.isSpecial(t) ? undefined : tokenizer.tokenBytes(t), held)) out[t >>> 5] &= ~(1 << (t & 31))
+      unopened = { held, from: mask, mask: out }
+    }
+    return unopened.mask
+  }
   const updateAllowed = () => {
     // JSON literals are governed by their grammar. A tool call's mask, where one is being written, decides alone.
     const call = grammar?.mask() ?? null
     const open = call ?? (structured ? structured.mask(structured.answering ? undefined : closingRefused()) : null)
-    const mask = !called && noEnd && !structured && !call ? withoutEnd(open) : open
+    const mask = withoutOpening(!called && noEnd && !structured && !call ? withoutEnd(open) : open)
     if (structured?.answering || call || appliedMask !== mask) engine.setAllowedTokens(mask)
     appliedMask = mask
     return mask ?? undefined
@@ -1916,6 +1935,8 @@ async function generate(request: GenerateRequest) {
     history.push(t)
     // (A budget counts the thinking's tokens; else the tracker does.)
     thinkingBudget?.observe(t)
+    // A thought opened in text (LFM2's tags are text: see the tracker) starts the budget as the token would.
+    if (!thinkingBefore && thought.thinking && t !== think) thinkingBudget?.open()
     refuseThinkOnceEnded()
     // A "required" call is written once the answer has a call's opening
     // marker and then its closing one. What's answer and what's thinking is

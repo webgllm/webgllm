@@ -49,7 +49,7 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
   import { createSampler, draw, drawAt, grammarMixture, logprobsOf, verify, verifyAt } from './sampler.js';
   import { resolveSampling } from './model-sampling.js';
   import { DraftPolicy, draftTimes, lookupDraft } from './draft.js';
-  import { closesWithText, createThinkingSplitter, createThinkingTracker, THINK_OPEN } from './reply.js';
+  import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, THINK_OPEN } from './reply.js';
   const MAX_CHUNKS = 64, TUNING = { draftMatch: 2, draftStart: 4, guessDrafts: 0 };
   const DRAFTS = 7, GUESS_MIN_HITS = 0.6, GUESS_WINDOW = 16;
   // (Text prompts: the image steps pass the prompt through; image-input.test.ts covers them.)
@@ -76,7 +76,7 @@ const { makeGenerate } = await import(pathToFileURL(outfile).href)
 const EOS = 1, END_OF_TEXT = 7, THINK = 3, THINK_END = 4, TOOL_CALL = 5, TOOL_CALL_END = 6
 const TEXT: Record<number, string> = { [THINK]: "<think>", [THINK_END]: "</think>", [TOOL_CALL]: "<tool_call>", [TOOL_CALL_END]: "</tool_call>" }
 const words = ["Hello", " world", ".", " STOP", " more", "{", "\"city\"", ":", "\"Oslo\"", "}", " hm", "\n\n", "a", "b", "c", "d", "<thi", "nk>", "</thi",
-  "\n<function=get_weather>\n", "<parameter=city>\n", "Oslo", "\n</parameter>\n", "</function>\n", "nk>{", "<tool_c", "all>", "\""]
+  "\n<function=get_weather>\n", "<parameter=city>\n", "Oslo", "\n</parameter>\n", "</function>\n", "nk>{", "<tool_c", "all>", "\"", "<", "thi"]
 words.forEach((w, i) => { TEXT[10 + i] = w })
 const id = (w: string) => 10 + words.indexOf(w)
 const GENERATION = "\u0000generation prompt"
@@ -512,14 +512,14 @@ test("once a budget's thought has ended, <think> is refused for the rest of the 
   assert.equal(open.refused.size, 0)
 })
 
-test("Qwen3.5's generation prompt ends <think>\\n: the newline spends a token, and a zero budget forces nothing, as llama.cpp's", async () => {
+test("Qwen3.5's generation prompt ends <think>\\n: the newline spends a token, and a zero budget forces </think> at once, as llama.cpp master's \"\\n</think>\" does", async () => {
   const NL = id("\n\n")
   const one = scripted([], { ranked: [[id("a")], [id("b")], [id("Hello")]], prompt: [2, 20, THINK, NL] })
   await one.generate(request({ thinking: true, thinkingBudgetTokens: 2 }))
   assert.equal(text(one.messages), "<think>a</think>Hello")
-  const zero = scripted([id("a"), THINK_END, id("Hello")], { prompt: [2, 20, THINK, NL] })
+  const zero = scripted([], { ranked: [[id("a")], [id("Hello")]], prompt: [2, 20, THINK, NL] })
   await zero.generate(request({ thinking: true, thinkingBudgetTokens: 0 }))
-  assert.equal(text(zero.messages), "<think>a</think>Hello")
+  assert.equal(text(zero.messages), "<think></think>Hello")
 })
 
 test("with thinking off, a thought the model opens itself never reaches the reply, whatever budget the request names (a deliberate deviation from llama.cpp)", async () => {
@@ -1199,4 +1199,88 @@ test("LFM3's own budget message, through chat completions to the worker: forced 
   assert.equal(await run({}, [[id("a")], [THINK_END], [id("Hello")], [id(" world")]]), "<think>a</think>Hello world")
   // Thinking off: its budget of 0 is webgllm's own, and takes no message.
   assert.equal(await run({ reasoning_effort: "none", reasoning_budget_tokens: 2 }, [[THINK], [id("a")], [id("Hello")]], [2, 20, 21]), "<think></think>Hello")
+})
+
+test("in the XML format a call's opening marker ends the budget's thought, as llama.cpp's end tags hold it: nothing forced lands in the call's arguments, message or none, on every sampling path, speculative or not", async () => {
+  // llama.cpp master's qwen3-coder handler: thinking_end_tags = { "</think>", "<tool_call>" } (common/parsers/qwen3-coder.cpp),
+  // the reasoning budget's end sequences (tools/server/server-common.cpp, reasoning_budget_end_tags), so the
+  // budget is done at `<tool_call>` and never forces its message or `</think>` into the call.
+  const real = lfm3LikeTokenizer()
+  for (const message of [undefined, " more"])
+    for (const tags of ["special", "LFM3's added tokens"] as const)
+      for (const path of PATHS)
+        for (const speculative of [false, true]) {
+          const label = `message ${JSON.stringify(message)}, ${tags}, ${path.label}, speculative ${speculative}`
+          // A budget of 3 runs out at the city's value: <tool_call>, the function, the parameter.
+          const s = scripted([], { ranked: CALL.map((t) => [t]), prompt: [2, 20, THINK], drafting: speculative })
+          if (tags !== "special") {
+            s.model.tokenizer.isSpecial = real.isSpecial
+            s.model.tokenizer.createStreamDecoder = real.createStreamDecoder
+          }
+          const encode = s.model.tokenizer.encode
+          s.model.tokenizer.encode = ((t: string) => (t === " more" ? [id(" more")] : encode(t))) as typeof encode
+          await s.generate(request({ thinking: true, thinkingBudgetTokens: 3, ...(message && { thinkingBudgetMessage: message }), speculative, tools: [weather], ...path.extra }))
+          assert.equal(s.messages.find((m) => m.type === "error"), undefined, label)
+          assert.equal(text(s.messages), "<think>" + callText, label)
+          const reader = createReplyReader({ format: "lfm3", parseTools: true, tools: [weather], streamToolCalls: false, newId: () => "c" })
+          for (const m of s.messages) if (m.type === "token") reader.push(m.text, m.special)
+          assert.deepEqual(reader.finish({ finishReason: "stop" }).calls.map((c) => [c.name, c.args]), [["get_weather", { city: "Oslo" }]], label)
+          // The call isn't thought: the budget counted nothing, and never ran out.
+          assert.equal(done(s.messages).stats.thinkingTokens, 0, label)
+          assert.equal(done(s.messages).stats.thinkingBudgetExhausted, false, label)
+        }
+})
+
+test("continuing an open thought with thinking off: the prompt's reasoning text doesn't stand in for the close, so </think> is forced first; no reasoning streamed, on every sampling path, speculative or not", async () => {
+  // LFM3's template continuing an assistant message whose reasoning is "a" ends the prompt `<think>a`. The zero budget
+  // starts forcing at `<think>`; "a" isn't the close, so the close is still to force. (llama.cpp master's sampler counts
+  // any prompt token as a forced one, common/reasoning-budget.cpp, REASONING_BUDGET_FORCING: there the thought stays open.)
+  const chat = [{ role: "user" as const, content: "Hi" }, { role: "assistant" as const, content: "", reasoning_content: "a" }]
+  for (const path of PATHS)
+    for (const speculative of [false, true]) {
+      const label = `${path.label}, speculative ${speculative}`
+      const s = scripted([], { ranked: [[id("b")], [id("Hello")], [id(" world")]], prompt: [2, 20, 2, 20, THINK, id("a")], drafting: speculative })
+      await s.generate(request({ chat, thinking: false, speculative, ...path.extra }))
+      assert.equal(s.messages.find((m) => m.type === "error"), undefined, label)
+      assert.equal(text(s.messages), "<think></think>Hello world", label)
+      const reader = createReplyReader({ format: "lfm3", parseTools: false, streamToolCalls: false })
+      const deltas = s.messages.flatMap((m) => (m.type === "token" ? reader.push(m.text, m.special) : []))
+      const all = [...deltas, ...reader.finish({ finishReason: "stop" }).deltas]
+      assert.equal(all.map((d) => ("reasoning_content" in d ? d.reasoning_content : "")).join(""), "", label)
+      assert.equal(all.map((d) => ("content" in d ? d.content : "")).join(""), "Hello world", label)
+      assert.equal(done(s.messages).stats.thinkingTokens, 0, label)
+    }
+})
+
+test("LFM2's tags are text: a <think> written in ordinary tokens opens the budget's thought as the token would (thinking off closes it at once), and once the thought has ended it's refused as the token is; no reasoning either way, on every sampling path, speculative or not", async () => {
+  // LFM2's reply reader reads `<think>` as the reply's first text in any tokens (common/parsers/lfm2.cpp, p.literal);
+  // the budget and the refusal of a new thought must recognize the same opening. (llama.cpp master's budget starts at
+  // the `<think>` token alone, so there a thought opened in text runs unbounded while its parser reads it as reasoning.)
+  const LFM2 = "LiquidAI/LFM2.5-1.2B-Instruct-GGUF"
+  const read = (messages: WorkerResponse[]) => {
+    const reader = createReplyReader({ format: "lfm2", parseTools: false, streamToolCalls: false })
+    const deltas = messages.flatMap((m) => (m.type === "token" ? reader.push(m.text, m.special) : []))
+    const all = [...deltas, ...reader.finish({ finishReason: "stop" }).deltas]
+    return { reasoning: all.map((d) => ("reasoning_content" in d ? d.reasoning_content : "")).join(""), content: all.map((d) => ("content" in d ? d.content : "")).join("") }
+  }
+  for (const path of PATHS)
+    for (const speculative of [false, true]) {
+      const label = `${path.label}, speculative ${speculative}`
+      // Thinking off, a template that leaves the thought out: "<" "thi" "nk>" opens it, the budget of 0 closes it at once.
+      // (The prompt's "< thi nk> hm" drafts the rest after "<".)
+      const spelled = [id("<"), id("thi"), id("nk>"), id(" hm")]
+      const opened = scripted([], { ranked: [...spelled.map((t) => [t]), [id("Hello")], [id(" world")]], prompt: [2, 20, 21, ...spelled, 2, 20, 21], drafting: speculative })
+      await opened.generate(request({ model: LFM2, thinking: false, speculative, ...path.extra }))
+      assert.equal(opened.messages.find((m) => m.type === "error"), undefined, label)
+      assert.equal(text(opened.messages), "<think></think>Hello world", `${label}: opened in text`)
+      assert.deepEqual(read(opened.messages), { reasoning: "", content: "Hello world" }, `${label}: opened in text`)
+      assert.equal(done(opened.messages).stats.thinkingTokens, 0, label)
+      // The prompt ended the thought (thinking off's `<think></think>`): "<" "thi" may be text, but not "nk>" after them,
+      // drafted or not (the prompt's "<think></think>< thi nk> hm" drafts the rest after "<", each draft its own mask).
+      const closed = scripted([], { ranked: [[id("<")], [id("thi")], [id("nk>"), id("Hello")], [id(" world")]], prompt: [2, 20, THINK, THINK_END, ...spelled, 2, 20, THINK, THINK_END], drafting: speculative })
+      await closed.generate(request({ model: LFM2, thinking: false, speculative, ...path.extra }))
+      assert.equal(closed.messages.find((m) => m.type === "error"), undefined, label)
+      assert.equal(text(closed.messages), "<thiHello world", `${label}: after the prompt's close`)
+      assert.deepEqual(read(closed.messages), { reasoning: "", content: "<thiHello world" }, `${label}: after the prompt's close`)
+    }
 })
