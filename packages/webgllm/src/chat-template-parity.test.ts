@@ -161,3 +161,16 @@ test("datetime and date_string as llama.cpp formats them", async () => {
   const { dateVariables } = await import("./tokenizer.js")
   assert.deepEqual(dateVariables(new Date(2026, 11, 5)), { datetime: "Dec 05 2026", date_string: "05 Dec 2026" })
 })
+
+test("system messages stay where they are; a template without a system role gets the first merged into the next", () => {
+  const qwen = withTemplate(TEMPLATES.qwen)
+  const sys: ChatMessage = { role: "system", content: "Be brief." }
+  const hi: ChatMessage = { role: "user", content: "Hi" }
+  assert.match(qwen.applyChatTemplate([sys, hi]), /^<\|im_start\|>system\nBe brief\.<\|im_end\|>/)
+  // As in llama.cpp, Qwen3.5's template refuses a system message after the first.
+  assert.throws(() => qwen.applyChatTemplate([hi, sys]), /System message must be at the beginning/)
+  // A template that never writes a system message's content.
+  const plain = withSource("{% for m in messages %}{% if m.role != 'system' %}[{{ m.role }}:{{ m.content }}]{% endif %}{% endfor %}")
+  assert.equal(plain.applyChatTemplate([sys, hi, sys, hi]), "[user:Be brief.\nHi][user:Hi]", "only the first system message is merged")
+  assert.equal(plain.applyChatTemplate([sys]), "", "dropped when it's the only message")
+})

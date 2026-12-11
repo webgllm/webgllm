@@ -371,6 +371,59 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
     return renderChat(messages, rest)
   }
 
+  /*
+   * What the template does with its input, found once by rendering probe
+   * chats, as llama.cpp's capability checks find it (caps_get,
+   * common/jinja/caps.cpp: the same probe chats and context). llama.cpp
+   * watches which values the template reads; webgllm sees what the render
+   * writes, the closest @huggingface/jinja allows: a value counts as read
+   * where it shows up in the output.
+   */
+  const probe = (messages: Array<Record<string, unknown>>, extra: Record<string, unknown> = {}, tools?: Array<unknown>) => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        return template.render(toJson({ messages, tools: tools ?? [], bos_token: "", eos_token: "", add_generation_prompt: true, ...extra }) as Record<string, unknown>)
+      } catch {
+        // Like llama.cpp: once more with an empty reasoning_content on the assistant turns that lack one.
+        if (attempt > 0 || !messages.some((m) => m.role === "assistant" && !("reasoning_content" in m))) return undefined
+        messages = messages.map((m) => (m.role === "assistant" && !("reasoning_content" in m) ? { ...m, reasoning_content: "" } : m))
+      }
+    }
+    return undefined
+  }
+  let capabilities: { systemRole: boolean } | undefined
+  const caps = () => {
+    if (capabilities) return capabilities
+    const MARK = "WEBGLLM_PROBE_MARKER"
+    const system = probe([{ role: "system", content: MARK }, { role: "user", content: "User message" }])
+    capabilities = {
+      // A template that can't render the probe tells nothing: it keeps llama.cpp's default (true).
+      systemRole: system === undefined || system.includes(MARK)
+    }
+    return capabilities
+  }
+
+  /*
+   * The messages as llama.cpp hands them to the template
+   * (common_chat_templates_apply_jinja, common/chat.cpp): a template without
+   * a system role gets the first message, if it's a system one, merged into
+   * the next with "\n", or dropped when it's the only one.
+   */
+  const prepare = (messages: Array<ChatMessage>): Array<ChatMessage> => {
+    let out = messages
+    if (!caps().systemRole && out[0]?.role === "system") {
+      const [first, second, ...rest] = out
+      if (!second) out = []
+      else {
+        if (typeof first.content !== "string" || typeof second.content !== "string") {
+          throw new TypeError("A system message merged into the next message must be text, as must that message.")
+        }
+        out = [{ ...second, content: first.content + "\n" + second.content }, ...rest]
+      }
+    }
+    return out
+  }
+
   // The model's bos and eos tokens as the template sees them: llama.cpp
   // passes the vocabulary's, "" where it has none (Qwen3.5 has no bos).
   const bosToken = specialTokens.bos === null ? "" : (named.bos_token ?? "")
@@ -399,7 +452,7 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
       ...variables
     } = options
     const inp: Record<string, unknown> = {
-      messages,
+      messages: prepare(messages),
       bos_token: bosToken,
       eos_token: eosToken,
       enable_thinking: enableThinking ?? supportsThinking,

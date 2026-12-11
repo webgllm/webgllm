@@ -149,11 +149,11 @@ function assistantToolTurn(content: string, calls: Array<ParsedToolCall & { id: 
 
 /**
  * OpenAI messages as chat-template messages, as llama.cpp passes them to a
- * chat template: each message as given, its thinking as `reasoning_content`
- * and its tool calls as `tool_calls`, so the template decides what of them
- * it writes. One change: system and developer messages join into one
- * leading system message, since Qwen3.5's template refuses a system message
- * anywhere else.
+ * chat template: each message as given and where it is, developer as
+ * system (common/chat.cpp's map_developer_role_to_system), its thinking as
+ * `reasoning_content` and its tool calls as `tool_calls`, so the template
+ * decides what of them it writes. (A template without a system role gets
+ * the first system message merged into the next: see the tokenizer.)
  */
 export function toChatMessages(
   messages: Array<ChatCompletionMessageParam>,
@@ -161,16 +161,13 @@ export function toChatMessages(
   images = false
 ): Array<ChatMessage> {
   if (!Array.isArray(messages) || messages.length === 0) throw new TypeError("messages must be a non-empty array.")
-  const system: Array<string> = []
   const chat: Array<ChatMessage> = []
   for (const m of messages) {
     switch (m?.role) {
       case "system":
-      case "developer": {
-        const text = contentText(m.content)
-        if (text) system.push(text)
+      case "developer":
+        chat.push({ role: "system", content: contentText(m.content) })
         break
-      }
       case "user":
         chat.push({ role: "user", content: userContent(m.content, images) })
         break
@@ -200,7 +197,7 @@ export function toChatMessages(
         throw unsupported(`Messages with role "${String((m as { role?: unknown })?.role)}" aren't supported.`)
     }
   }
-  return system.length ? [{ role: "system", content: system.join("\n\n") }, ...chat] : chat
+  return chat
 }
 
 function toTools(tools: Array<ChatCompletionTool>): Array<ChatTool> {

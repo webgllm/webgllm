@@ -242,7 +242,7 @@ test("tools and tool_choice", () => {
   assert.deepEqual(bare.generate.tools[0]?.function, { name: "now", description: "", parameters: {} })
 })
 
-test("messages: system and developer join first; parts join; tool calls get object arguments", () => {
+test("messages: system and developer stay where they are; parts join; tool calls get object arguments", () => {
   const chat = toChatMessages([
     { role: "system", content: "Be brief." },
     { role: "user", content: [{ type: "text", text: "Weather " }, { type: "text", text: "in Paris?" }] },
@@ -256,8 +256,9 @@ test("messages: system and developer join first; parts join; tool calls get obje
     { role: "tool", tool_call_id: "call_1", content: "18C" }
   ])
   assert.deepEqual(chat, [
-    { role: "system", content: "Be brief.\n\nUse tools." },
+    { role: "system", content: "Be brief." },
     { role: "user", content: "Weather in Paris?" },
+    { role: "system", content: "Use tools." },
     {
       role: "assistant",
       content: "",
