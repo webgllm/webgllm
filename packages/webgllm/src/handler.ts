@@ -1213,10 +1213,20 @@ async function generate(request: GenerateRequest) {
   const raw = request.prompt !== undefined
   // The request's reasoning effort goes to the template with its variables (see the tokenizer's reasoningEffort).
   const variables = request.reasoningEffort === undefined ? request.templateVariables : { ...request.templateVariables, reasoningEffort: request.reasoningEffort }
+  // Thinking off is off: a budget of 0, whatever budget the request names, so a thought the model opens itself
+  // (LFM3 writes a `<think>` of its own after its template's `<think></think>`) is closed at once and the reply
+  // has no thinking. A deliberate deviation from llama.cpp master, which leaves thinking off out of the budget
+  // (tools/server/server-common.cpp passes the request's budget, -1 by default: no budget sampler) and reads such
+  // a thought into the answer as text. Only where the template has single-token think tags (the budget needs them)
+  // and a chat template frames the reply (a raw prompt has no thinking switch).
+  const { think: thinkTag, thinkEnd: thinkEndTag } = tokenizer.specialTokens
+  const thinkingBudgetTokens = request.thinking === false && !raw && thinkTag !== null && thinkEndTag !== null && thinkTag !== thinkEndTag
+    ? 0
+    : request.thinkingBudgetTokens
   // Past calls as `tool_calls` (a template that doesn't write them drops them, as in llama.cpp),
   // and for LFM3, with thinking off or a zero budget, a space before calls with no text (see withSpaceBeforeCalls).
   const format = modelMeta(request.model).toolFormat ?? "lfm3"
-  const chat = raw ? request.chat : withSpaceBeforeCalls(request.chat, format, request.thinking === false || request.thinkingBudgetTokens === 0)
+  const chat = raw ? request.chat : withSpaceBeforeCalls(request.chat, format, request.thinking === false || thinkingBudgetTokens === 0)
   // A last assistant message is continued (llama.cpp's prefill_assistant, on by default there).
   // (Or as the request says: llama.cpp's continue_final_message and add_generation_prompt.)
   const continues = request.continueFinalMessage ?? (chat?.[chat.length - 1]?.role === "assistant" || undefined)
@@ -1262,7 +1272,7 @@ async function generate(request: GenerateRequest) {
   // (A raw prompt has no chat template's generation prompt.)
   const noBytes = new Uint8Array(0)
   const thinkingBudget = createThinkingBudget(
-    request.thinkingBudgetTokens,
+    thinkingBudgetTokens,
     tokenizer.specialTokens,
     () => raw ? [] : generationPromptTokens(tokenizer, chat, { ...(tools && { tools }), ...templateOptions }),
     (t) => tokenizer.isSpecial(t) || tokenizer.isEndOfGeneration(t) ? noBytes : tokenizer.tokenBytes(t)
@@ -1280,7 +1290,7 @@ async function generate(request: GenerateRequest) {
   // in the XML format, where the template thinks (its preserved tokens hold `<think>`), the reasoning's tags
   // and the call marker that may end it (common/parsers/qwen3-coder.cpp: p.token in think_body and think_close,
   // whether thinking is on or off). LFM2's tags are text there (p.literal, common/parsers/lfm2.cpp): none.
-  const { think: thinkTag, thinkEnd: thinkEndTag, toolCall: callTag } = tokenizer.specialTokens
+  const { toolCall: callTag } = tokenizer.specialTokens
   const answerTags = (modelMeta(request.model).toolFormat ?? "lfm3") !== "lfm2" && thinkTag !== null && tokenizer.preservedTokens.has(thinkTag)
     ? [thinkTag, thinkEndTag, callTag].filter((t): t is number => t !== null)
     : []
