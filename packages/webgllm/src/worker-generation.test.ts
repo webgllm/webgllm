@@ -311,30 +311,28 @@ test("required: a short line may come before the call (llama.cpp PR #33877), no 
   assert.equal(text(line.messages), "Hello" + callText)
 })
 
-test("required: a model that opens its own thought thinks first; a call written in the thinking doesn't let the reply end", async () => {
-  // A whole call inside the thinking: still refused after it, until one in the answer.
-  const script = [THINK, TOOL_CALL, id("a"), TOOL_CALL_END, THINK_END, ...CALL]
+test("required: a model that opens its own thought thinks first; a call written in the thinking ends it and is the call", async () => {
+  // llama.cpp master's qwen3-coder handler: <tool_call> ends the reasoning and starts the call.
+  const script = [THINK, id("a"), ...CALL]
   const thought = scripted(script)
   await thought.generate(request({ tools: [weather], toolChoice: "required", thinking: true }))
-  assert.equal(text(thought.messages), "<think><tool_call>a</tool_call></think>" + callText)
+  assert.equal(text(thought.messages), "<think>a" + callText)
   // The first pick: the thought's opening marker, the call's, or the line before it (the thought is optional).
   assert.ok(allows(thought.stepMasks[0]!, THINK) && allows(thought.stepMasks[0]!, TOOL_CALL) && allows(thought.stepMasks[0]!, id("Hello")) && !allows(thought.stepMasks[0]!, TOOL_CALL_END))
-  // After the thought's close, a line of text or the call's opening marker.
-  assert.ok(allows(thought.stepMasks[5]!, id("Hello")) && allows(thought.stepMasks[5]!, TOOL_CALL) && !allows(thought.stepMasks[5]!, id("<thi")))
-  // Pick i draws token i+1 (pick 0 drew the first). The end is refused through the answer's call, then open.
+  // Inside the call (after its marker), only the call's text.
+  assert.ok(!allows(thought.stepMasks[3]!, id("Hello")) && allows(thought.stepMasks[3]!, id("\n<function=get_weather>\n")))
   const refused = thought.stepMasks.map(blocksEnd)
   assert.deepEqual(refused.slice(0, script.length), Array(script.length).fill(true))
-  assert.equal(refused[script.length], false, "open once the answer's call is closed")
+  assert.equal(refused[script.length], false, "open once the call is closed")
 })
 
 test("required: a close split across ordinary tokens is read as the reply reader reads it", async () => {
-  // A reply the template opens in a thought: a call inside it isn't the call, "</thi"+"nk>" closes it, then the call.
-  const script = [TOOL_CALL, id("a"), TOOL_CALL_END, id("</thi"), id("nk>"), ...CALL]
+  // A reply the template opens in a thought: "</thi"+"nk>" closes it, then a line or the call.
+  const script = [id("a"), id("</thi"), id("nk>"), ...CALL]
   const s = scripted(script, { prompt: [2, 20, THINK] })
   await s.generate(request({ tools: [weather], toolChoice: "required", thinking: true }))
-  assert.equal(text(s.messages), "<think><tool_call>a</tool_call></thi" + "nk>" + callText)
-  // After the split close, a line of text or the call's opening marker.
-  assert.ok(allows(s.stepMasks[5]!, id("Hello")) && allows(s.stepMasks[5]!, TOOL_CALL) && !allows(s.stepMasks[5]!, id("<thi")))
+  assert.equal(text(s.messages), "<think>a</thi" + "nk>" + callText)
+  assert.ok(allows(s.stepMasks[3]!, id("Hello")) && allows(s.stepMasks[3]!, TOOL_CALL) && !allows(s.stepMasks[3]!, id("<thi")))
   const refused = s.stepMasks.map(blocksEnd)
   assert.deepEqual(refused.slice(0, script.length), Array(script.length).fill(true))
   assert.equal(refused[script.length], false)

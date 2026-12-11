@@ -104,3 +104,21 @@ test("the thinking tracker counts the thought's tokens by their own bytes, where
   assert.equal(two.thinking, false)
   assert.equal(two.tokens, 1)
 })
+
+test("with callOpens (the XML format), <tool_call> ends the thinking and starts the answer, as llama.cpp's qwen3-coder reads it", () => {
+  const raw = "<think>I'll check.<tool_call>\n<function=f>\n</function>\n</tool_call>"
+  for (const chunks of [[raw], [...raw]]) {
+    const splitter = createThinkingSplitter({ callOpens: "<tool_call>" })
+    const pieces = [...chunks.flatMap((c) => splitter.push(c)), ...splitter.flush()]
+    assert.equal(pieces.filter((p) => p.kind === "thinking").map((p) => p.text).join(""), "I'll check.")
+    assert.equal(pieces.filter((p) => p.kind === "answer").map((p) => p.text).join(""), "<tool_call>\n<function=f>\n</function>\n</tool_call>")
+  }
+  // Without it (LFM2), the marker is the thought's text.
+  assert.equal(splitThinking("<think>a<tool_call>b</think>c").thinking, "a<tool_call>b")
+  // The tracker ends the thought at the marker's token too.
+  const tracker = createThinkingTracker({ startsInThinking: true, callOpens: "<tool_call>" })
+  tracker.observe("plan")
+  tracker.observe("<tool_call>")
+  assert.equal(tracker.thinking, false)
+  assert.equal(tracker.tokens, 1)
+})

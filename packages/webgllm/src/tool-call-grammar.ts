@@ -573,7 +573,7 @@ export type ToolCallGrammarOptions = {
   eog: ReadonlyArray<number>
   think: number | null
   thinkEnd: number | null
-  /** Whether the reply starts inside a thought (no call is read there). */
+  /** Whether the reply starts inside a thought (LFM2 reads no call there; the XML format's marker ends it). */
   startsInThinking: boolean
   /** A call is required (the reply can't end before one; the handler masks its end). In the XML format, only a short line may come before it (see preamble). */
   required?: boolean
@@ -617,7 +617,10 @@ export class ToolCallGrammar {
   private started = false
 
   constructor(private readonly o: ToolCallGrammarOptions) {
-    this.thinking = createThinkingTracker({ startsInThinking: o.startsInThinking })
+    // In the XML format a call's opening marker ends a thought and starts the call, as llama.cpp master's
+    // qwen3-coder handler has it (thinking_end_tags "</think>", "<tool_call>"; its grammar watches for the marker
+    // from the first token). LFM2's thinking ends at `</think>` alone (common/parsers/lfm2.cpp).
+    this.thinking = createThinkingTracker({ startsInThinking: o.startsInThinking, ...(o.format !== "lfm2" && { callOpens: "<tool_call>" }) })
     this.tools = o.tools.map(toolSchema)
     if (!o.startsInThinking) this.pre = this.freshPreamble()
   }
@@ -817,7 +820,7 @@ export class ToolCallGrammar {
     const s = this.state
     if (s === null) {
       const thinking = this.thinking.thinking
-      if (!thinking && token === this.o.start) {
+      if ((!thinking || this.o.format !== "lfm2") && token === this.o.start) {
         this.state = this.begin()
         this.pre = null
       } else if (!thinking && this.pre) {
@@ -825,7 +828,7 @@ export class ToolCallGrammar {
         const bytes = this.o.vocab.bytes[token] ?? new Uint8Array(0)
         if (bytes.length) this.pre = run(this.pre, bytes)
       }
-      this.thinking.observe(text ?? this.textOf(token))
+      this.thinking.observe(text ?? (token === this.o.start && this.o.format !== "lfm2" ? "<tool_call>" : this.textOf(token)))
       // A thought that closed: the text before the call starts after it.
       if (thinking && !this.thinking.thinking && this.state === null) this.pre = this.freshPreamble()
       return

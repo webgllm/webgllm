@@ -507,7 +507,8 @@ export function createReplyReader(options: {
   streamToolCalls?: boolean
   newId?: () => string
 }) {
-  const thinking = createThinkingSplitter()
+  // In the XML format (LFM3, Qwen3.5) a call's opening marker ends the thinking too (see createThinkingSplitter).
+  const thinking = createThinkingSplitter(options.format && options.format !== "lfm2" ? { callOpens: "<tool_call>" } : {})
   const tools = options.parseTools ? createToolCallSplitter() : null
   const newId = options.newId ?? (() => randomId("call_"))
   const streamer = tools && options.streamToolCalls

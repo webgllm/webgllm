@@ -73,65 +73,60 @@ async function write(g: ToolCallGrammar, tokens: Array<number | string>) {
   }
 }
 
-test("outside a call nothing is constrained; inside a thought, the marker isn't a call", async () => {
+test("outside a call nothing is constrained; in a thought, the XML marker ends it and starts the call (LFM2's doesn't)", async () => {
   const g = grammar("lfm3")
   assert.equal(g.mask(), null)
   g.observe(THINK)
+  for (const c of "plan") g.observe(c.charCodeAt(0))
   g.observe(START)
-  assert.equal(g.calling, false)
-  g.observe(THINK_END)
-  g.observe(START)
-  assert.equal(g.calling, true)
+  assert.equal(g.calling, true, "llama.cpp's qwen3-coder: <tool_call> ends the reasoning")
+  await write(g, ["\n<function=", "get_time", ">\n", "</function>\n", END])
+  const lfm2 = grammar("lfm2")
+  lfm2.observe(THINK)
+  lfm2.observe(START)
+  assert.equal(lfm2.calling, false, "LFM2's reasoning ends at </think> alone")
+  lfm2.observe(THINK_END)
+  lfm2.observe(START)
+  assert.equal(lfm2.calling, true)
 })
 
-test("a <think> opens a thought only where the reply reader opens one: at the start of the reply", async () => {
-  // Text outside a call, one byte or special token at a time (nothing is constrained there).
+test("LFM2: a <think> opens a thought only where the reply reader opens one: at the start of the reply", async () => {
   const say = (g: ToolCallGrammar, parts: Array<number | string>) => {
     for (const part of parts) for (const id of typeof part === "number" ? [part] : [...part].map((c) => c.charCodeAt(0))) g.observe(id)
   }
-  // After answer text, <think> is text to the reader, so a call after it is a call and is held to its tool.
+  // After answer text, <think> is text to the reader, so a call after it is a call.
   for (const think of [THINK, "<think>"]) {
-    const g = grammar("lfm3")
+    const g = grammar("lfm2")
     say(g, ["Hello", think])
     g.observe(START)
     assert.equal(g.calling, true)
-    await write(g, ["\n<function=", "get_weather", ">\n"])
-    await g.ready()
-    assert.ok(!allowed(g.mask(), idOf("</function>\n")), "city is still required")
   }
   // At the start (after whitespace too), it opens a thought, as before.
   for (const lead of ["", " \n"]) {
     for (const think of [THINK, "<think>"]) {
-      const g = grammar("lfm3")
+      const g = grammar("lfm2")
       say(g, [lead, think])
       g.observe(START)
       assert.equal(g.calling, false)
     }
   }
-  // A marker after text that could have begun a tag ("<thi") is answer text too, as the reader reads "<thi<think>".
+  // A marker after text that could have begun a tag ("<thi") is answer text too.
   {
-    const g = grammar("lfm3")
+    const g = grammar("lfm2")
     say(g, ["<thi", THINK])
     g.observe(START)
     assert.equal(g.calling, true)
   }
   // A special token the reader sees as text ("<|im_start|>") before the marker: the marker is answer text.
   {
-    const g = grammar("lfm3")
+    const g = grammar("lfm2")
     g.observe(999, "<|im_start|>")
     g.observe(THINK)
     g.observe(START)
     assert.equal(g.calling, true)
   }
-  // A marker whose decoded text has something before it ("\uFFFD<think>"): answer text, as the reader reads it.
-  {
-    const g = grammar("lfm3")
-    g.observe(THINK, "\uFFFD<think>")
-    g.observe(START)
-    assert.equal(g.calling, true)
-  }
-  // After a thought has closed, another <think> is text too (the reader keeps it in the answer).
-  const g = grammar("lfm3")
+  // After a thought has closed, another <think> is text too.
+  const g = grammar("lfm2")
   say(g, [THINK, "plan", THINK_END, THINK, "x"])
   g.observe(START)
   assert.equal(g.calling, true)

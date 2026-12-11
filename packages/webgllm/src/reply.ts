@@ -83,7 +83,7 @@ export type ReplyPiece = { kind: "thinking" | "answer"; text: string }
  * whitespace; anywhere else it's text, the answer's or the thought's. A
  * `</think>` closes one. A token is the thought's when any of its text is.
  */
-export function createThinkingTracker(o: { startsInThinking: boolean }) {
+export function createThinkingTracker(o: { startsInThinking: boolean; callOpens?: string }) {
   let thinking = o.startsInThinking
   let canThink = !o.startsInThinking
   // The reply's text while a `<think>` still opens a thought.
@@ -153,7 +153,19 @@ export function createThinkingTracker(o: { startsInThinking: boolean }) {
         } else if (!THINK_OPEN.startsWith(lead)) canThink = false
         return
       }
-      if (thinking) thoughtBytes(bytes)
+      if (!thinking) return
+      // A call's opening marker (a token of its own) ends the thought too, where the format says so (see createThinkingSplitter).
+      const call = o.callOpens ? text.indexOf(o.callOpens) : -1
+      if (call >= 0) {
+        if (call > 0) thoughtBytes(utf8.encode(text.slice(0, call)))
+        // (What the thought held back as a possible close was its text.)
+        if (thinking) counted += heldTokens.length
+        thinking = false
+        tail = new Uint8Array(0)
+        heldTokens = []
+        return
+      }
+      thoughtBytes(bytes)
     }
   }
 }
@@ -163,8 +175,14 @@ export function createThinkingTracker(o: { startsInThinking: boolean }) {
  * starts with `<think>` is thinking until `</think>`; the rest is the
  * answer, with any stray close left out. Tags split across tokens are held
  * back until they're complete.
+ *
+ * `callOpens`: a call's opening marker that ends the thinking too, and
+ * starts the answer (the XML format's `<tool_call>`: llama.cpp master's
+ * qwen3-coder handler, common/parsers/qwen3-coder.cpp, ends reasoning at
+ * `</think>` or `<tool_call>`, with tools or without).
  */
-export function createThinkingSplitter() {
+export function createThinkingSplitter(o: { callOpens?: string } = {}) {
+  const ends = o.callOpens ? [THINK_CLOSE, o.callOpens] : [THINK_CLOSE]
   let state: "start" | "thinking" | "answer" = "start"
   let buffer = ""
   let thought = false
@@ -192,9 +210,12 @@ export function createThinkingSplitter() {
           state = "answer"
         }
       } else if (state === "thinking") {
-        const end = buffer.indexOf(THINK_CLOSE)
+        const close = buffer.indexOf(THINK_CLOSE)
+        const call = o.callOpens ? buffer.indexOf(o.callOpens) : -1
+        const byCall = call >= 0 && (close < 0 || call < close)
+        const end = byCall ? call : close
         if (end === -1) {
-          const keep = partialTag(buffer, THINK_CLOSE)
+          const keep = Math.max(...ends.map((tag) => partialTag(buffer, tag)))
           const done = buffer.slice(0, buffer.length - keep)
           buffer = buffer.slice(done.length)
           const text = thought ? done : done.trimStart()
@@ -211,7 +232,8 @@ export function createThinkingSplitter() {
           thought = true
           pieces.push({ kind: "thinking", text })
         }
-        buffer = buffer.slice(end + THINK_CLOSE.length)
+        // (A call's marker stays: it starts the answer's call.)
+        buffer = byCall ? buffer.slice(end) : buffer.slice(end + THINK_CLOSE.length)
         state = "answer"
       } else {
         if (!answered) {
