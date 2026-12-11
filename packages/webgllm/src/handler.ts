@@ -1456,7 +1456,8 @@ async function generate(request: GenerateRequest) {
   let scored: { token: number; of: (token: number) => TokenLogprob } | undefined
   // A token's own bytes: a character split across tokens decodes to nothing alone.
   const logprobEntry = (token: number, logprob: number) => ({
-    token: tokenizer.decode([token]),
+    // (A control token's text is left out, as llama.cpp's server reports it: populate_token_probs, special off.)
+    token: tokenizer.decode([token], { skipSpecialTokens: true }),
     logprob,
     bytes: Array.from(tokenizer.tokenBytes(token))
   })
@@ -1770,7 +1771,8 @@ async function generate(request: GenerateRequest) {
   }
   const firstTokenAt = performance.now()
   stats.firstTokenMs = firstTokenAt - requested
-  const decoder = tokenizer.createStreamDecoder({ skipSpecialTokens: false })
+  // A special token's text only where the chat format preserves it (its think tags, its call markers), as llama.cpp's server writes a reply.
+  const decoder = tokenizer.createStreamDecoder({ special: "preserved" })
   // Any end-of-generation token ends the reply, as llama.cpp's server stops on llama_vocab_is_eog.
   const isEnd = (t: number) => tokenizer.isEndOfGeneration(t)
   // Prompt and reply so far, where drafts are looked up.
