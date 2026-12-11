@@ -15,6 +15,7 @@ import {
 } from "./chat-completions.js"
 import type { StreamDelta } from "./chat-completions.js"
 import { WebGLLMError } from "./errors.js"
+import { tagsIn } from "./reply.js"
 import type { ChatCompletionCreateParams } from "./openai.js"
 import type { RunTimings } from "./protocol.js"
 
@@ -375,9 +376,20 @@ const ids = () => {
   return () => `call_${n++}`
 }
 
+/** Pieces with where special tokens' text starts in each: every XML tag in the whole text is one (see tagsIn), by where it starts. */
+function withTags(pieces: Array<string>): Array<[string, Array<number>]> {
+  const all = tagsIn(pieces.join(""))
+  let at = 0
+  return pieces.map((p) => {
+    const tags = all.filter((t) => t >= at && t < at + p.length).map((t) => t - at)
+    at += p.length
+    return [p, tags]
+  })
+}
+
 function readAll(pieces: Array<string>, options: Parameters<typeof createReplyReader>[0], last: Parameters<ReturnType<typeof createReplyReader>["finish"]>[0] = end) {
   const reader = createReplyReader({ newId: ids(), ...options })
-  const deltas: Array<StreamDelta> = pieces.flatMap((p) => reader.push(p))
+  const deltas: Array<StreamDelta> = withTags(pieces).flatMap(([p, tags]) => reader.push(p, tags))
   const done = reader.finish(last)
   // Unrepaired markup shows as text (repair is tested apart: planRepairs).
   const all: Array<StreamDelta> = [...deltas, ...done.deltas, ...(done.malformed !== undefined ? [{ content: done.malformed }] : [])]
@@ -655,4 +667,28 @@ test("reasoning and text around a call per format, as llama.cpp master's parsers
   assert.equal(lfm2.reasoning, "\nplan\n")
   assert.equal(lfm2.content, "\n\nSure.\n")
   assert.equal(lfm2.toolCalls.length, 1)
+})
+
+test("XML format: <tool_call> opens a call only as a special token's text (llama.cpp's p.token); written in ordinary tokens it's content", () => {
+  const call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>"
+  const read = (tags: Array<number>, pieces = [call]) => {
+    const reader = createReplyReader({ newId: ids(), format: "lfm3", parseTools: true, tools: [weather], streamToolCalls: true })
+    const deltas = pieces.flatMap((p, i) => reader.push(p, i === 0 ? tags : []))
+    const done = reader.finish(end)
+    return { content: [...deltas, ...done.deltas].map((d) => ("content" in d ? d.content : "")).join(""), calls: done.calls, streamed: deltas.filter((d) => "tool_call" in d).length }
+  }
+  // Ordinary tokens: the whole thing is the answer's text, and nothing streams as a call.
+  assert.deepEqual(read([]), { content: call, calls: [], streamed: 0 })
+  // Special tokens: a call.
+  const special = read([0, call.length - "</tool_call>".length])
+  assert.equal(special.content, "")
+  assert.deepEqual(special.calls.map((c) => c.args), [{ city: "Oslo" }])
+  assert.ok(special.streamed > 0)
+  // Its </tool_call> written as text isn't the block's end: the call is cut off there (not closed).
+  const open = read([0])
+  assert.deepEqual(open.calls.map((c) => c.args), [{ city: "Oslo" }])
+  // LFM2's marker is matched as text (p.literal, common/parsers/lfm2.cpp).
+  const lfm2 = createReplyReader({ newId: ids(), format: "lfm2", parseTools: true, tools: [weather] })
+  lfm2.push('<|tool_call_start|>[get_weather(city="Oslo")]<|tool_call_end|>', [])
+  assert.equal(lfm2.finish(end).calls.length, 1)
 })

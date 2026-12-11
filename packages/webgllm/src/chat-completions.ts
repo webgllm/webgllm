@@ -532,24 +532,25 @@ export function createReplyReader(options: {
   const tools = options.parseTools ? createToolCallSplitter(options.format ? { format: options.format } : {}) : null
   const newId = options.newId ?? (() => randomId("call_"))
   const streamer = tools && options.streamToolCalls
-    ? createToolCallStreamer({ tools: options.tools ?? [], parallel: options.parallelToolCalls !== false, newId })
+    ? createToolCallStreamer({ tools: options.tools ?? [], parallel: options.parallelToolCalls !== false, newId, tokenTags: (options.format ?? "lfm3") !== "lfm2" })
     : null
 
   const read = (pieces: ReturnType<typeof thinking.push>, out: Array<StreamDelta>) => {
     for (const piece of pieces) {
       if (piece.kind === "thinking") out.push({ reasoning_content: piece.text })
       else {
-        const text = tools ? tools.push(piece.text) : piece.text
+        const text = tools ? tools.push(piece.text, piece.tags) : piece.text
         if (text) out.push({ content: text })
-        if (streamer && tools?.added) for (const call of streamer.push(tools.added)) out.push({ tool_call: call })
+        if (streamer && tools?.added) for (const call of streamer.push(tools.added, tools.addedTags)) out.push({ tool_call: call })
       }
     }
     return out
   }
 
   return {
-    push(text: string): Array<StreamDelta> {
-      return read(thinking.push(text), [])
+    /** `tags`: where in `text` a special token's text starts (the XML format's tags are those alone, see createThinkingSplitter). */
+    push(text: string, tags?: ReadonlyArray<number>): Array<StreamDelta> {
+      return read(thinking.push(text, tags), [])
     },
     /**
      * The rest of the reply and its tool calls as parsed, not yet checked
@@ -569,9 +570,9 @@ export function createReplyReader(options: {
       // finishReasonOf), and nothing in the reply is repaired (see planRepairs).
       const cut = end.finishReason === "length"
       if (tools) {
-        const { text, markup } = tools.flush()
+        const { text, markup, isTag } = tools.flush()
         if (text) deltas.push({ content: text })
-        calls = markup ? parseToolCalls(markup, cut, options.tools) : []
+        calls = markup ? parseToolCalls(markup, cut, options.tools, isTag) : []
         if (markup && calls.length === 0 && !cut) malformed = markup
       }
       return { deltas, calls, ...(malformed !== undefined && { malformed }), finishReason: end.finishReason }

@@ -75,17 +75,36 @@ function partialBytes(bytes: Uint8Array, needle: Uint8Array) {
   return 0
 }
 
-export type ReplyPiece = { kind: "thinking" | "answer"; text: string }
+/**
+ * A piece of a reply. `tags`: where in `text` a special token's text starts
+ * (the XML format's tags are those alone, see createThinkingSplitter).
+ */
+export type ReplyPiece = { kind: "thinking" | "answer"; text: string; tags?: Array<number> }
+
+/** The XML format's tags (llama.cpp master's qwen3-coder parser matches each with p.token, by token id). */
+export const XML_TAGS = [THINK_OPEN, THINK_CLOSE, "<tool_call>", "</tool_call>"] as const
+
+/**
+ * Tag offsets for text whose every XML tag is a special token's: every
+ * place one is written. For text that didn't come with its tokens (tests,
+ * text the caller wrote).
+ */
+export function tagsIn(text: string): Array<number> {
+  const at: Array<number> = []
+  for (let i = text.indexOf("<"); i >= 0; i = text.indexOf("<", i + 1)) if (XML_TAGS.some((tag) => text.startsWith(tag, i))) at.push(i)
+  return at
+}
 
 /**
  * Whether a reply is inside a thought, token by token, and how many of its
- * tokens are the thought's text, read from the reply's text alone, as the
- * splitter below reads it (a marker token's text is its tag). A `<think>`
- * opens a thought only as the reply's first text, after nothing but
- * whitespace; anywhere else it's text, the answer's or the thought's. A
- * `</think>` closes one. A token is the thought's when any of its text is.
+ * tokens are the thought's text, as the splitter below reads it. A `<think>`
+ * opens a thought only as the reply's first text; anywhere else it's text,
+ * the answer's or the thought's. A `</think>` closes one. With `tags:
+ * "token"` (the XML format) the tags are special tokens alone, passed to
+ * observe as `special`; else (LFM2) they're read from the text, as written
+ * in any tokens, and a token is the thought's when any of its text is.
  */
-export function createThinkingTracker(o: { startsInThinking: boolean; callOpens?: string }) {
+export function createThinkingTracker(o: { startsInThinking: boolean; tags?: "token"; callOpens?: string }) {
   let thinking = o.startsInThinking
   let canThink = !o.startsInThinking
   // The reply's text while a `<think>` still opens a thought.
@@ -143,7 +162,22 @@ export function createThinkingTracker(o: { startsInThinking: boolean; callOpens?
      * which says where a thought opens, and its own bytes, which say what of
      * the thought is whose (the text's, without them).
      */
-    observe(text: string, bytes: Uint8Array = utf8.encode(text)) {
+    observe(text: string, bytes: Uint8Array = utf8.encode(text), special?: string) {
+      if (o.tags === "token") {
+        // The XML format: tags are special tokens alone, as llama.cpp master's qwen3-coder parser matches them
+        // (p.token): a `<think>` token as the reply's first opens a thought, a `</think>` or `<tool_call>` token
+        // ends it; the same characters in ordinary tokens are text.
+        if (canThink) {
+          if (!text) return
+          canThink = false
+          thinking = special === THINK_OPEN && text === THINK_OPEN
+          return
+        }
+        if (!thinking) return
+        if (special === THINK_CLOSE || (o.callOpens !== undefined && special === o.callOpens)) thinking = false
+        else counted++
+        return
+      }
       if (canThink) {
         lead += text
         if (lead.startsWith(THINK_OPEN)) {
@@ -156,17 +190,6 @@ export function createThinkingTracker(o: { startsInThinking: boolean; callOpens?
         return
       }
       if (!thinking) return
-      // A call's opening marker (a token of its own) ends the thought too, where the format says so (see createThinkingSplitter).
-      const call = o.callOpens ? text.indexOf(o.callOpens) : -1
-      if (call >= 0) {
-        if (call > 0) thoughtBytes(utf8.encode(text.slice(0, call)))
-        // (What the thought held back as a possible close was its text.)
-        if (thinking) counted += heldTokens.length
-        thinking = false
-        tail = new Uint8Array(0)
-        heldTokens = []
-        return
-      }
       thoughtBytes(bytes)
     }
   }
@@ -178,31 +201,128 @@ export function createThinkingTracker(o: { startsInThinking: boolean; callOpens?
  * with `<think>` as the reply's very first text; past it, marker-shaped
  * text is the answer's, stray closes and empty blocks included):
  *
- * - The XML format (LFM3, Qwen3.5; common/parsers/qwen3-coder.cpp):
- *   whitespace after `<think>` and after the thought isn't text, nor is one
- *   newline before `</think>`; a thought ends at `</think>` or at a call's
- *   opening `<tool_call>`, which starts the answer. Nothing is trimmed at
- *   the end.
- * - LFM2 (common/parsers/lfm2.cpp): thought and answer exactly as written,
- *   the thought ending at `</think>` alone.
+ * - The XML format (LFM3, Qwen3.5; common/parsers/qwen3-coder.cpp): its
+ *   tags are special tokens, matched by token id (p.token), so the same
+ *   characters written in ordinary tokens are text; `push` gets where in
+ *   each piece a special token's text starts (`tags`). Whitespace after
+ *   `<think>` and after the thought isn't text, nor is one newline before
+ *   `</think>`; a thought ends at `</think>` or at a call's opening
+ *   `<tool_call>`, which starts the answer. Nothing is trimmed at the end.
+ * - LFM2 (common/parsers/lfm2.cpp): tags are matched as text (p.literal),
+ *   in any tokens; thought and answer exactly as written, the thought
+ *   ending at `</think>` alone. Tags split across pieces are held back
+ *   until they're complete.
  *
  * In both, a thought of whitespace alone is none (common/chat-peg-parser.cpp).
- * Tags split across pieces are held back until they're complete.
  */
 export function createThinkingSplitter(o: { format?: ToolFormat } = {}) {
-  const xml = (o.format ?? "lfm3") !== "lfm2"
-  const call = xml ? "<tool_call>" : undefined
-  const ends = xml ? [`\n${THINK_CLOSE}`, THINK_CLOSE, "<tool_call>"] : [THINK_CLOSE]
+  return (o.format ?? "lfm3") !== "lfm2" ? xmlSplitter() : textSplitter()
+}
+
+/** The XML format's splitter (see createThinkingSplitter). */
+function xmlSplitter() {
+  const CALL = "<tool_call>"
+  let state: "start" | "thinking" | "answer" = "start"
+  let buffer = ""
+  /** Where special tokens' text starts in `buffer`. */
+  let tags: Array<number> = []
+  let thought = false
+  let answered = false
+
+  const drop = (n: number) => {
+    buffer = buffer.slice(n)
+    tags = tags.filter((t) => t >= n).map((t) => t - n)
+  }
+  const think = (text: string, pieces: Array<ReplyPiece>) => {
+    if (!thought) text = text.trimStart()
+    if (!text) return
+    thought = true
+    pieces.push({ kind: "thinking", text })
+  }
+  const answer = (pieces: Array<ReplyPiece>) => {
+    let skip = 0
+    if (!answered) while (skip < buffer.length && /\s/.test(buffer[skip] as string) && !tags.includes(skip)) skip++
+    const text = buffer.slice(skip)
+    const at = tags.filter((t) => t >= skip).map((t) => t - skip)
+    buffer = ""
+    tags = []
+    if (!text) return
+    answered = true
+    pieces.push({ kind: "answer", text, ...(at.length && { tags: at }) })
+  }
+  /** The first special token in the buffer whose text is (or may still become) one of `of`. */
+  const firstTag = (of: ReadonlyArray<string>) => {
+    for (const t of tags) {
+      const rest = buffer.slice(t)
+      const tag = of.find((x) => rest.startsWith(x))
+      if (tag) return { at: t, tag }
+      if (of.some((x) => x.startsWith(rest))) return { at: t, tag: null }
+    }
+    return null
+  }
+
+  function push(text: string, at: ReadonlyArray<number> = []): Array<ReplyPiece> {
+    tags.push(...at.map((t) => t + buffer.length))
+    buffer += text
+    const pieces: Array<ReplyPiece> = []
+    for (;;) {
+      if (state === "start") {
+        if (!buffer) return pieces
+        if (tags[0] === 0 && buffer.length < THINK_OPEN.length && THINK_OPEN.startsWith(buffer)) return pieces
+        if (tags[0] === 0 && buffer.startsWith(THINK_OPEN)) {
+          drop(THINK_OPEN.length)
+          state = "thinking"
+        } else state = "answer"
+      } else if (state === "thinking") {
+        const found = firstTag([THINK_CLOSE, CALL])
+        if (!found || found.tag === null) {
+          // (One newline that may come before a `</think>` waits: it isn't the thought's then.)
+          let end = found ? found.at : buffer.length
+          if (!found && buffer.endsWith("\n")) end--
+          if (found && buffer[end - 1] === "\n") end--
+          think(buffer.slice(0, end), pieces)
+          drop(end)
+          return pieces
+        }
+        if (found.tag === THINK_CLOSE) {
+          const text = buffer.slice(0, found.at)
+          think(text.endsWith("\n") ? text.slice(0, -1) : text, pieces)
+          drop(found.at + THINK_CLOSE.length)
+        } else {
+          // (The call's marker stays: it starts the answer's call.)
+          think(buffer.slice(0, found.at), pieces)
+          drop(found.at)
+        }
+        state = "answer"
+      } else {
+        answer(pieces)
+        return pieces
+      }
+    }
+  }
+
+  function flush(): Array<ReplyPiece> {
+    const pieces: Array<ReplyPiece> = []
+    if (state === "thinking") think(buffer, pieces)
+    else if (buffer) answer(pieces)
+    buffer = ""
+    tags = []
+    return pieces
+  }
+
+  return { push, flush }
+}
+
+/** LFM2's splitter: tags as text (see createThinkingSplitter). */
+function textSplitter() {
   let state: "start" | "thinking" | "answer" = "start"
   let buffer = ""
   let thought = false
-  let answered = false
-  // (LFM2: a thought's whitespace, held until text shows it isn't all there is.)
+  // (A thought's whitespace, held until text shows it isn't all there is.)
   let blank = ""
 
   const think = (text: string, pieces: Array<ReplyPiece>) => {
-    if (xml) text = thought ? text : text.trimStart()
-    else if (!thought) {
+    if (!thought) {
       blank += text
       if (!blank.trim()) return
       text = blank
@@ -212,14 +332,9 @@ export function createThinkingSplitter(o: { format?: ToolFormat } = {}) {
     thought = true
     pieces.push({ kind: "thinking", text })
   }
-  const answer = (text: string): Array<ReplyPiece> => {
-    const out = xml && !answered ? text.trimStart() : text
-    if (!out) return []
-    answered = true
-    return [{ kind: "answer", text: out }]
-  }
+  const answer = (text: string): Array<ReplyPiece> => (text ? [{ kind: "answer", text }] : [])
 
-  function push(text: string): Array<ReplyPiece> {
+  function push(text: string, _tags?: ReadonlyArray<number>): Array<ReplyPiece> {
     buffer += text
     const pieces: Array<ReplyPiece> = []
     for (;;) {
@@ -234,23 +349,14 @@ export function createThinkingSplitter(o: { format?: ToolFormat } = {}) {
         }
       } else if (state === "thinking") {
         const close = buffer.indexOf(THINK_CLOSE)
-        const at = call ? buffer.indexOf(call) : -1
-        const byCall = at >= 0 && (close < 0 || at < close)
-        if (close < 0 && !byCall) {
-          const keep = Math.max(...ends.map((tag) => partialTag(buffer, tag)))
+        if (close < 0) {
+          const keep = partialTag(buffer, THINK_CLOSE)
           think(buffer.slice(0, buffer.length - keep), pieces)
           buffer = buffer.slice(buffer.length - keep)
           return pieces
         }
-        if (byCall) {
-          // (The call's marker stays: it starts the answer's call.)
-          think(buffer.slice(0, at), pieces)
-          buffer = buffer.slice(at)
-        } else {
-          const text = buffer.slice(0, close)
-          think(xml && text.endsWith("\n") ? text.slice(0, -1) : text, pieces)
-          buffer = buffer.slice(close + THINK_CLOSE.length)
-        }
+        think(buffer.slice(0, close), pieces)
+        buffer = buffer.slice(close + THINK_CLOSE.length)
         state = "answer"
       } else {
         pieces.push(...answer(buffer))
@@ -268,16 +374,20 @@ export function createThinkingSplitter(o: { format?: ToolFormat } = {}) {
       think(rest, pieces)
       return pieces
     }
-    return rest ? answer(rest) : []
+    return answer(rest)
   }
 
   return { push, flush }
 }
 
-/** Splits thinking from the answer in a whole reply (see createThinkingSplitter). */
-export function splitThinking(text: string, o: { format?: ToolFormat } = {}) {
-  const splitter = createThinkingSplitter(o)
-  const pieces = [...splitter.push(text), ...splitter.flush()]
+/**
+ * Splits thinking from the answer in a whole reply (see createThinkingSplitter).
+ * `tags`: where special tokens' text starts in it (the XML format's tags
+ * are those alone); left out, every XML tag written is one (see tagsIn).
+ */
+export function splitThinking(text: string, o: { format?: ToolFormat; tags?: ReadonlyArray<number> } = {}) {
+  const splitter = createThinkingSplitter(o.format ? { format: o.format } : {})
+  const pieces = [...splitter.push(text, o.tags ?? tagsIn(text)), ...splitter.flush()]
   const join = (kind: ReplyPiece["kind"]) => pieces.filter((p) => p.kind === kind).map((p) => p.text).join("")
   return { thinking: join("thinking"), answer: join("answer") }
 }

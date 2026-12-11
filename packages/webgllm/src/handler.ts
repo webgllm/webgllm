@@ -1514,11 +1514,22 @@ async function generate(request: GenerateRequest) {
     while (spans.length && spans[0].end <= sentChars) out.push(...spans.shift()!.entries)
     return out
   }
+  // Where in the reply's text a special token's text starts, and how much text is posted: each post says where
+  // in its text one starts (the page's reply reader matches the XML format's tags by those, see reply.ts).
+  // (A stop sequence holds back and cuts text, never changes it: what's posted is the text written, so far.)
+  const specialAt: Array<number> = []
+  let written = 0
+  let posted = 0
   const postText = (text: string) => {
-    if (!scoring) return post({ type: "token", id, text })
+    const end = posted + text.length
+    const special: Array<number> = []
+    while (specialAt.length && specialAt[0]! < end) special.push(specialAt.shift()! - posted)
+    posted = end
+    const tagged = special.length ? { special } : {}
+    if (!scoring) return post({ type: "token", id, text, ...tagged })
     sentChars += text.length
     const logprobs = sentEntries()
-    post({ type: "token", id, text, ...(logprobs.length && { logprobs }) })
+    post({ type: "token", id, text, ...(logprobs.length && { logprobs }), ...tagged })
   }
   const sampler = createSampler(
     onGpu ? { ...sampling, repetition_penalty: 1, presence_penalty: 0 } : sampling
@@ -1649,10 +1660,12 @@ async function generate(request: GenerateRequest) {
   // (In the XML format a call's opening marker ends a thought too: see tool-call-grammar.ts.)
   const format = modelMeta(request.model).toolFormat ?? "lfm3"
   const callOpens = format !== "lfm2" ? "<tool_call>" : undefined
-  const thought = createThinkingTracker({ startsInThinking, ...(callOpens && { callOpens }) })
+  // (The XML format's tags are special tokens alone, as llama.cpp's qwen3-coder parser matches them; LFM2's are text.)
+  const thought = createThinkingTracker({ startsInThinking, ...(callOpens && { callOpens, tags: "token" as const }) })
   // In a structured answer's reasoning: the tokens that would close it as text and go on with answer text,
-  // which the schema would never see (see closesWithText).
-  const closingRefused = () => closesWithText(tokenizer, vocab, (t) => tokenizer.isSpecial(t) ? undefined : tokenizer.tokenBytes(t), thought.closing)
+  // which the schema would never see (see closesWithText); LFM2's tags are text (p.literal, common/parsers/lfm2.cpp).
+  // (LFM2 only: the XML format's `</think>` is its special token alone, so text never closes the reasoning there.)
+  const closingRefused = () => callOpens ? [] : closesWithText(tokenizer, vocab, (t) => tokenizer.isSpecial(t) ? undefined : tokenizer.tokenBytes(t), thought.closing)
   const updateAllowed = () => {
     // JSON literals are governed by their grammar. A tool call's mask, where one is being written, decides alone.
     const call = grammar?.mask() ?? null
@@ -1781,8 +1794,10 @@ async function generate(request: GenerateRequest) {
   let callTail = ""
   let callOpen = false
   const callReader = called ? undefined : createThinkingSplitter({ format })
-  /** Sends reply text; false once a stop sequence ended the reply. */
-  const send = (text: string) => {
+  /** Sends reply text (`special`: the special token's text it ends with); false once a stop sequence ended the reply. */
+  const send = (text: string, special?: string) => {
+    if (special) specialAt.push(written + text.length - special.length)
+    written += text.length
     track(text)
     if (!stopFilter) {
       postText(text)
@@ -1798,13 +1813,13 @@ async function generate(request: GenerateRequest) {
   // inside it: say so first, as the model would have, so the thinking
   // reads as thinking.
   if (startsInThinking) {
-    send(THINK_OPEN)
-    callReader?.push(THINK_OPEN)
+    send(THINK_OPEN, THINK_OPEN)
+    callReader?.push(THINK_OPEN, [0])
   }
 
   // A budget forcing its close (a zero budget, after a prompt that opened the thought) forces the first token.
-  // The budget's close, unless an answer's schema or a call being written refuses it: a close written as text ended
-  // the thought for them, not for the budget, and llama.cpp has no token both would allow.
+  // The budget's close, unless an answer's schema or a call being written refuses it: a close written as text (LFM2's
+  // tags are text) ended the thought for them, not for the budget, and llama.cpp has no token both would allow.
   const budgetForced = async () => {
     const forced = thinkingBudget?.forcedToken ?? null
     if (forced === null) return null
@@ -1831,12 +1846,15 @@ async function generate(request: GenerateRequest) {
   const emit = (t: number) => {
     stats.outputTokens++
     // (The token's text as the reply reader gets it, special tokens' included: the grammar reads thinking from it.)
-    const text = isEnd(t) ? "" : decoder.push(t)
-    // The thinking as the reply reader reads it: where a close written in
-    // ordinary tokens ends it, the answer starts (its schema, a budget's
-    // end), as the tool call grammar has it.
+    const { text, special } = isEnd(t) ? { text: "" } : decoder.pushPiece(t)
+    // (Where in its text a special token's starts: the XML format's tags are only those.)
+    const tags = special ? [text.length - special.length] : []
+    // The thinking as the reply reader reads it: where it ends (at the
+    // XML format's special tokens alone; at LFM2's tags written in any
+    // tokens), the answer starts (its schema, a budget's end), as the tool
+    // call grammar has it.
     const thinkingBefore = thought.thinking
-    if (!isEnd(t)) thought.observe(text, tokenizer.tokenBytes(t))
+    if (!isEnd(t)) thought.observe(text, tokenizer.tokenBytes(t), special)
     const closedAsText = thinkingBefore && !thought.thinking
     structured?.observe(t, closedAsText)
     grammar?.observe(t, text)
@@ -1856,24 +1874,32 @@ async function generate(request: GenerateRequest) {
     thinkingBudget?.observe(t)
     // A "required" call is written once the answer has a call's opening
     // marker and then its closing one. What's answer and what's thinking is
-    // read from the text as the reply reader reads it (tags split across
-    // tokens too), so a call the reader counts as thinking never counts here.
+    // read as the reply reader reads it, so a call the reader counts as
+    // thinking never counts here. In the XML format the markers are special
+    // tokens alone; LFM2's are text, split across tokens or not.
     if (!called && callReader && text) {
-      for (const piece of callReader.push(text)) {
+      for (const piece of callReader.push(text, tags)) {
         if (piece.kind !== "answer") continue
+        if (callOpens) {
+          for (const at of piece.tags ?? []) {
+            if (piece.text.startsWith("<tool_call>", at)) callOpen = true
+            else if (callOpen && piece.text.startsWith("</tool_call>", at)) called = true
+          }
+          continue
+        }
         callTail += piece.text
         if (!callOpen) {
-          const at = Math.max(callTail.lastIndexOf("<tool_call>"), callTail.lastIndexOf("<|tool_call_start|>"))
+          const at = callTail.lastIndexOf("<|tool_call_start|>")
           if (at >= 0) {
             callOpen = true
             callTail = callTail.slice(at)
           }
         }
-        if (callOpen && (callTail.includes("</tool_call>") || callTail.includes("<|tool_call_end|>"))) called = true
+        if (callOpen && callTail.includes("<|tool_call_end|>")) called = true
         callTail = callTail.slice(-32)
       }
     }
-    if (text && !send(text)) return false
+    if (text && !send(text, special)) return false
     return stats.outputTokens < maxTokens
   }
   let going = emit(token)

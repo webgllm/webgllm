@@ -4,6 +4,7 @@
  * "done"), and lets a test hold generations open.
  */
 import type { ModelStorage } from "./model-files.js"
+import { tagsIn } from "./reply.js"
 import type { RunTimings, WorkerRequest, WorkerResponse } from "./protocol.js"
 
 export const STATS: RunTimings = {
@@ -91,8 +92,10 @@ export class FakeWorker {
     return this.listeners.message.size + this.listeners.error.size
   }
 
+  /** A message as the worker posts it. Its text's XML tags are special tokens' text, as a model writes them (see tagsIn). */
   emit(data: WorkerResponse) {
-    this.emitOwn({ ...data, webgllm: true })
+    const tagged = data.type === "token" && data.special === undefined && tagsIn(data.text).length ? { special: tagsIn(data.text) } : {}
+    this.emitOwn({ ...data, ...tagged, webgllm: true })
   }
 
   /** A message of the worker's own code: without webgllm's mark, whatever it looks like. */

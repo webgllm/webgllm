@@ -21,7 +21,7 @@
  */
 import type { ChatCompletionChunkToolCall } from "./openai.js"
 import type { ChatTool } from "./tokenizer.js"
-import { firstOf as first, normalizeQuotesToJson, PARAMETER_CLOSE, pythonArgument, readXmlValue, xmlValueTypes } from "./tool-calls.js"
+import { firstOf, normalizeQuotesToJson, PARAMETER_CLOSE, pythonArgument, readXmlValue, xmlValueTypes } from "./tool-calls.js"
 import { toolSchema } from "./tool-schemas.js"
 
 /** A call as it has gone out so far. `closed`: all its arguments have. */
@@ -61,7 +61,8 @@ type State =
 const escaped = (text: string) => JSON.stringify(text).slice(1, -1)
 
 /** Where the longest end of `text` (from `from`) that could start one of `needles` begins. */
-function held(text: string, from: number, needles: ReadonlyArray<string>) {
+function heldText(text: string, from: number, needles: ReadonlyArray<string>) {
+  if (!needles.length) return text.length
   const longest = Math.max(...needles.map((n) => n.length))
   for (let n = Math.min(text.length - from, longest - 1); n > 0; n--) {
     const end = text.slice(text.length - n)
@@ -78,8 +79,28 @@ export function createToolCallStreamer(options: {
   /** Off: only the first call goes out, as only it is kept. */
   parallel: boolean
   newId: () => string
+  /**
+   * The XML format: `<tool_call>` and `</tool_call>` are tags only as special
+   * tokens' text (push's `tags`), as llama.cpp master's qwen3-coder parser
+   * matches them (p.token). Off (LFM2), every one written is.
+   */
+  tokenTags?: boolean
 }) {
   const calls: Array<StreamedCall> = []
+  /** Where special tokens' text starts, counted from the markup's start; and how much of it `m` has dropped. */
+  const tagAt = new Set<number>()
+  let base = 0
+  const isTag = (at: number) => !options.tokenTags || tagAt.has(base + at)
+  const XML_TAGS = [XML_START, XML_END]
+  /** The first of `needles` from `from` (an XML tag only where it's one). */
+  const first = (text: string, from: number, needles: ReadonlyArray<string>) => firstOf(text, from, needles, isTag)
+  /** Where text that may still become one of `needles` starts (an XML tag only where a special token's text does). */
+  const held = (text: string, from: number, needles: ReadonlyArray<string>) => {
+    if (!options.tokenTags) return heldText(text, from, needles)
+    let at = heldText(text, from, needles.filter((n) => !XML_TAGS.includes(n)))
+    for (let i = from; i < at; i++) if (isTag(i) && needles.some((n) => XML_TAGS.includes(n) && n.length > text.length - i && n.startsWith(text.slice(i)))) at = i
+    return at
+  }
   let state: State = { at: "out" }
   /** The markup not yet read (only what may still be needed is kept, so each piece is read once). */
   let m = ""
@@ -460,8 +481,9 @@ export function createToolCallStreamer(options: {
 
   return {
     /** The call markup so far (from its first marker): the deltas it adds. */
-    push(piece: string): Array<ChatCompletionChunkToolCall> {
+    push(piece: string, tags: ReadonlyArray<number> = []): Array<ChatCompletionChunkToolCall> {
       out = []
+      for (const t of tags) tagAt.add(base + m.length + t)
       m += piece
       while (step());
       // Drop what's been read: reading resumes at `pos` (a string or a value from what went out of it).
@@ -474,6 +496,7 @@ export function createToolCallStreamer(options: {
       if (state.at === "string" || state.at === "value") pos = state.sent
       const keep = state.at === "parameter" ? Math.min(pos, state.start) : pos
       if (keep > 0) {
+        base += keep
         m = m.slice(keep)
         pos -= keep
         if ("start" in state) state.start -= keep

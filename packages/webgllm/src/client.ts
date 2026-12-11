@@ -30,7 +30,8 @@ export type WorkerGenerationEnd = {
 }
 
 /** A piece of a reply's raw text, with its tokens' log probabilities when they were asked for. */
-export type OnToken = (text: string, logprobs?: Array<TokenLogprob>) => void
+/** `special`: where in `text` a special token's text starts. */
+export type OnToken = (text: string, logprobs?: Array<TokenLogprob>, special?: Array<number>) => void
 
 type Pending<T> = {
   promise: Promise<T>
@@ -396,7 +397,7 @@ export class ModelWorker {
         this.downloading = null
         break
       case "token":
-        this.generations.get(data.id)?.onToken(data.text, data.logprobs)
+        this.generations.get(data.id)?.onToken(data.text, data.logprobs, data.special)
         break
       case "done": {
         const generation = this.generations.get(data.id)

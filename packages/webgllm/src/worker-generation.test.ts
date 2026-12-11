@@ -73,7 +73,7 @@ const { makeGenerate } = await import(pathToFileURL(outfile).href)
 const EOS = 1, END_OF_TEXT = 7, THINK = 3, THINK_END = 4, TOOL_CALL = 5, TOOL_CALL_END = 6
 const TEXT: Record<number, string> = { [THINK]: "<think>", [THINK_END]: "</think>", [TOOL_CALL]: "<tool_call>", [TOOL_CALL_END]: "</tool_call>" }
 const words = ["Hello", " world", ".", " STOP", " more", "{", "\"city\"", ":", "\"Oslo\"", "}", " hm", "\n\n", "a", "b", "c", "d", "<thi", "nk>", "</thi",
-  "\n<function=get_weather>\n", "<parameter=city>\n", "Oslo", "\n</parameter>\n", "</function>\n", "nk>{"]
+  "\n<function=get_weather>\n", "<parameter=city>\n", "Oslo", "\n</parameter>\n", "</function>\n", "nk>{", "<tool_c", "all>"]
 words.forEach((w, i) => { TEXT[10 + i] = w })
 const id = (w: string) => 10 + words.indexOf(w)
 const GENERATION = "\u0000generation prompt"
@@ -184,7 +184,8 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
     constraintTokenizer: {},
     decode: (ids: ArrayLike<number>) => Array.from(ids, (t) => TEXT[t] ?? "").join(""),
     tokenBytes: (t: number) => new TextEncoder().encode(TEXT[t] ?? ""),
-    createStreamDecoder: () => ({ push: (t: number) => TEXT[t] ?? "", flush: () => "" })
+    // (The special tokens' text, with the flag llama.cpp's tokens carry: the XML format's tags are those alone.)
+    createStreamDecoder: () => ({ push: (t: number) => TEXT[t] ?? "", pushPiece: (t: number) => (t < 10 && TEXT[t] ? { text: TEXT[t]!, special: TEXT[t]! } : { text: TEXT[t] ?? "" }), flush: () => "" })
   }
   const model = { model: "LiquidAI/LFM3-1.7B-GGUF", engine, tokenizer, cached: [] as number[], claimed: 0, prefixes: new PrefixStore(() => {}) }
   // Batches priced as cheap beside a token alone, so drafts are checked as soon as they're found.
@@ -374,13 +375,16 @@ test("required: a model that opens its own thought thinks first; a call written 
   assert.equal(refused[script.length], false, "open once the call is closed")
 })
 
-test("required: a close split across ordinary tokens is read as the reply reader reads it", async () => {
-  // A reply the template opens in a thought: "</thi"+"nk>" closes it, then a line or the call.
-  const script = [id("a"), id("</thi"), id("nk>"), ...CALL]
+test("required: a close written in ordinary tokens doesn't end the thought (llama.cpp's p.token); the </think> token does", async () => {
+  // A reply the template opens in a thought: "</thi"+"nk>" is the thought's text; the call comes after the </think> token.
+  const script = [id("a"), id("</thi"), id("nk>"), THINK_END, ...CALL]
   const s = scripted(script, { prompt: [2, 20, THINK] })
   await s.generate(request({ tools: [weather], toolChoice: "required", thinking: true }))
-  assert.equal(text(s.messages), "<think>a</thi" + "nk>" + callText)
-  assert.ok(allows(s.stepMasks[3]!, id("Hello")) && allows(s.stepMasks[3]!, TOOL_CALL) && !allows(s.stepMasks[3]!, id("<thi")))
+  assert.equal(text(s.messages), "<think>a</thi" + "nk></think>" + callText)
+  // Still thinking after the text-written close: thinking is free.
+  assert.ok(allows(s.stepMasks[3]!, id("<thi")))
+  // After the token: a line of text or the call's opening marker.
+  assert.ok(allows(s.stepMasks[4]!, id("Hello")) && allows(s.stepMasks[4]!, TOOL_CALL) && !allows(s.stepMasks[4]!, id("<thi")))
   const refused = s.stepMasks.map(blocksEnd)
   assert.deepEqual(refused.slice(0, script.length), Array(script.length).fill(true))
   assert.equal(refused[script.length], false)
@@ -434,15 +438,15 @@ test("required with a thinking budget: a drafted token that spends the budget is
   assert.equal(texts[1], texts[0], "the same reply with drafts")
 })
 
-test("a structured answer starts where a close written as text ends the thought, with a thinking budget or without", async () => {
+test("a structured answer starts at the </think> token, not at a close written in ordinary tokens, with a thinking budget or without", async () => {
   const schema = { type: "object", properties: { city: { type: "string" } }, required: ["city"] }
-  for (const thinkingBudgetTokens of [undefined, 3])
+  for (const thinkingBudgetTokens of [undefined, 5])
     for (const speculative of [false, true]) {
       const j = jsonConstraint(id("}"))
-      const s = scripted([id("a"), id("</thi"), id("nk>"), ...json], { constraint: () => j.constraint, prompt: [2, 20, THINK] })
+      const s = scripted([id("a"), id("</thi"), id("nk>"), THINK_END, ...json], { constraint: () => j.constraint, prompt: [2, 20, THINK] })
       await s.generate(request({ outputSchema: schema, thinking: true, thinkingBudgetTokens, speculative }))
       const label = `budget ${thinkingBudgetTokens}, speculative ${speculative}`
-      assert.equal(text(s.messages), "<think>a</thi" + "nk>" + "{\"city\":\"Oslo\"}", label)
+      assert.equal(text(s.messages), "<think>a</thi" + "nk></think>" + "{\"city\":\"Oslo\"}", label)
       // The answer's tokens (and the end), and only those, went through its grammar.
       assert.deepEqual(j.accepted, [...json, EOS], label)
       assert.equal(done(s.messages).finishReason, "stop", label)
@@ -527,23 +531,14 @@ test("a thinking budget above zero leaves the prompt as the template wrote it", 
   assert.equal(text(s.messages), "<think></think>Hello")
 })
 
-test("a structured answer's reasoning can't close as text with answer text in the same token, drafted or not", async () => {
+test("a structured answer's reasoning may write `</think>` in ordinary tokens, answer text after it too: it's the thought's", async () => {
   const schema = { type: "object", properties: { city: { type: "string" } }, required: ["city"] }
-  // After "</thi", "nk>{" would close the thought and write "{" past the schema: refused; "nk>" isn't.
   const j = jsonConstraint(id("}"))
-  const s = scripted([id("a"), id("</thi"), id("nk>"), ...json], { constraint: () => j.constraint, prompt: [2, 20, THINK] })
+  const s = scripted([id("a"), id("</thi"), id("nk>{"), THINK_END, ...json], { constraint: () => j.constraint, prompt: [2, 20, THINK] })
   await s.generate(request({ outputSchema: schema, thinking: true }))
-  assert.ok(!allows(s.stepMasks[2]!, id("nk>{")) && allows(s.stepMasks[2]!, id("nk>")))
-  assert.ok(allows(s.stepMasks[1]!, id("nk>{")), "only after the close's start")
-  // The prompt holds "a b c d </thi nk>{", so a thought of "a b c d" drafts "</thi nk>{ …"; the model would rather write "nk>{".
-  const prompt = [2, 20, id("a"), id("b"), id("c"), id("d"), id("</thi"), id("nk>{"), id("Hello"), 2, 20, THINK]
-  const ranked = [[id("a")], [id("b")], [id("c")], [id("d")], [id("</thi")], [id("nk>{"), id("nk>")], ...json.map((t) => [t])]
-  for (const speculative of [false, true]) {
-    const k = jsonConstraint(id("}"))
-    const d = scripted([], { ranked, drafting: true, prompt, constraint: () => k.constraint })
-    await d.generate(request({ outputSchema: schema, thinking: true, speculative }))
-    assert.equal(text(d.messages), "<think>abcd</thi" + "nk>" + "{\"city\":\"Oslo\"}", `speculative: ${speculative}`)
-  }
+  assert.ok(allows(s.stepMasks[2]!, id("nk>{")))
+  assert.equal(text(s.messages), "<think>a</thi" + "nk>{</think>" + "{\"city\":\"Oslo\"}")
+  assert.deepEqual(j.accepted, [...json, EOS])
 })
 
 test("an output schema with a required or named call is refused", async () => {
@@ -620,13 +615,13 @@ test("the thinking's tokens are counted without a budget too, as the reply reade
   const on = scripted([THINK, id(" hm"), id(" hm"), THINK_END, id("Hello")])
   await on.generate(request({ thinking: true }))
   assert.equal(done(on.messages).stats.thinkingTokens, 2)
-  // A closing tag written as ordinary tokens isn't thinking: none in an empty thought, one beside " hm".
+  // A closing tag written as ordinary tokens is the thought's text (llama.cpp matches the </think> token): the thought goes on.
   const split = scripted([THINK, id("</thi"), id("nk>"), id("Hello")])
   await split.generate(request({ thinking: false }))
-  assert.equal(done(split.messages).stats.thinkingTokens, undefined)
-  const splitOne = scripted([THINK, id(" hm"), id("</thi"), id("nk>"), id("Hello")])
+  assert.equal(done(split.messages).stats.thinkingTokens, 3)
+  const splitOne = scripted([THINK, id(" hm"), id("</thi"), id("nk>"), THINK_END, id("Hello")])
   await splitOne.generate(request({ thinking: false }))
-  assert.equal(done(splitOne.messages).stats.thinkingTokens, 1)
+  assert.equal(done(splitOne.messages).stats.thinkingTokens, 3)
   // Text that only looked like the start of a close is thinking.
   const notClose = scripted([THINK, id("</thi"), id(" hm"), THINK_END, id("Hello")])
   await notClose.generate(request({ thinking: false }))
@@ -792,4 +787,27 @@ test("without logprobs, token messages carry none and nothing is kept for them",
   await s.generate(request({ stop: ["STOP"] }))
   assert.equal(text(s.messages), "Hello ")
   assert.ok(s.messages.every((m) => !("logprobs" in m)))
+})
+
+test("the XML format's call marker is its special token alone: written in ordinary tokens it's text; posts say where special tokens' text starts", async () => {
+  // "<tool_c"+"all>": text, so the call's grammar doesn't take over; the token <tool_call> does.
+  const s = scripted([id("<tool_c"), id("all>"), id("Hello"), ...CALL])
+  await s.generate(request({ tools: [weather] }))
+  assert.equal(text(s.messages), "<tool_call>Hello" + callText)
+  assert.ok(allows(s.stepMasks[2]!, id("Hello")), "no call after the text-written marker")
+  assert.ok(!allows(s.stepMasks[4]!, id("Hello")), "held to the call after the token")
+  // The posts: special offsets only on the special tokens' text.
+  const tokens = s.messages.filter((m): m is Extract<WorkerResponse, { type: "token" }> => m.type === "token")
+  assert.deepEqual(tokens.filter((m) => m.special).map((m) => [m.text, m.special]), [["<tool_call>", [0]], ["</tool_call>", [0]]])
+  // A stop sequence that holds text back still says where in each post a special token's text starts.
+  const held = scripted([id("Hello"), ...CALL])
+  await held.generate(request({ tools: [weather], stop: ["Hello<tool_call>x"] }))
+  let at = 0
+  const starts: Array<number> = []
+  for (const m of held.messages) if (m.type === "token") {
+    for (const t of m.special ?? []) starts.push(at + t)
+    at += m.text.length
+  }
+  const all = text(held.messages)
+  assert.deepEqual(starts, [all.indexOf("<tool_call>"), all.indexOf("</tool_call>")])
 })

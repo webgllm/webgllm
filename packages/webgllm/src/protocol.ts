@@ -262,7 +262,8 @@ export type WorkerResponse =
    */
   | { type: "claim"; id: number; model: string; bytes: number }
   | { type: "phase"; id: string; phase: GenerationPhase }
-  | { type: "token"; id: string; text: string; logprobs?: Array<TokenLogprob> }
+  /** `special`: where in `text` a special token's text starts (a chat format's tags are matched by those, see reply.ts). */
+  | { type: "token"; id: string; text: string; logprobs?: Array<TokenLogprob>; special?: Array<number> }
   | {
       type: "done"
       id: string

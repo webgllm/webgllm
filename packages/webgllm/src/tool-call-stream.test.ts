@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { createReplyReader } from "./chat-completions.js"
+import { tagsIn } from "./reply.js"
 import type { StreamDelta } from "./chat-completions.js"
 import type { ChatCompletionChunkToolCall } from "./openai.js"
 import type { FinishReason } from "./protocol.js"
@@ -32,7 +33,14 @@ const ids = () => {
 function stream(pieces: Array<string>, options: { format?: "lfm2" | "lfm3"; parallel?: boolean; finish?: FinishReason } = {}) {
   const read = (streamToolCalls: boolean) => {
     const reader = createReplyReader({ newId: ids(), parseTools: true, tools, streamToolCalls, format: options.format ?? "lfm3", ...(options.parallel === false && { parallelToolCalls: false }) })
-    const deltas: Array<StreamDelta> = pieces.flatMap((p) => reader.push(p))
+    // (Every XML tag is a special token's text, by where it starts; see tagsIn.)
+    const all = tagsIn(pieces.join(""))
+    let at = 0
+    const deltas: Array<StreamDelta> = pieces.flatMap((p) => {
+      const tags = all.filter((t) => t >= at && t < at + p.length).map((t) => t - at)
+      at += p.length
+      return reader.push(p, tags)
+    })
     const done = reader.finish({ finishReason: options.finish ?? "stop" })
     const toolCalls = reader.toolCalls(done.calls)
     return { deltas, done, toolCalls, unsent: reader.unsent(toolCalls) }

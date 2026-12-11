@@ -347,22 +347,33 @@ function parsePythonic(body: string, block = false) {
 
 
 /** Where a JSON call block's `</tool_call>` starts: the first outside its strings, or -1 where the text ends first. */
-function jsonBlockEnd(text: string, from: number) {
+function jsonBlockEnd(text: string, from: number, isTag?: IsTag) {
   for (let i = from; i < text.length; i++) {
     const c = text[i]
     if (c === '"') {
       for (i++; i < text.length && text[i] !== '"'; i++) if (text[i] === "\\") i++
       if (i >= text.length) return -1
-    } else if (c === "<" && text.startsWith("</tool_call>", i)) return i
+    } else if (c === "<" && text.startsWith("</tool_call>", i) && (!isTag || isTag(i))) return i
   }
   return -1
 }
 
-/** Where in `text`, from `from`, the first of `needles` starts. */
-export function firstOf(text: string, from: number, needles: ReadonlyArray<string>) {
+/**
+ * Whether the text at an offset is a special token's (see ReplyPiece.tags).
+ * The XML format's `<tool_call>` and `</tool_call>` are tags only there, as
+ * llama.cpp master's qwen3-coder parser matches them by token id (p.token);
+ * left out, every one written is.
+ */
+export type IsTag = (at: number) => boolean
+
+const XML_CALL_TAGS = new Set(["<tool_call>", "</tool_call>"])
+
+/** Where in `text`, from `from`, the first of `needles` starts (an XML call tag only where `isTag` says one is). */
+export function firstOf(text: string, from: number, needles: ReadonlyArray<string>, isTag?: IsTag) {
   let found: { at: number; needle: string } | null = null
   for (const needle of needles) {
-    const at = text.indexOf(needle, from)
+    let at = text.indexOf(needle, from)
+    if (isTag && XML_CALL_TAGS.has(needle)) while (at >= 0 && !isTag(at)) at = text.indexOf(needle, at + 1)
     if (at >= 0 && (found === null || at < found.at)) found = { at, needle }
   }
   return found
@@ -396,14 +407,14 @@ export function parameterEnd(text: string, start: number) {
   return { end, after: loose + "</parameter>".length }
 }
 
-function readXmlBlock(text: string, from: number, cut: boolean, tools: ReadonlyArray<ChatTool>) {
+function readXmlBlock(text: string, from: number, cut: boolean, tools: ReadonlyArray<ChatTool>, isTag?: IsTag) {
   const calls: Array<ParsedToolCall> = []
   let pos = from
   // A block that opens with `{` is a JSON call, whatever tags its values quote.
   JSON_BLOCK.lastIndex = from
   if (JSON_BLOCK.test(text)) return null
   for (;;) {
-    const next = firstOf(text, pos, ["<function=", "</tool_call>"])
+    const next = firstOf(text, pos, ["<function=", "</tool_call>"], isTag)
     if (!next) return calls.length ? { calls, end: text.length } : null
     if (next.needle === "</tool_call>") return calls.length ? { calls, end: next.at + next.needle.length } : null
     const tag = FUNCTION_TAG
@@ -422,7 +433,7 @@ function readXmlBlock(text: string, from: number, cut: boolean, tools: ReadonlyA
     let ended = false
     pos = next.at + tagMatch[0].length
     for (;;) {
-      const part = firstOf(text, pos, ["<parameter=", "</function>", "</tool_call>"])
+      const part = firstOf(text, pos, ["<parameter=", "</function>", "</tool_call>"], isTag)
       if (!part) {
         pos = text.length
         break
@@ -483,11 +494,11 @@ function readXmlBlock(text: string, from: number, cut: boolean, tools: ReadonlyA
  * before it stand). `tools`, the offered ones, decide how XML values read
  * (see readXmlBlock).
  */
-export function parseToolCalls(text: string, cut = false, tools: ReadonlyArray<ChatTool> = []): Array<ParsedToolCall> {
+export function parseToolCalls(text: string, cut = false, tools: ReadonlyArray<ChatTool> = [], isTag?: IsTag): Array<ParsedToolCall> {
   const calls: Array<ParsedToolCall> = []
   let pos = 0
   for (;;) {
-    const start = firstOf(text, pos, ["<tool_call>", "<|tool_call_start|>"])
+    const start = firstOf(text, pos, ["<tool_call>", "<|tool_call_start|>"], isTag)
     if (!start) return calls
     const from = start.at + start.needle.length
     if (start.needle === "<|tool_call_start|>") {
@@ -497,7 +508,7 @@ export function parseToolCalls(text: string, cut = false, tools: ReadonlyArray<C
       for (const { complete, ...call } of block.calls) if (complete || !(open && cut)) calls.push(call)
       continue
     }
-    const xml = readXmlBlock(text, from, cut, tools)
+    const xml = readXmlBlock(text, from, cut, tools, isTag)
     if (xml) {
       calls.push(...xml.calls)
       pos = xml.end
@@ -508,7 +519,7 @@ export function parseToolCalls(text: string, cut = false, tools: ReadonlyArray<C
     // that quotes tool markup, so what follows it is read as that string, and dropped with its block.
     JSON_BLOCK.lastIndex = from
     const json = JSON_BLOCK.test(text)
-    const close = json ? jsonBlockEnd(text, from) : text.indexOf("</tool_call>", from)
+    const close = json ? jsonBlockEnd(text, from, isTag) : (firstOf(text, from, ["</tool_call>"], isTag)?.at ?? -1)
     const open = close < 0
     pos = open ? text.length : close + "</tool_call>".length
     if (open && cut) continue
@@ -544,53 +555,76 @@ function partialMarker(text: string, markers: Array<string>) {
 
 /**
  * Splits a streaming answer into the text before the first tool call (shown
- * as it comes) and the tool-call markup after it (parsed at the end).
+ * as it comes) and the tool-call markup after it (parsed at the end). In the
+ * XML format `<tool_call>` opens a call only as a special token's text
+ * (`tags`, see ReplyPiece), as llama.cpp master's qwen3-coder parser matches
+ * it (p.token); LFM2's `<|tool_call_start|>` is matched as text, as its
+ * parser matches it (p.literal, common/parsers/lfm2.cpp).
  */
 export function createToolCallSplitter(o: { markers?: Array<string>; format?: ToolFormat } = {}) {
   const markers = o.markers ?? MARKERS
+  const xml = (o.format ?? "lfm3") !== "lfm2"
   // The XML format: one or two newlines right before a call aren't the text's, as llama.cpp
   // master's qwen3-coder parser reads them (content_end, common/parsers/qwen3-coder.cpp).
-  const newlines = (o.format ?? "lfm3") !== "lfm2" ? 2 : 0
+  const newlines = xml ? 2 : 0
   const trailing = (text: string, end: number) => {
     let n = 0
     while (n < newlines && text[end - 1 - n] === "\n") n++
     return n
   }
   let held = ""
+  /** Where special tokens' text starts in `held`, then in `markup`. */
+  let tags: Array<number> = []
   let markup: string | null = null
   let added = ""
+  let addedTags: Array<number> = []
+  const isTag = (at: number) => !xml || tags.includes(at)
   return {
-    push(text: string) {
+    push(text: string, at: ReadonlyArray<number> = []) {
       if (markup !== null) {
+        tags.push(...at.map((t) => t + (markup as string).length))
         markup += text
         added = text
+        addedTags = [...at]
         return ""
       }
       added = ""
+      addedTags = []
+      tags.push(...at.map((t) => t + held.length))
       held += text
-      const at = Math.min(
-        ...markers.map((m) => held.indexOf(m)).filter((i) => i >= 0)
-      )
-      if (Number.isFinite(at)) {
-        const before = held.slice(0, at - trailing(held, at))
-        markup = added = held.slice(at)
+      const start = firstOf(held, 0, markers, isTag)
+      if (start) {
+        const before = held.slice(0, start.at - trailing(held, start.at))
+        markup = added = held.slice(start.at)
+        tags = tags.filter((t) => t >= start.at).map((t) => t - start.at)
+        addedTags = [...tags]
         held = ""
         return before
       }
-      const partial = partialMarker(held, markers)
+      // (A marker's start waits: LFM2's written as text, or an XML special token's text not yet whole.)
+      const tagged = markers.filter((m) => xml && XML_CALL_TAGS.has(m))
+      const partial = Math.max(
+        partialMarker(held, markers.filter((m) => !tagged.includes(m))),
+        ...tags.filter((t) => tagged.some((m) => m.length > held.length - t && m.startsWith(held.slice(t)))).map((t) => held.length - t)
+      )
       const keep = partial + trailing(held, held.length - partial)
       const out = held.slice(0, held.length - keep)
       held = held.slice(out.length)
+      tags = tags.filter((t) => t >= out.length).map((t) => t - out.length)
       return out
     },
     flush() {
       const rest = held
       held = ""
-      return { text: rest, markup }
+      return { text: rest, markup, isTag: xml ? (at: number) => tags.includes(at) : undefined }
     },
     /** The tool-call markup the last push added. */
     get added() {
       return added
+    },
+    /** Where special tokens' text starts in `added`. */
+    get addedTags() {
+      return addedTags
     }
   }
 }

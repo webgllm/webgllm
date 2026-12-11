@@ -450,10 +450,10 @@ class Completions {
     const end = await abortable(
       this.pool.generate(plan.model, plan.generate, {
         contextLength: this.llm.contextLength,
-        onToken: (text, scored) => {
+        onToken: (text, scored, special) => {
           written = keepTail(written + text)
           if (scored) logprobs.push(...scored)
-          for (const d of reader.push(text)) if (!("tool_call" in d)) deltas.push(d)
+          for (const d of reader.push(text, special)) if (!("tool_call" in d)) deltas.push(d)
         },
         ...(options.onProgress && { onProgress: options.onProgress }),
         ...(options.signal && { signal: options.signal })
@@ -497,9 +497,9 @@ class Completions {
         const end = await abortable(
           this.pool.generate(plan.model, repairRequest(plan, repair), {
             contextLength: this.llm.contextLength,
-            onToken: (text) => {
+            onToken: (text, _scored, special) => {
               written = keepTail(written + text)
-              reader.push(text)
+              reader.push(text, special)
             },
             ...(signal && { signal })
           }),
@@ -539,10 +539,10 @@ class Completions {
       let written = ""
       const ended = await this.pool.generate(plan.model, plan.generate, {
         contextLength: this.llm.contextLength,
-        onToken: (text, scored) => {
+        onToken: (text, scored, special) => {
           written = keepTail(written + text)
           writer.logprobs(scored)
-          emit(...reader.push(text).map((d) => writer.delta(d)))
+          emit(...reader.push(text, special).map((d) => writer.delta(d)))
         },
         ...(options.onProgress && { onProgress: options.onProgress }),
         signal

@@ -620,7 +620,8 @@ export class ToolCallGrammar {
     // In the XML format a call's opening marker ends a thought and starts the call, as llama.cpp master's
     // qwen3-coder handler has it (thinking_end_tags "</think>", "<tool_call>"; its grammar watches for the marker
     // from the first token). LFM2's thinking ends at `</think>` alone (common/parsers/lfm2.cpp).
-    this.thinking = createThinkingTracker({ startsInThinking: o.startsInThinking, ...(o.format !== "lfm2" && { callOpens: "<tool_call>" }) })
+    // (Its tags are special tokens alone there, matched by id as llama.cpp's p.token matches them; LFM2's are text.)
+    this.thinking = createThinkingTracker({ startsInThinking: o.startsInThinking, ...(o.format !== "lfm2" && { callOpens: "<tool_call>", tags: "token" as const }) })
     this.tools = o.tools.map(toolSchema)
     if (!o.startsInThinking) this.pre = this.freshPreamble()
   }
@@ -828,7 +829,9 @@ export class ToolCallGrammar {
         const bytes = this.o.vocab.bytes[token] ?? new Uint8Array(0)
         if (bytes.length) this.pre = run(this.pre, bytes)
       }
-      this.thinking.observe(text ?? (token === this.o.start && this.o.format !== "lfm2" ? "<tool_call>" : this.textOf(token)))
+      const special = token === this.o.think ? "<think>" : token === this.o.thinkEnd ? "</think>" : token === this.o.start && this.o.format !== "lfm2" ? "<tool_call>" : undefined
+      const said = text ?? special ?? this.textOf(token)
+      this.thinking.observe(said, undefined, special)
       // A thought that closed: the text before the call starts after it.
       if (thinking && !this.thinking.thinking && this.state === null) this.pre = this.freshPreamble()
       return

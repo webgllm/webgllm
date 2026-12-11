@@ -1,12 +1,20 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { createThinkingSplitter, createThinkingTracker, splitThinking } from "./reply.js"
+import { createThinkingSplitter, createThinkingTracker, splitThinking, tagsIn } from "./reply.js"
 
 const join = (pieces: Array<{ kind: string; text: string }>, kind: string) => pieces.filter((p) => p.kind === kind).map((p) => p.text).join("")
 
-function streamed(chunks: string[]) {
-  const splitter = createThinkingSplitter()
-  return [...chunks.flatMap(chunk => splitter.push(chunk)), ...splitter.flush()]
+/** Streams `chunks` through the XML format's splitter, every tag in them a special token's text (see tagsIn). */
+function streamed(chunks: string[], o: { format?: "lfm2" | "lfm3" } = {}) {
+  const splitter = createThinkingSplitter(o)
+  const all = tagsIn(chunks.join(""))
+  let at = 0
+  const pieces = chunks.flatMap((chunk) => {
+    const tags = all.filter((t) => t >= at && t < at + chunk.length).map((t) => t - at)
+    at += chunk.length
+    return splitter.push(chunk, tags)
+  })
+  return [...pieces, ...splitter.flush()]
 }
 
 test("XML format (llama.cpp's qwen3-coder): whitespace after <think> and after the thought isn't text, nor one newline before </think>", () => {
@@ -112,20 +120,50 @@ test("the thinking tracker counts the thought's tokens by their own bytes, where
   assert.equal(two.tokens, 1)
 })
 
-test("in the XML format, <tool_call> ends the thinking and starts the answer, as llama.cpp's qwen3-coder reads it", () => {
+test("in the XML format, a <tool_call> token ends the thinking and starts the answer, as llama.cpp's qwen3-coder reads it", () => {
   const raw = "<think>I'll check.<tool_call>\n<function=f>\n</function>\n</tool_call>"
   for (const chunks of [[raw], [...raw]]) {
-    const splitter = createThinkingSplitter({ format: "lfm3" })
-    const pieces = [...chunks.flatMap((c) => splitter.push(c)), ...splitter.flush()]
-    assert.equal(pieces.filter((p) => p.kind === "thinking").map((p) => p.text).join(""), "I'll check.")
-    assert.equal(pieces.filter((p) => p.kind === "answer").map((p) => p.text).join(""), "<tool_call>\n<function=f>\n</function>\n</tool_call>")
+    const pieces = streamed(chunks)
+    assert.equal(join(pieces, "thinking"), "I'll check.")
+    assert.equal(join(pieces, "answer"), "<tool_call>\n<function=f>\n</function>\n</tool_call>")
   }
   // Without it (LFM2), the marker is the thought's text.
   assert.equal(splitThinking("<think>a<tool_call>b</think>c", { format: "lfm2" }).thinking, "a<tool_call>b")
   // The tracker ends the thought at the marker's token too.
-  const tracker = createThinkingTracker({ startsInThinking: true, callOpens: "<tool_call>" })
+  const tracker = createThinkingTracker({ startsInThinking: true, callOpens: "<tool_call>", tags: "token" })
   tracker.observe("plan")
-  tracker.observe("<tool_call>")
+  tracker.observe("<tool_call>", undefined, "<tool_call>")
   assert.equal(tracker.thinking, false)
   assert.equal(tracker.tokens, 1)
+})
+
+test("the XML format's tags are special tokens alone (llama.cpp's p.token): the same characters in ordinary tokens are text", () => {
+  // <think>, </think> and <tool_call> written in ordinary tokens: the answer's text, or the thought's.
+  assert.deepEqual(splitThinking("<think>a</think>b", { tags: [] }), { thinking: "", answer: "<think>a</think>b" })
+  assert.deepEqual(splitThinking("<think>a</think>b</think>c", { tags: [0, 17] }), { thinking: "a</think>b", answer: "c" })
+  assert.deepEqual(splitThinking("<think>a<tool_call>b</think>c", { tags: [0, 20] }), { thinking: "a<tool_call>b", answer: "c" })
+  // Streamed: the text-written close goes out as the thought's at once, not held back.
+  const splitter = createThinkingSplitter()
+  assert.deepEqual(splitter.push("<think>", [0]), [])
+  assert.deepEqual(splitter.push("a</thi"), [{ kind: "thinking", text: "a</thi" }])
+  assert.deepEqual(splitter.push("nk>"), [{ kind: "thinking", text: "nk>" }])
+  assert.deepEqual(splitter.push("</think>", [0]), [])
+  assert.deepEqual(splitter.push(" ok"), [{ kind: "answer", text: "ok" }])
+  // The tracker: a close written as text doesn't end the thought; a </think> token does.
+  const tracker = createThinkingTracker({ startsInThinking: false, callOpens: "<tool_call>", tags: "token" })
+  tracker.observe("<think>", undefined, "<think>")
+  tracker.observe("</thi")
+  tracker.observe("nk>")
+  tracker.observe("<tool_call>")
+  assert.equal(tracker.thinking, true)
+  assert.equal(tracker.closing, 0)
+  tracker.observe("</think>", undefined, "</think>")
+  assert.equal(tracker.thinking, false)
+  assert.equal(tracker.tokens, 3)
+  // A <think> in ordinary tokens opens no thought.
+  const plain = createThinkingTracker({ startsInThinking: false, tags: "token" })
+  plain.observe("<think>")
+  assert.equal(plain.thinking, false)
+  // LFM2's tags are text (p.literal): written in any tokens they're tags.
+  assert.deepEqual(splitThinking("<think>a</think>b", { format: "lfm2", tags: [] }), { thinking: "a", answer: "b" })
 })
