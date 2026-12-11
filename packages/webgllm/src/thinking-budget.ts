@@ -3,20 +3,37 @@
  * (llama.cpp common/reasoning-budget.cpp): idle until a `<think>`, then
  * counting the thought's tokens down; at the budget it waits for a whole
  * UTF-8 character, then forces `</think>`; a `</think>` the model writes
- * ends it early. A later `<think>` starts a fresh budget. Nothing is
- * masked once the thought is closed. Forced delimiters still consume the
- * total output limit.
+ * ends it early, and so does another end tag of the chat format (the XML
+ * format's `<tool_call>`). Forced delimiters still consume the total output
+ * limit. In the reply, the thought it opens, counts and ends with is the
+ * one the reply reader reads (see observe); the generation prompt's tokens
+ * it reads by id, as llama.cpp does (see prefill).
+ *
+ * Once the thought has ended (`ended`), or the reply is past where one
+ * could open, the worker refuses `<think>` for the rest of the reply, so
+ * the budget's end is final. A deliberate
+ * deviation from llama.cpp master, whose sampler re-arms a fresh budget
+ * on a later `<think>` (REASONING_BUDGET_DONE in common_reasoning_budget_accept)
+ * while its chat parsers read only a leading thought as reasoning: the
+ * second thought reached the answer as text, raw tags included.
  */
 type State = "idle" | "counting" | "waiting" | "forcing" | "done"
 
 export class ThinkingBudget {
   private state: State = "idle"
   private remaining: number
-  /** The next of `forced` to force. */
+  /** The next of `forcing` to force. */
   private at = 0
-  /** What's forced at the budget: the chat format's end tag alone, as llama.cpp's server passes it. */
+  /** What's being forced: `forced`, or the rest of a close written as text the budget ran out in (see observe). */
+  private forcing: readonly number[] = []
+  /**
+   * What's forced at the budget: a message's tokens, then the chat format's end tag, as llama.cpp's server
+   * passes them (reasoning_budget_forced, tools/server/server-schema.cpp). The forced tokens don't count.
+   */
   private readonly forced: readonly number[]
   private tokens = 0
+  /** The thought's tokens the generation prompt holds (a continued message's reasoning), which spend the budget too. */
+  private prefilled = 0
   private exhausted = false
 
   constructor(
@@ -24,15 +41,34 @@ export class ThinkingBudget {
     private readonly think: number,
     private readonly thinkEnd: number,
     /** A token's text with special tokens' left out (common_token_to_piece, special off): for the UTF-8 check. */
-    private readonly bytesOf: (token: number) => Uint8Array
+    private readonly bytesOf: (token: number) => Uint8Array,
+    /** The message's tokens, forced before the end tag (llama.cpp's reasoning_budget_message). */
+    message: readonly number[] = [],
+    /**
+     * Other tokens that end the thought, never forced: the chat format's other end tags, as llama.cpp's
+     * server passes them (reasoning_budget_end_tags; the XML format's `<tool_call>`, common/parsers/qwen3-coder.cpp).
+     */
+    private readonly otherEnds: readonly number[] = []
   ) {
     this.remaining = limit
-    this.forced = [thinkEnd]
+    this.forced = [...message, thinkEnd]
+    this.forcing = this.forced
   }
+
+  /** Whether a token ends the thought (llama.cpp's end_matcher, single-token end tags). */
+  private ends(token: number) { return token === this.thinkEnd || this.otherEnds.includes(token) }
+
+  /**
+   * Whether the thought has ended, closed by the budget or by the model (or
+   * by the prompt, as a template with thinking off closes it), or the reply
+   * reader is past where one could open: `<think>` is refused from here on
+   * (see the class).
+   */
+  get ended() { return this.state === "done" }
 
   /** The token the budget forces next (the sampler's other tokens are refused), or null. */
   get forcedToken(): number | null {
-    return this.state === "forcing" && this.at < this.forced.length ? this.forced[this.at]! : null
+    return this.state === "forcing" && this.at < this.forcing.length ? this.forcing[this.at]! : null
   }
 
   /**
@@ -40,17 +76,98 @@ export class ThinkingBudget {
    * the reply (common/sampling.cpp, common_sampler_init): a template that
    * opens the thought starts it counting, and what it writes after the
    * opening counts too (Qwen3.5's "\n" after `<think>`).
+   *
+   * Once it's forcing, a prompt token takes a forced place only if it's the
+   * token forced there (or ends the thought, as "<think></think>" does): the
+   * thought's text a continued message left open (LFM3's `<think>Test` with
+   * a budget of 0) leaves the close still to force. A deliberate deviation
+   * from llama.cpp master, whose sampler counts any token as a forced one
+   * while forcing (common/reasoning-budget.cpp, REASONING_BUDGET_FORCING),
+   * so there "Test" took the close's place and the thought went on unbounded.
    */
   prefill(tokens: Iterable<number>) {
-    for (const token of tokens) this.accept(token)
+    for (const token of tokens) {
+      if (this.state === "forcing" && !this.ends(token) && token !== this.forcing[this.at]) continue
+      this.accept(token)
+    }
+    // (As llama.cpp's prefill spends it: the reply's thought has what's left, whichever way its tokens are counted.)
+    if (this.state === "counting" || this.state === "waiting") this.prefilled = this.limit - this.remaining
   }
 
-  /** A token of the reply. Only emitted tokens count; rejected drafts and pipeline guesses never do. */
-  observe(token: number) {
-    if ((this.state === "counting" || this.state === "waiting") && token !== this.thinkEnd) this.tokens++
-    // (A budget the reply runs out of; one a prompt's own close ended isn't.)
+  /**
+   * A token of the reply, with the thought as the reply reader reads it
+   * after the token (createThinkingTracker: a splitter of the chat format
+   * reading the reply's text): whether the reply is in one or past it, and
+   * how many of the reply's tokens it holds. The budget opens, counts and
+   * ends with that thought, so the two can't disagree: a `<think>` the
+   * reader takes for text opens nothing, and a close it reads ends the
+   * budget. Where the format's tags are special tokens (the XML format's,
+   * matched by id as llama.cpp's qwen3-coder parser does) that's llama.cpp
+   * master's budget, but for a `<think>` past the reply's start: its
+   * sampler starts a budget at that token anywhere and forces a close into
+   * what its parser reads as the answer; here the thought's place is past
+   * (`ended`), and the worker refuses the token. Where they're text
+   * (LFM2's: its reader matches `<think>` and `</think>` written in any
+   * tokens, common/parsers/lfm2.cpp, p.literal), a deliberate deviation
+   * from llama.cpp master too, whose budget matches the tags' tokens alone:
+   * a thought opened in text ran unbounded there while its parser read it
+   * as reasoning, and one closed in text was still counted, its forced
+   * close landing in the answer.
+   *
+   * The thought's end may be the start of a `</think>` written as text
+   * (`closing` bytes of it, in `held` tokens wholly of it): those tokens
+   * aren't the thought's until the reply shows they aren't the close. If
+   * they could take the budget past its end, or the budget runs out with
+   * the start of a close written, the close is completed in text
+   * (`completeClose`: the rest of `</think>`, as tokens), with no message
+   * in the middle of the tag; the reasoning holds no part of it, and the
+   * count is the reader's.
+   */
+  observe(token: number, thought: { thinking: boolean; answering: boolean; tokens: number; held: number; closing: number }, completeClose: (held: number) => readonly number[]) {
     if (this.spent) this.exhausted = true
-    this.accept(token)
+    switch (this.state) {
+      case "idle":
+        if (thought.answering) this.state = "done"
+        if (!thought.thinking) return
+        this.state = "counting"
+        this.count(token, thought, completeClose)
+        return
+      case "done":
+        return
+      case "counting":
+      case "waiting":
+        if (!thought.thinking) {
+          this.tokens = thought.tokens
+          this.state = "done"
+          return
+        }
+        this.count(token, thought, completeClose)
+        return
+      case "forcing":
+        // (The forced tokens don't count; the reader's close, wherever it comes, ends the forcing.)
+        this.at++
+        if (!thought.thinking || this.at >= this.forcing.length) this.state = "done"
+    }
+  }
+
+  /** The thought's tokens so far, as the reader counts them: at the budget, after a whole UTF-8 character, the forcing. */
+  private count(token: number, thought: { tokens: number; held: number; closing: number }, completeClose: (held: number) => readonly number[]) {
+    // (Its tokens the reader knows are the thought's: not those held as the start of a close.)
+    this.tokens = thought.tokens - thought.held
+    this.remaining = this.limit - this.prefilled - this.tokens
+    if (thought.closing > 0) {
+      // Held tokens that turn out not to be the close count all at once: the close is completed before they could.
+      if (this.remaining - thought.held <= 0) {
+        this.state = "forcing"
+        this.forcing = completeClose(thought.closing)
+        this.at = 0
+      }
+      return
+    }
+    if (this.remaining > 0) return
+    // (No thought's token of the reply yet: a budget the opening, or the prompt, has spent forces at once.)
+    if (this.tokens === 0 || utf8Complete(this.bytesOf(token))) this.force()
+    else this.state = "waiting"
   }
 
   private startCounting() {
@@ -61,6 +178,7 @@ export class ThinkingBudget {
 
   private force() {
     this.state = "forcing"
+    this.forcing = this.forced
     this.at = 0
   }
 
@@ -69,13 +187,14 @@ export class ThinkingBudget {
   private accept(token: number) {
     switch (this.state) {
       case "idle":
-      case "done":
-        // A new start tag re-arms a fresh budget: some models write several thoughts.
         if (token === this.think) this.startCounting()
+        return
+      case "done":
+        // Final: the worker refuses a new `<think>` (see the class).
         return
       case "counting":
       case "waiting": {
-        if (token === this.thinkEnd) {
+        if (this.ends(token)) {
           this.state = "done"
           return
         }
@@ -89,9 +208,9 @@ export class ThinkingBudget {
         return
       }
       case "forcing":
-        // (An end tag already in the prompt, as in "<think></think>", ends the forcing too.)
+        // (An end tag already in the prompt, as in "<think></think>", ends the forcing too; so does one a message holds.)
         this.at++
-        if (token === this.thinkEnd || this.at >= this.forced.length) this.state = "done"
+        if (this.ends(token) || this.at >= this.forcing.length) this.state = "done"
     }
   }
 
@@ -126,7 +245,11 @@ export function createThinkingBudget(
   limit: number | undefined,
   markers: { think: number | null; thinkEnd: number | null },
   prefill: () => Iterable<number>,
-  bytesOf: (token: number) => Uint8Array
+  bytesOf: (token: number) => Uint8Array,
+  /** Forced before the end tag at the budget (llama.cpp's reasoning_budget_message, tokenized). */
+  message: readonly number[] = [],
+  /** Other tokens that end the thought (llama.cpp's other reasoning_budget_end_tags), never forced. */
+  otherEnds: readonly number[] = []
 ): ThinkingBudget | null {
   if (limit === undefined) return null
   if (!Number.isSafeInteger(limit) || limit < 0) {
@@ -140,7 +263,7 @@ export function createThinkingBudget(
   ) {
     throw new Error("A thinking budget requires distinct single-token <think> and </think> markers.")
   }
-  const budget = new ThinkingBudget(limit, think, thinkEnd, bytesOf)
+  const budget = new ThinkingBudget(limit, think, thinkEnd, bytesOf, message, otherEnds)
   budget.prefill(prefill())
   return budget
 }

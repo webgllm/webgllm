@@ -1,14 +1,33 @@
 import assert from "node:assert/strict"
 import { describe, test } from "node:test"
-import { createThinkingBudget, generationPromptTokens, utf8Complete } from "./thinking-budget.js"
+import { createThinkingTracker } from "./reply.js"
+import { createThinkingBudget, generationPromptTokens, ThinkingBudget, utf8Complete } from "./thinking-budget.js"
 
 // Synthetic ids: the thinking delimiters, a newline, and text tokens (one ASCII byte each unless given).
 const THINK = 64400, THINK_END = 64401, NL = 10
 const markers = { think: THINK, thinkEnd: THINK_END }
 const bytes: Record<number, number[]> = { [THINK]: [], [THINK_END]: [], 200: [0xe4], 201: [0xb8, 0x80], 202: [0xe4, 0xb8] }
 const bytesOf = (t: number) => Uint8Array.from(bytes[t] ?? [t & 0x7f])
-/** A budget after a generation prompt: LFM3's ends in `<think>`, Qwen3.5's in `<think>\n`, none without thinking. */
-const budget = (limit: number, prefill: number[] = [THINK]) => createThinkingBudget(limit, markers, () => prefill, bytesOf)!
+/**
+ * A budget after a generation prompt (LFM3's ends in `<think>`, Qwen3.5's in `<think>\n`, none without thinking),
+ * fed each token of the reply with the thought as the XML format's reader reads it, as the worker feeds it.
+ */
+const reading = (limit: number, prefill: number[], message: number[] = []) => {
+  const b = createThinkingBudget(limit, markers, () => prefill, bytesOf, message)!
+  const opened = prefill.lastIndexOf(THINK) > prefill.lastIndexOf(THINK_END)
+  const thought = createThinkingTracker({ startsInThinking: opened, format: "lfm3" })
+  const decoder = new TextDecoder()
+  return Object.assign(b, {
+    observe(token: number) {
+      const special = token === THINK ? "<think>" : token === THINK_END ? "</think>" : undefined
+      const bytes = special ? new TextEncoder().encode(special) : bytesOf(token)
+      const text = special ? decoder.decode() + special : decoder.decode(bytes, { stream: true })
+      thought.observe(text, bytes, special)
+      ThinkingBudget.prototype.observe.call(b, token, thought, () => [])
+    }
+  })
+}
+const budget = (limit: number, prefill: number[] = [THINK]) => reading(limit, prefill)
 const drain = (b: ReturnType<typeof budget>) => {
   const forced: number[] = []
   for (let token = b.forcedToken; token !== null; token = b.forcedToken) {
@@ -51,16 +70,22 @@ describe("thinking budget, as llama.cpp's reasoning-budget sampler", () => {
     assert.equal(b.forcedToken, THINK_END)
   })
 
-  test("a new <think> after the close re-arms a fresh budget, and nothing is masked", () => {
+  test("its end is final: ended once the thought closes, by the budget or the model (the worker refuses a new <think>, unlike llama.cpp's re-arm)", () => {
     const b = budget(1)
+    assert.equal(b.ended, false)
     b.observe(65)
+    assert.equal(b.ended, false, "forcing isn't the end yet")
     assert.deepEqual(drain(b), [THINK_END])
+    assert.equal(b.ended, true)
     b.observe(66)
     b.observe(THINK)
-    assert.equal(b.forcedToken, null, "a fresh budget of one")
     b.observe(67)
-    assert.deepEqual(drain(b), [THINK_END])
-    assert.equal(b.stats.thinkingTokens, 2)
+    assert.equal(b.forcedToken, null, "nothing starts again")
+    assert.equal(b.stats.thinkingTokens, 1)
+    const natural = budget(5)
+    natural.observe(65)
+    natural.observe(THINK_END)
+    assert.equal(natural.ended, true)
   })
 
   test("at the budget it waits for a whole UTF-8 character before forcing", () => {
@@ -86,11 +111,24 @@ describe("thinking budget, as llama.cpp's reasoning-budget sampler", () => {
     assert.deepEqual(b.stats, { thinkingTokens: 0, thinkingBudgetTokens: 0, thinkingBudgetExhausted: true })
   })
 
-  test("zero after a prompt ending in <think>\\n forces nothing: the newline used the forcing (Qwen3.5, as llama.cpp)", () => {
+  test("zero after a prompt ending in <think>\\n forces </think> at the first token: the newline isn't the close (Qwen3.5; llama.cpp master forces its \"\\n</think>\" there, the newline its first piece)", () => {
     const b = budget(0, [1, 2, THINK, NL])
-    assert.equal(b.forcedToken, null)
-    b.observe(65)
-    assert.equal(b.forcedToken, null)
+    assert.deepEqual(drain(b), [THINK_END])
+    assert.equal(b.ended, true)
+  })
+
+  test("zero after a continued message's open thought: its text doesn't take the close's place, the close is still forced (llama.cpp master's sampler counts any prompt token as forced, and the thought goes on)", () => {
+    const b = budget(0, [1, THINK, 65, 66])
+    assert.equal(b.ended, false)
+    assert.deepEqual(drain(b), [THINK_END])
+    assert.equal(b.ended, true)
+    assert.equal(b.stats.thinkingTokens, 0)
+    // A prompt that holds the forced tokens themselves has written them: a message's, then the close.
+    const message = reading(0, [THINK, 77], [77, 78])
+    assert.deepEqual(drain(message), [78, THINK_END])
+    const closed = reading(0, [THINK, 65, THINK_END], [77, 78])
+    assert.equal(closed.ended, true)
+    assert.equal(closed.forcedToken, null)
   })
 
   test("the generation prompt's tokens after <think> spend the budget", () => {
@@ -100,13 +138,42 @@ describe("thinking budget, as llama.cpp's reasoning-budget sampler", () => {
     assert.equal(b.stats.thinkingTokens, 1, "the prompt's newline isn't the reply's")
   })
 
-  test("a thought the prompt closed (thinking off) waits for one the model opens", () => {
-    const b = budget(0, [1, THINK, THINK_END])
+  test("a thought the prompt closed (thinking off) has ended before the reply; one the prompt left out hasn't", () => {
+    const closed = budget(0, [1, THINK, THINK_END])
+    assert.equal(closed.ended, true)
+    assert.equal(closed.forcedToken, null)
+    assert.equal(closed.stats.thinkingBudgetExhausted, false)
+    const none = budget(0, [1])
+    assert.equal(none.ended, false)
+    none.observe(THINK)
+    assert.equal(none.forcedToken, THINK_END)
+    assert.deepEqual(drain(none), [THINK_END])
+    assert.equal(none.ended, true)
+  })
+
+  test("a message's tokens are forced before </think>, uncounted, after a whole UTF-8 character (llama.cpp's reasoning_budget_message)", () => {
+    const message = [77, 78]
+    const b = reading(2, [THINK], message)
     b.observe(65)
+    b.observe(200) // an unfinished character: the forcing waits
     assert.equal(b.forcedToken, null)
-    assert.equal(b.stats.thinkingBudgetExhausted, false)
-    b.observe(THINK)
-    assert.equal(b.forcedToken, THINK_END)
+    b.observe(201) // continuation bytes alone: still unfinished, as llama.cpp judges a piece
+    assert.equal(b.forcedToken, null)
+    b.observe(66)
+    assert.deepEqual(drain(b), [77, 78, THINK_END])
+    assert.equal(b.ended, true)
+    assert.deepEqual(b.stats, { thinkingTokens: 4, thinkingBudgetTokens: 2, thinkingBudgetExhausted: true })
+    // Zero after <think>: the message at the first token.
+    const zero = reading(0, [1, THINK], message)
+    assert.deepEqual(drain(zero), [77, 78, THINK_END])
+    // After Qwen3.5's <think>\n the whole message: the newline isn't its first token. (llama.cpp master counts the
+    // newline as the first forced token, so its message loses its first token there.)
+    const qwen = reading(0, [1, THINK, NL], message)
+    assert.deepEqual(drain(qwen), [77, 78, THINK_END])
+    // An end tag in the message ends the forcing there.
+    const tagged = reading(0, [THINK], [77, THINK_END])
+    assert.deepEqual(drain(tagged), [77, THINK_END])
+    assert.equal(tagged.ended, true)
   })
 
   test("a speculative batch stops acceptance immediately at the cap", () => {

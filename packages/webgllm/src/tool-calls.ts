@@ -1111,7 +1111,12 @@ function partialMarker(text: string, markers: Array<string>) {
  * it (p.token); LFM2's `<|tool_call_start|>` is matched as text, as its
  * parser matches it (p.literal, common/parsers/lfm2.cpp).
  */
-export function createToolCallSplitter(o: { markers?: Array<string>; format?: ToolFormat } = {}) {
+export function createToolCallSplitter(o: {
+  markers?: Array<string>
+  format?: ToolFormat
+  /** The call's opening marker, where it is in the answer's text given (its characters, counted from the first). */
+  onTag?: (from: number, to: number) => void
+} = {}) {
   const markers = o.markers ?? MARKERS
   const xml = (o.format ?? "lfm3") !== "lfm2"
   // The XML format: one or two newlines right before a call aren't the text's, as llama.cpp
@@ -1128,9 +1133,14 @@ export function createToolCallSplitter(o: { markers?: Array<string>; format?: To
   let markup: string | null = null
   let added = ""
   let addedTags: Array<number> = []
+  /** How much answer text came, and where a marker it waits on may start in it (-1: none). */
+  let seen = 0
+  let pending = -1
   const isTag = (at: number) => !xml || tags.includes(at)
   return {
     push(text: string, at: ReadonlyArray<number> = []) {
+      seen += text.length
+      pending = -1
       if (markup !== null) {
         tags.push(...at.map((t) => t + (markup as string).length))
         markup += text
@@ -1144,6 +1154,8 @@ export function createToolCallSplitter(o: { markers?: Array<string>; format?: To
       held += text
       const start = firstOf(held, 0, markers, isTag)
       if (start) {
+        const heldFrom = seen - held.length
+        o.onTag?.(heldFrom + start.at, heldFrom + start.at + start.needle.length)
         const before = held.slice(0, start.at - trailing(held, start.at))
         markup = added = held.slice(start.at)
         tags = tags.filter((t) => t >= start.at).map((t) => t - start.at)
@@ -1157,15 +1169,21 @@ export function createToolCallSplitter(o: { markers?: Array<string>; format?: To
         partialMarker(held, markers.filter((m) => !tagged.includes(m))),
         ...tags.filter((t) => tagged.some((m) => m.length > held.length - t && m.startsWith(held.slice(t)))).map((t) => held.length - t)
       )
+      if (partial) pending = seen - partial
       const keep = partial + trailing(held, held.length - partial)
       const out = held.slice(0, held.length - keep)
       held = held.slice(out.length)
       tags = tags.filter((t) => t >= out.length).map((t) => t - out.length)
       return out
     },
+    /** Where a marker it waits on may start in the answer's text (-1: none). */
+    get pending() {
+      return pending
+    },
     flush() {
       const rest = held
       held = ""
+      pending = -1
       return { text: rest, markup, isTag: xml ? (at: number) => tags.includes(at) : undefined }
     },
     /** The tool-call markup the last push added. */

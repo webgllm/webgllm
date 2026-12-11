@@ -30,7 +30,8 @@ import { download, incumbentGpuTuning, previousGpuTuning, readGpuNotes, saveMani
 import { loadTokenizer } from "./tokenizer.js"
 import { ggufVocabIds } from "./end-of-generation.js"
 import type { Tokenizer } from "./tokenizer.js"
-import { closesWithText, createThinkingSplitter, createThinkingTracker, THINK_OPEN } from "./reply.js"
+import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, placeTokens, textOf, THINK_OPEN, thoughtTokens } from "./reply.js"
+import { createReplyReader, readsToolCalls } from "./chat-completions.js"
 import { withSpaceBeforeCalls } from "./tool-calls.js"
 import { callVocab, ToolCallGrammar } from "./tool-call-grammar.js"
 import { createThinkingBudget, generationPromptTokens } from "./thinking-budget.js"
@@ -1213,10 +1214,20 @@ async function generate(request: GenerateRequest) {
   const raw = request.prompt !== undefined
   // The request's reasoning effort goes to the template with its variables (see the tokenizer's reasoningEffort).
   const variables = request.reasoningEffort === undefined ? request.templateVariables : { ...request.templateVariables, reasoningEffort: request.reasoningEffort }
+  // Thinking off is off: a budget of 0, whatever budget the request names, so a thought the model opens itself
+  // (LFM3 writes a `<think>` of its own after its template's `<think></think>`) is closed at once and the reply
+  // has no thinking. A deliberate deviation from llama.cpp master, which leaves thinking off out of the budget
+  // (tools/server/server-common.cpp passes the request's budget, -1 by default: no budget sampler) and reads such
+  // a thought into the answer as text. Only where the template has single-token think tags (the budget needs them)
+  // and a chat template frames the reply (a raw prompt has no thinking switch).
+  const { think: thinkTag, thinkEnd: thinkEndTag } = tokenizer.specialTokens
+  const thinkingBudgetTokens = request.thinking === false && !raw && thinkTag !== null && thinkEndTag !== null && thinkTag !== thinkEndTag
+    ? 0
+    : request.thinkingBudgetTokens
   // Past calls as `tool_calls` (a template that doesn't write them drops them, as in llama.cpp),
   // and for LFM3, with thinking off or a zero budget, a space before calls with no text (see withSpaceBeforeCalls).
   const format = modelMeta(request.model).toolFormat ?? "lfm3"
-  const chat = raw ? request.chat : withSpaceBeforeCalls(request.chat, format, request.thinking === false || request.thinkingBudgetTokens === 0)
+  const chat = raw ? request.chat : withSpaceBeforeCalls(request.chat, format, request.thinking === false || thinkingBudgetTokens === 0)
   // A last assistant message is continued (llama.cpp's prefill_assistant, on by default there).
   // (Or as the request says: llama.cpp's continue_final_message and add_generation_prompt.)
   const continues = request.continueFinalMessage ?? (chat?.[chat.length - 1]?.role === "assistant" || undefined)
@@ -1261,11 +1272,19 @@ async function generate(request: GenerateRequest) {
   // The budget as llama.cpp's reasoning-budget sampler keeps it, fed the generation prompt's tokens first.
   // (A raw prompt has no chat template's generation prompt.)
   const noBytes = new Uint8Array(0)
+  const utf8 = new TextEncoder()
   const thinkingBudget = createThinkingBudget(
-    request.thinkingBudgetTokens,
+    thinkingBudgetTokens,
     tokenizer.specialTokens,
     () => raw ? [] : generationPromptTokens(tokenizer, chat, { ...(tools && { tools }), ...templateOptions }),
-    (t) => tokenizer.isSpecial(t) || tokenizer.isEndOfGeneration(t) ? noBytes : tokenizer.tokenBytes(t)
+    (t) => tokenizer.isSpecial(t) || tokenizer.isEndOfGeneration(t) ? noBytes : tokenizer.tokenBytes(t),
+    // A message before the forced close, tokenized as llama.cpp's server does it (common_tokenize: no BOS, special
+    // tokens' text read as those tokens). Not with thinking off, whose budget of 0 is webgllm's own.
+    request.thinking === false || !request.thinkingBudgetMessage ? [] : tokenizer.encode(request.thinkingBudgetMessage, { addSpecialTokens: false }),
+    // In the XML format a call's opening marker ends the thought for the reply reader and the call's grammar, and
+    // for the budget too, as llama.cpp master's end tags have it (common/parsers/qwen3-coder.cpp: thinking_end_tags
+    // { "</think>", "<tool_call>" }): nothing is forced into the call's arguments. LFM2's end tag is `</think>` alone.
+    format !== "lfm2" && tokenizer.specialTokens.toolCall !== null ? [tokenizer.specialTokens.toolCall] : []
   )
   // LFM2.5 Thinking writes its opening marker itself; its template ends at
   // assistant\n. Seed that expected marker so the answer grammar never suppresses reasoning.
@@ -1273,14 +1292,15 @@ async function generate(request: GenerateRequest) {
   // (A model that always thinks thinks whatever enable_thinking says: effort "none" gives its template false, as llama.cpp does,
   // and its template ignores it; llama.cpp's grammar lets its thought come first either way.)
   const mandatoryThinking = !!reasoning && "levels" in reasoning && !("off" in reasoning.levels)
-  const openThinking = answerSchema !== undefined && !startsInThinking && think !== null &&
+  // (Not after a thought the prompt ended, with a budget: that `<think>` is refused, see thinkRefused.)
+  const openThinking = answerSchema !== undefined && !startsInThinking && think !== null && !thinkingBudget?.ended &&
     (request.thinking === true || mandatoryThinking)
   const schemaAt = performance.now()
   // The tokens llama.cpp's grammar for the answer names as tokens, which its JSON never draws (see StructuredGeneration):
   // in the XML format, where the template thinks (its preserved tokens hold `<think>`), the reasoning's tags
   // and the call marker that may end it (common/parsers/qwen3-coder.cpp: p.token in think_body and think_close,
   // whether thinking is on or off). LFM2's tags are text there (p.literal, common/parsers/lfm2.cpp): none.
-  const { think: thinkTag, thinkEnd: thinkEndTag, toolCall: callTag } = tokenizer.specialTokens
+  const { toolCall: callTag } = tokenizer.specialTokens
   const answerTags = (modelMeta(request.model).toolFormat ?? "lfm3") !== "lfm2" && thinkTag !== null && tokenizer.preservedTokens.has(thinkTag)
     ? [thinkTag, thinkEndTag, callTag].filter((t): t is number => t !== null)
     : []
@@ -1317,6 +1337,8 @@ async function generate(request: GenerateRequest) {
       // A required call: the reply can't end before it; in the XML format, a short line at most before it.
       required: toolPlan.mode === "required",
       opensThinking: !startsInThinking && think !== null && (request.thinking === true || mandatoryThinking),
+      // (Where the template writes `<think>`, its preserved tokens hold it: llama.cpp's supports_reasoning.)
+      thinks: thinkTag !== null && tokenizer.preservedTokens.has(thinkTag),
       json: (schema) => createConstraint({ schema, tokenizer: tokenizer.constraintTokenizer })
     })
     : undefined
@@ -1529,11 +1551,15 @@ async function generate(request: GenerateRequest) {
   const specialAt: Array<number> = []
   let written = 0
   let posted = 0
+  // The page's reply reader, read what's posted as the page reads it: where it shows thought, for the thinking tokens
+  // (see thoughtTokens). (A raw prompt's reply is read as it is: no reader.)
+  const shownReader = raw ? null : createReplyReader({ format: modelMeta(request.model).toolFormat ?? "lfm3", parseTools: false })
   const postText = (text: string) => {
     const end = posted + text.length
     const special: Array<number> = []
     while (specialAt.length && specialAt[0]! < end) special.push(specialAt.shift()! - posted)
     posted = end
+    shownReader?.push(text, special)
     const tagged = special.length ? { special } : {}
     if (!scoring) return post({ type: "token", id, text, ...tagged })
     sentChars += text.length
@@ -1551,6 +1577,20 @@ async function generate(request: GenerateRequest) {
     seen.push(prompt)
     engine.setSeen(seen.entries().map(([token]) => token), vocab)
   } else sampler.see(prompt)
+  // Once a budget applies (any budget, thinking off's 0 too) and its thought has ended, closed by the budget,
+  // by the model or by the prompt (a template's `<think></think>` with thinking off), `<think>` is refused for
+  // the rest of the reply, as a logit bias of -Infinity would refuse it, in every selection and every row. A
+  // deliberate deviation from llama.cpp master: its budget re-arms on a new `<think>` (common/reasoning-budget.cpp,
+  // REASONING_BUDGET_DONE) and its chat parsers read only a leading thought as reasoning (common/chat-auto-parser-
+  // generator.cpp, analyze_reasoning::build_parser), so a thought opened after the first reached the answer as
+  // text, tags and all (LFM3 opens one after a budget's cut, then calls a tool). With no budget nothing is refused.
+  let thinkRefused = false
+  const refuseThinkOnceEnded = () => {
+    if (thinkRefused || !thinkingBudget?.ended || think === null) return
+    thinkRefused = true
+    if (onGpu) engine.refuse(think)
+  }
+  refuseThinkOnceEnded()
   // With a seed, the number each token is drawn with comes from the seed
   // and the token's place in the reply (see seeded-random.ts); else
   // Math.random, as before. Greedy picks don't depend on either.
@@ -1597,7 +1637,8 @@ async function generate(request: GenerateRequest) {
   // call has its own mask.
   const untilCallEnd = (drafts: Array<number>) => {
     // (Nor where a structured answer's reasoning ends in the start of a close written as text: checked token by token.)
-    if (grammar?.holding || (structured && !structured.answering && thought.closing > 0)) return []
+    // (Nor while a refused thought could still open in text: each token's mask takes out what would complete it.)
+    if (grammar?.holding || (structured && !structured.answering && thought.closing > 0) || openingRefusal() !== null) return []
     const opens = grammar ? drafts.indexOf(callStart as number) : -1
     if (opens >= 0) drafts = drafts.slice(0, opens)
     if (called) return drafts
@@ -1665,12 +1706,16 @@ async function generate(request: GenerateRequest) {
     if (endless?.from !== mask) endless = { from: mask, mask: mask.map((word, i) => word & noEnd![i]) }
     return endless.mask
   }
-  // The thinking as the reply reader reads it (where a budget doesn't count its tokens, the count too).
+  // The thinking as the reply reader reads it, a splitter of the reply's format reading the reply's text: what the
+  // budget opens, counts and ends with, what the masks below refuse by, and what a structured answer starts after.
   // (In the XML format a call's opening marker ends a thought too: see tool-call-grammar.ts.)
   const format = modelMeta(request.model).toolFormat ?? "lfm3"
   const callOpens = format !== "lfm2" ? "<tool_call>" : undefined
   // (The XML format's tags are special tokens alone, as llama.cpp's qwen3-coder parser matches them; LFM2's are text.)
-  const thought = createThinkingTracker({ startsInThinking, ...(callOpens && { callOpens, tags: "token" as const }) })
+  const thought = createThinkingTracker({ startsInThinking, format })
+  // The rest of a `</think>` the reply has begun in text, as ordinary tokens: what LFM2's budget forces when it runs
+  // out there (see ThinkingBudget.observe), so the tag is whole and nothing lands in the middle of it.
+  const completeClose = (held: number) => tokenizer.encode("</think>".slice(held), { addSpecialTokens: false })
   // In a structured answer's reasoning: the tokens that would close it and go on with answer text the schema
   // would never see. LFM2's: a close written as text with text after it (see closesWithText); its tags are text
   // (p.literal, common/parsers/lfm2.cpp). The XML format's: its call marker, which ends a thought there but isn't
@@ -1678,11 +1723,34 @@ async function generate(request: GenerateRequest) {
   // (p.until(think_end | p.token("<tool_call>"))), so only `</think>` closes it. (Its `</think>` is its token alone.)
   const callMarker = callOpens && tokenizer.specialTokens.toolCall !== null ? [tokenizer.specialTokens.toolCall] : []
   const closingRefused = () => callOpens ? callMarker : closesWithText(tokenizer, vocab, (t) => tokenizer.isSpecial(t) ? undefined : tokenizer.tokenBytes(t), thought.closing)
+  // While a reply can still open a thought in text (LFM2's tags are text, read at the reply's start in any tokens),
+  // the tokens with which the tracker, as the reply reader, would open one the budget can't take are taken out of
+  // the mask. Once `<think>` is refused (see refuseThinkOnceEnded): every token that completes a `<think>`. With a
+  // budget of 0 not yet ended (thinking off, a template that leaves the thought out): those with text after the tag,
+  // a thought's text the budget would have to close before it (the tag alone is closed at once, as its token is).
+  const openingRefusal = () => {
+    const held = thought.opening
+    if (held === null || !thinkingBudget) return null
+    if (thinkRefused) return { held, trailing: false }
+    return thinkingBudget.limit === 0 && !thinkingBudget.ended ? { held, trailing: true } : null
+  }
+  let unopened: { held: number; trailing: boolean; from: Uint32Array | null; mask: Uint32Array } | undefined
+  const withoutOpening = (mask: Uint32Array | null) => {
+    const refusal = openingRefusal()
+    if (refusal === null) return mask
+    const { held, trailing } = refusal
+    if (unopened?.held !== held || unopened.trailing !== trailing || unopened.from !== mask) {
+      const out = mask ? mask.slice() : new Uint32Array(Math.ceil(vocab / 32)).fill(0xffffffff)
+      for (const t of opensWithText(tokenizer, vocab, (t) => tokenizer.isSpecial(t) ? undefined : tokenizer.tokenBytes(t), held, trailing)) out[t >>> 5] &= ~(1 << (t & 31))
+      unopened = { held, trailing, from: mask, mask: out }
+    }
+    return unopened.mask
+  }
   const updateAllowed = () => {
     // JSON literals are governed by their grammar. A tool call's mask, where one is being written, decides alone.
     const call = grammar?.mask() ?? null
     const open = call ?? (structured ? structured.mask(structured.answering ? undefined : closingRefused()) : null)
-    const mask = !called && noEnd && !structured && !call ? withoutEnd(open) : open
+    const mask = withoutOpening(!called && noEnd && !structured && !call ? withoutEnd(open) : open)
     if (structured?.answering || call || appliedMask !== mask) engine.setAllowedTokens(mask)
     appliedMask = mask
     return mask ?? undefined
@@ -1730,6 +1798,8 @@ async function generate(request: GenerateRequest) {
     // what the model's distribution is, before the sampler's own settings.
     if (processor) logits = processor.processLogits(logits)
     for (const [token, value] of bias) logits[token] += value
+    // (After the caller's bias, which can't bring it back: as the GPU refuses it, see engine.refuse.)
+    if (thinkRefused) logits[think as number] = -Infinity
     const free = mask ? logits.slice() : logits
     if (mask) maskLogits(logits, mask)
     const of = request.logprobs ? logprobsOf(logits, request.topLogprobs ?? 0, logprobEntry) : undefined
@@ -1806,18 +1876,46 @@ async function generate(request: GenerateRequest) {
   let callTail = ""
   let callOpen = false
   const callReader = called ? undefined : createThinkingSplitter({ format })
+  // Each token's place in the reply's text and whether the budget forced it: for the thinking tokens (see thoughtTokens).
+  const replyTokens: Array<{ from: number; to: number; forced: boolean }> = []
+  // (With stop sequences: the text written and not yet posted. Each token's work looks at its own text, never the whole reply's.)
+  let unposted = ""
+  // Tokens whose bytes no text has shown yet, with their places and byte counts (see placeTokens).
+  const undecoded: Array<{ place: { from: number; to: number }; bytes: number; text?: string }> = []
+  // With stop sequences, the page's reply reader, read all the reply as it's written: where its tags and markers are,
+  // and where one it waits on may start (see send). (A raw prompt's reply has none.)
+  const syntaxReader = stopFilter && !raw ? createReplyReader({ format, parseTools: readsToolCalls(request) }) : null
+  // How much of the reply the stop filter has let through.
+  let released = 0
   /** Sends reply text (`special`: the special token's text it ends with); false once a stop sequence ended the reply. */
   const send = (text: string, special?: string) => {
     if (special) specialAt.push(written + text.length - special.length)
     written += text.length
+    if (stopFilter) {
+      unposted += text
+      syntaxReader?.push(text, special ? [text.length - special.length] : [])
+    }
     track(text)
     if (!stopFilter) {
       postText(text)
       return true
     }
     const out = stopFilter.push(text)
-    if (out.text) postText(out.text)
+    released += out.text.length
     stopHit = out.stopped
+    // No piece of a tag is posted while a stop sequence may still cut it, and none at all once one has: text up to
+    // a tag being written waits until the tag is whole, and a stop sequence that matches in a tag (a special token's
+    // text, or LFM2's tags in text), or in the text after one the filter held a tag's end back for, ends the reply
+    // where the tag began. The reader would read the piece as text: with thinking off, "<" of the budget's forced
+    // `</think>` as reasoning. llama.cpp master matches stop strings in forced text too and stops there, streaming
+    // nothing of the tag, though its final message holds the piece as content; webgllm's reply is its stream.
+    const end = syntaxReader ? syntaxReader.outside(released) : released
+    if (end > posted) {
+      const n = end - posted
+      const piece = unposted.slice(0, n)
+      unposted = unposted.slice(n)
+      postText(piece)
+    }
     return !stopHit
   }
   // When the template opens the thinking itself (LFM3 with thinking on ends
@@ -1866,7 +1964,9 @@ async function generate(request: GenerateRequest) {
     // tokens), the answer starts (its schema, a budget's end), as the tool
     // call grammar has it.
     const thinkingBefore = thought.thinking
-    if (!isEnd(t)) thought.observe(text, tokenizer.tokenBytes(t), special)
+    // (A token's own bytes say where its text is: a control token's, none; see placeTokens.)
+    const bytes = special ? utf8.encode(special) : isEnd(t) || tokenizer.isSpecial(t) ? noBytes : tokenizer.tokenBytes(t)
+    if (!isEnd(t)) thought.observe(text, bytes, special)
     const closedAsText = thinkingBefore && !thought.thinking
     structured?.observe(t, closedAsText)
     grammar?.observe(t, text)
@@ -1878,12 +1978,20 @@ async function generate(request: GenerateRequest) {
       sawEos = true
       return false
     }
+    // (A token the budget forced: what it forces next, and the token is that one.)
+    // (A token that decoded to nothing yet holds a character's first bytes: it's placed with the token that completes it.)
+    const place = { from: written, to: written, forced: thinkingBudget?.forcedToken === t }
+    replyTokens.push(place)
+    const own = special ?? textOf(bytes)
+    undecoded.push({ place, bytes: bytes.length, ...(own !== undefined && { text: own }) })
+    if (text) placeTokens(text, written, undecoded.splice(0))
     if (onGpu) for (const [token, state] of seen.push([t], true)) engine.setSeenState(token, state)
     else sampler.see([t], true)
     policy.drawn(t)
     history.push(t)
-    // (A budget counts the thinking's tokens; else the tracker does.)
-    thinkingBudget?.observe(t)
+    // The budget opens, counts and ends with the thought as the reader reads it (see ThinkingBudget.observe).
+    thinkingBudget?.observe(t, thought, completeClose)
+    refuseThinkOnceEnded()
     // A "required" call is written once the answer has a call's opening
     // marker and then its closing one. What's answer and what's thinking is
     // read as the reply reader reads it, so a call the reader counts as
@@ -1952,6 +2060,7 @@ async function generate(request: GenerateRequest) {
     )
     const answeringAtBatchStart = !!structured?.answering
     const holdingAtBatchStart = !!grammar?.holding
+    const refusingAtBatchStart: boolean = thinkRefused
     const preview = structured?.answering ? structured.previewAnswerDrafts(proposed) : undefined
     const drafts = preview?.drafts ?? proposed
     const batch = [token, ...drafts]
@@ -1981,9 +2090,10 @@ async function generate(request: GenerateRequest) {
         break
       }
       // A natural close accepted from a draft activates the answer grammar,
-      // or a required call's (only its opening marker may come next). The
-      // rows after it were computed with the thinking's mask: drawn again.
-      if (drafts.length > 0 && ((!answeringAtBatchStart && structured?.answering) || (!holdingAtBatchStart && grammar?.holding) || (structured && !structured.answering && thought.closing > 0))) {
+      // or a required call's (only its opening marker may come next), and
+      // with a budget refuses `<think>`. The rows after it were computed
+      // with the thinking's mask: drawn again.
+      if (drafts.length > 0 && ((!answeringAtBatchStart && structured?.answering) || (!holdingAtBatchStart && grammar?.holding) || (structured && !structured.answering && thought.closing > 0) || thinkRefused !== refusingAtBatchStart)) {
         constrainedRow = kept - 1
         break
       }
@@ -2036,16 +2146,21 @@ async function generate(request: GenerateRequest) {
   // A guess still pending is for a token that wasn't drawn.
   engine.dropGuess()
   const rest = decoder.flush()
+  if (rest) placeTokens(rest, written, undecoded.splice(0))
   if (rest && !stopHit) send(rest)
-  const held = stopHit ? "" : stopFilter?.flush()
-  if (held) postText(held)
+  // (Without a stop sequence ending it, what was held back, a tag's start too, is the reply's end.)
+  if (!stopHit && unposted) postText(unposted)
   // What's left: tokens whose text never made a message (an unfinished
   // character's); after a stop sequence, nothing past it.
   const unsent = !scoring ? [] : stopHit ? sentEntries() : [...sentEntries(), ...spans.splice(0).flatMap((span) => span.entries), ...waiting]
   if (cacheEnabled) engine.snapshot()
   stats.decodeMs = performance.now() - firstTokenAt
   if (thinkingBudget) Object.assign(stats, thinkingBudget.stats)
-  else if (thought.tokens) stats.thinkingTokens = thought.tokens
+  // The thinking tokens are the tokens of the thought the reader shows, however the reply ended: none for a thought
+  // of whitespace alone, which the reader drops (common/chat-peg-parser.cpp; llama.cpp master reports no count).
+  shownReader?.finish({ finishReason: "stop" })
+  const shown = shownReader ? thoughtTokens(replyTokens, shownReader.reasoning) : 0
+  if (thinkingBudget || callOpens === undefined || shown > 0) stats.thinkingTokens = shown
   // Programs the warm-up missed compile mid-request: worth knowing.
   const compiled = engine.gpu.compiled.count - compiledBefore
   if (compiled > 0) {

@@ -17,6 +17,7 @@ import type { StreamDelta } from "./chat-completions.js"
 import { WebGLLMError } from "./errors.js"
 import { tagsIn } from "./reply.js"
 import type { ChatCompletionCreateParams } from "./openai.js"
+import { LFM3_BUDGET_MESSAGE } from "./model-meta.js"
 import type { RunTimings } from "./protocol.js"
 
 const QWEN = "unsloth/Qwen3.5-2B-GGUF"
@@ -125,19 +126,48 @@ test("reasoning_effort as llama.cpp reads it: \"none\" or \"off\" turns thinking
   assert.equal(code(() => planCompletion({ model: QWEN, messages: hi, reasoning_effort: 1 as never })), "TypeError")
 })
 
-test("the thinking budget: llama.cpp's reasoning_budget_tokens or thinking_budget_tokens; held with thinking off; skipped for a model that doesn't think", () => {
+test("the thinking budget: llama.cpp's reasoning_budget_tokens or thinking_budget_tokens; not passed with thinking off; skipped for a model that doesn't think", () => {
   assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning_budget_tokens: 64 }).generate.thinkingBudgetTokens, 64)
   assert.equal("thinking" in planCompletion({ model: QWEN, messages: hi, reasoning_budget_tokens: 64 }).generate, false, "a budget only")
   assert.equal(planCompletion({ model: QWEN, messages: hi, thinking_budget_tokens: 32 }).generate.thinkingBudgetTokens, 32)
   assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning_budget_tokens: 64, thinking_budget_tokens: 32 }).generate.thinkingBudgetTokens, 64)
-  // With thinking off, a thought the model opens itself is held to it, as llama.cpp passes a budget whenever the template has think tags.
-  assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning_effort: "none", reasoning_budget_tokens: 64 }).generate.thinkingBudgetTokens, 64)
+  // With thinking off the worker holds a thought the model opens itself to 0 (see worker-generation.test.ts): the request's budget isn't passed.
+  const off = planCompletion({ model: QWEN, messages: hi, reasoning_effort: "none", reasoning_budget_tokens: 64 }).generate
+  assert.equal(off.thinking, false)
+  assert.equal("thinkingBudgetTokens" in off, false)
+  // llama.cpp's reasoning_budget_message, with a budget: empty is none; not with thinking off.
+  assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning_budget_tokens: 64, reasoning_budget_message: "Time to answer." }).generate.thinkingBudgetMessage, "Time to answer.")
+  assert.equal("thinkingBudgetMessage" in planCompletion({ model: QWEN, messages: hi, reasoning_budget_tokens: 64, reasoning_budget_message: "" }).generate, false)
+  assert.equal("thinkingBudgetMessage" in planCompletion({ model: QWEN, messages: hi, reasoning_budget_message: "Time to answer." }).generate, false)
+  assert.equal("thinkingBudgetMessage" in planCompletion({ model: QWEN, messages: hi, reasoning_effort: "none", reasoning_budget_tokens: 64, reasoning_budget_message: "Time to answer." }).generate, false)
+  assert.throws(() => planCompletion({ model: QWEN, messages: hi, reasoning_budget_tokens: 64, reasoning_budget_message: 1 as never }), TypeError)
   assert.equal("thinkingBudgetTokens" in planCompletion({ model: QWEN, messages: hi, reasoning_budget_tokens: -1 }).generate, false)
   assert.equal("thinkingBudgetTokens" in planCompletion({ model: LFM2, messages: hi, reasoning_budget_tokens: 64 }).generate, false)
   // OpenRouter's reasoning object isn't llama.cpp's: ignored, as there.
   const openrouter = planCompletion({ model: QWEN, messages: hi, reasoning: { effort: "none", max_tokens: 64 } } as never).generate
   assert.equal("thinking" in openrouter, false)
   assert.equal("thinkingBudgetTokens" in openrouter, false)
+})
+
+test("LFM3's own budget message: forced when a budget above 0 cuts a thought; not at 0, without a budget or with thinking off; the request's message wins and \"\" turns it off; LFM3 text models only", () => {
+  const message = (model: string, extra: Partial<ChatCompletionCreateParams>) => planCompletion({ model, messages: hi, ...extra } as ChatCompletionCreateParams).generate.thinkingBudgetMessage
+  for (const model of [LFM3, "onnx-community/LFM3-1.7B-ONNX"]) {
+    assert.equal(message(model, { reasoning_budget_tokens: 128 }), LFM3_BUDGET_MESSAGE, model)
+    assert.equal(message(model, { reasoning_budget_tokens: 128, reasoning_effort: "high" }), LFM3_BUDGET_MESSAGE, model)
+    // A budget of 0 cuts no thought: the close alone, as before.
+    assert.equal(message(model, { reasoning_budget_tokens: 0 }), undefined, model)
+    assert.equal(message(model, {}), undefined, model)
+    assert.equal(message(model, { reasoning_budget_tokens: -1 }), undefined, model)
+    assert.equal(message(model, { reasoning_effort: "none", reasoning_budget_tokens: 128 }), undefined, model)
+    assert.equal(message(model, { reasoning_budget_tokens: 128, reasoning_budget_message: "Go." }), "Go.", model)
+    assert.equal(message(model, { reasoning_budget_tokens: 128, reasoning_budget_message: "" }), undefined, model)
+    assert.equal(message(model, { reasoning_budget_tokens: 128, reasoning_budget_message: null }), LFM3_BUDGET_MESSAGE, model)
+    // The request's own message at a budget of 0 is forced, as llama.cpp forces it.
+    assert.equal(message(model, { reasoning_budget_tokens: 0, reasoning_budget_message: "Go." }), "Go.", model)
+  }
+  for (const model of [QWEN, LFM2_THINKING, "LiquidAI/LFM3-VL-2B-GGUF", "LiquidAI/LFM3-VL-2B-ONNX"]) {
+    assert.equal(message(model, { reasoning_budget_tokens: 128 }), undefined, model)
+  }
 })
 
 test("chat_template_kwargs go to the template, enable_thinking too, as llama.cpp passes them", () => {

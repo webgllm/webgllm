@@ -185,6 +185,12 @@ export type ChatCompletionCreateParamsBase = {
   /** Another name for `reasoning_budget_tokens`. */
   thinking_budget_tokens?: number | null
   /**
+   * llama.cpp's message written into the thinking when the budget runs
+   * out, before its closing tag (special tokens' text is read as those
+   * tokens). Unset or empty: the closing tag alone.
+   */
+  reasoning_budget_message?: string | null
+  /**
    * True checks automatic and required tool calls against their tools: a bad
    * one (an unknown tool, arguments that fail the schema, markup that doesn't
    * parse) is generated again, with a note to the model on what was wrong,

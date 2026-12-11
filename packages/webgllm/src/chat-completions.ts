@@ -281,6 +281,19 @@ function budgetOf(body: Record<string, unknown>): number | undefined {
 }
 
 /**
+ * llama.cpp's `reasoning_budget_message`: written before the closing tag
+ * when the budget runs out (tools/server/server-schema.cpp); empty is none.
+ * Unset, the model's own (`budgetMessage`, webgllm's), only for a budget
+ * above 0: a budget of 0 cuts no thought.
+ */
+function budgetMessageOf(body: Record<string, unknown>, meta: WebGlModelMeta, budget: number | undefined): string | undefined {
+  const message = body.reasoning_budget_message
+  if (message === undefined || message === null) return budget ? meta.budgetMessage : undefined
+  if (typeof message !== "string") throw new TypeError("reasoning_budget_message must be a string.")
+  return message || undefined
+}
+
+/**
  * OpenAI's `reasoning_effort`, as llama-server reads it: any string. "none"
  * or "off" turns thinking off; the rest only go to the template (see the
  * tokenizer's reasoningEffort).
@@ -429,6 +442,7 @@ export function planCompletion(params: ChatCompletionCreateParams): CompletionPl
   const templateVariables = kwargs.variables
   // A budget for a model that doesn't think is skipped, as llama.cpp skips it for a template without thinking tags.
   const budget = meta.reasoning ? budgetTokens : undefined
+  const budgetMessage = budgetMessageOf(body, meta, budget)
 
   const maxTokens =
     numberField(body, "max_completion_tokens", { min: 0, integer: true }) ??
@@ -461,9 +475,10 @@ export function planCompletion(params: ChatCompletionCreateParams): CompletionPl
     ...(effort !== undefined && { reasoningEffort: effort }),
     ...(continueFinalMessage !== undefined && { continueFinalMessage }),
     ...(!addGenerationPrompt && continueFinalMessage === undefined && { addGenerationPrompt: false }),
-    // A budget applies with thinking switched off too, where the model takes one: a thought the
-    // model opens itself is held to it (llama.cpp passes it whenever the template has think tags).
-    ...(budget !== undefined && (thinking !== false || meta.reasoning?.budget) && { thinkingBudgetTokens: budget }),
+    // With thinking switched off the worker applies a budget of 0, which refuses a `<think>` of the model's own
+    // (a deliberate deviation from llama.cpp, see the handler): a request's budget has nothing to cap.
+    ...(budget !== undefined && thinking !== false && { thinkingBudgetTokens: budget }),
+    ...(budget !== undefined && thinking !== false && budgetMessage !== undefined && { thinkingBudgetMessage: budgetMessage }),
     ...(outputSchema && { outputSchema }),
     ...(maxTokens !== undefined && { maxTokens }),
     ...(stops.length && { stop: stops }),
@@ -481,7 +496,7 @@ export function planCompletion(params: ChatCompletionCreateParams): CompletionPl
     logprobs,
     generate,
     // A JSON answer can't hold markup; "none" reads no calls.
-    parseTools: tools.length > 0 && !outputSchema && toolChoice !== "none",
+    parseTools: readsToolCalls({ tools, outputSchema, toolChoice }),
     parallelToolCalls: body.parallel_tool_calls !== false,
     repairToolCalls: body.repair_tool_calls === true
   }
@@ -508,6 +523,11 @@ export type GenerationEnd = {
   finishReason: WorkerFinishReason
 }
 
+/** Whether a reply's calls are read (its reader's parseTools): tools offered, no JSON answer (which can't hold markup), and a choice that isn't "none". */
+export function readsToolCalls(o: { tools?: ReadonlyArray<unknown>; outputSchema?: object | undefined; toolChoice?: ToolChoice | undefined }) {
+  return (o.tools?.length ?? 0) > 0 && !o.outputSchema && (o.toolChoice ?? "auto") !== "none"
+}
+
 /**
  * Reads the worker's raw text as it streams: thinking into
  * `reasoning_content`, the answer into `content` (shown as it comes, up to
@@ -527,9 +547,25 @@ export function createReplyReader(options: {
   streamToolCalls?: boolean
   newId?: () => string
 }) {
+  // Where in the reply's text the reader reads tags and markers (in order), where it shows thought, and where its
+  // answer starts (see outside and reasoning).
+  const syntax: Array<[number, number]> = []
+  const thought: Array<[number, number]> = []
+  let answerFrom = 0
   // Thinking and answer as llama.cpp reads them in the model's format (see createThinkingSplitter).
-  const thinking = createThinkingSplitter(options.format ? { format: options.format } : {})
-  const tools = options.parseTools ? createToolCallSplitter(options.format ? { format: options.format } : {}) : null
+  const thinking = createThinkingSplitter({
+    ...(options.format && { format: options.format }),
+    onTag: (from, to) => { syntax.push([from, to]) },
+    onThought: (from, to) => {
+      const last = thought[thought.length - 1]
+      if (last && last[1] === from) last[1] = to
+      else thought.push([from, to])
+    },
+    onAnswer: (from) => { answerFrom = from }
+  })
+  const tools = options.parseTools
+    ? createToolCallSplitter({ ...(options.format && { format: options.format }), onTag: (from, to) => { syntax.push([answerFrom + from, answerFrom + to]) } })
+    : null
   const newId = options.newId ?? (() => randomId("call_"))
   const streamer = tools && options.streamToolCalls
     ? createToolCallStreamer({ tools: options.tools ?? [], parallel: options.parallelToolCalls !== false, newId, tokenTags: (options.format ?? "lfm3") !== "lfm2" })
@@ -548,6 +584,25 @@ export function createReplyReader(options: {
   }
 
   return {
+    /**
+     * The last place at or before `end` in the reply's text so far that isn't inside a tag or marker the reader reads
+     * as one, nor in one it waits on: where the text can end without leaving a piece of one.
+     */
+    outside(end: number): number {
+      let at = end
+      const waiting = [thinking.pending, tools && tools.pending >= 0 ? answerFrom + tools.pending : -1].filter((p) => p >= 0)
+      for (const p of waiting) if (at > p) at = p
+      for (let k = syntax.length - 1; k >= 0; k--) {
+        const [from, to] = syntax[k]!
+        if (to <= at) break
+        if (from < at) at = from
+      }
+      return at
+    },
+    /** Where in the reply's text the thought it showed is, in order. */
+    get reasoning(): ReadonlyArray<readonly [number, number]> {
+      return thought
+    },
     /** `tags`: where in `text` a special token's text starts (the XML format's tags are those alone, see createThinkingSplitter). */
     push(text: string, tags?: ReadonlyArray<number>): Array<StreamDelta> {
       return read(thinking.push(text, tags), [])
@@ -742,7 +797,7 @@ export async function planRepairs(
  * thought in the reply being repaired.
  */
 export function repairRequest(plan: CompletionPlan, repair: ToolRepair): GenerateFields {
-  const { thinkingBudgetTokens: _budget, ...rest } = plan.generate
+  const { thinkingBudgetTokens: _budget, thinkingBudgetMessage: _message, ...rest } = plan.generate
   const meta = modelMeta(plan.model)
   // Every tool stays in the prompt, as in the request; the note names only those the repair may call.
   const names = callableTools(plan.generate.tools, plan.generate.toolChoice).map((t) => t.function.name).join(", ")

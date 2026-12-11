@@ -82,7 +82,7 @@ export type RunTimings = {
   draftsKept?: number
   /** Thinking content tokens, excluding opening and closing markers. */
   thinkingTokens?: number
-  /** Requested thinking ceiling; omitted when generation is unbudgeted. */
+  /** Thinking ceiling (0 with thinking off, see `thinkingBudgetTokens` in the request); omitted when generation is unbudgeted. */
   thinkingBudgetTokens?: number
   thinkingBudgetExhausted?: boolean
 }
@@ -178,8 +178,16 @@ export type WorkerRequest =
        * it (see the tokenizer's `reasoningEffort` option).
        */
       reasoningEffort?: string
-      /** Close thinking at this many content tokens, then continue the answer. */
+      /**
+       * Close thinking at this many content tokens, then continue the answer; once the thought has ended,
+       * `<think>` is refused for the rest of the reply. With `thinking: false`, 0 whatever is set.
+       */
       thinkingBudgetTokens?: number
+      /**
+       * Written into the thinking before its closing tag when the budget runs out (llama.cpp's
+       * `reasoning_budget_message`, tokenized with special tokens' text read as those tokens). Not with `thinking: false`.
+       */
+      thinkingBudgetMessage?: string
       /** JSON Schema enforced during answer token selection. */
       outputSchema?: object
       /** What the request and the model's table set: the worker resolves the rest (see model-sampling.ts). */
