@@ -3,9 +3,14 @@
  * (llama.cpp common/reasoning-budget.cpp): idle until a `<think>`, then
  * counting the thought's tokens down; at the budget it waits for a whole
  * UTF-8 character, then forces `</think>`; a `</think>` the model writes
- * ends it early. A later `<think>` starts a fresh budget. Nothing is
- * masked once the thought is closed. Forced delimiters still consume the
- * total output limit.
+ * ends it early. Forced delimiters still consume the total output limit.
+ *
+ * Once the thought has ended (`ended`), the worker refuses `<think>` for
+ * the rest of the reply, so the budget's end is final. A deliberate
+ * deviation from llama.cpp master, whose sampler re-arms a fresh budget
+ * on a later `<think>` (REASONING_BUDGET_DONE in common_reasoning_budget_accept)
+ * while its chat parsers read only a leading thought as reasoning: the
+ * second thought reached the answer as text, raw tags included.
  */
 type State = "idle" | "counting" | "waiting" | "forcing" | "done"
 
@@ -29,6 +34,13 @@ export class ThinkingBudget {
     this.remaining = limit
     this.forced = [thinkEnd]
   }
+
+  /**
+   * Whether the thought has ended, closed by the budget or by the model (or
+   * by the prompt, as a template with thinking off closes it): `<think>` is
+   * refused from here on (see the class).
+   */
+  get ended() { return this.state === "done" }
 
   /** The token the budget forces next (the sampler's other tokens are refused), or null. */
   get forcedToken(): number | null {
@@ -69,9 +81,10 @@ export class ThinkingBudget {
   private accept(token: number) {
     switch (this.state) {
       case "idle":
-      case "done":
-        // A new start tag re-arms a fresh budget: some models write several thoughts.
         if (token === this.think) this.startCounting()
+        return
+      case "done":
+        // Final: the worker refuses a new `<think>` (see the class).
         return
       case "counting":
       case "waiting": {

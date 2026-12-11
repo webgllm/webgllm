@@ -82,7 +82,7 @@ for await (const chunk of stream) {
 }
 ```
 
-With thinking off, a thought the model opens itself anyway (LFM3 sometimes writes a `<think>` of its own) is closed at once, as with a budget of 0, so no `reasoning_content` comes back. This differs from llama.cpp on purpose: it runs no budget with thinking off and puts such a thought in `content`.
+A reply has one thought at most, and it comes first. Once a budget applies (`reasoning_budget_tokens`, or thinking off, which is a budget of 0) and the thought has ended (closed by the budget, by the model or by the template's empty `<think></think>`), the model can't write `<think>` again for the rest of the reply: the token is refused, as a logit bias of -Infinity refuses it. So with thinking off no `reasoning_content` comes back, and after a budget's cut a second thought (LFM3 sometimes opens one, then calls a tool) never reaches `content` as raw `<think>` tags. This differs from llama.cpp on purpose: its budget starts again at a new `<think>` and its parser puts that second thought in `content`, tags included; with thinking off it runs no budget at all. With no budget and thinking on, nothing is refused, as in llama.cpp.
 
 ### Tools
 

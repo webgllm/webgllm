@@ -51,16 +51,22 @@ describe("thinking budget, as llama.cpp's reasoning-budget sampler", () => {
     assert.equal(b.forcedToken, THINK_END)
   })
 
-  test("a new <think> after the close re-arms a fresh budget, and nothing is masked", () => {
+  test("its end is final: ended once the thought closes, by the budget or the model (the worker refuses a new <think>, unlike llama.cpp's re-arm)", () => {
     const b = budget(1)
+    assert.equal(b.ended, false)
     b.observe(65)
+    assert.equal(b.ended, false, "forcing isn't the end yet")
     assert.deepEqual(drain(b), [THINK_END])
+    assert.equal(b.ended, true)
     b.observe(66)
     b.observe(THINK)
-    assert.equal(b.forcedToken, null, "a fresh budget of one")
     b.observe(67)
-    assert.deepEqual(drain(b), [THINK_END])
-    assert.equal(b.stats.thinkingTokens, 2)
+    assert.equal(b.forcedToken, null, "nothing starts again")
+    assert.equal(b.stats.thinkingTokens, 1)
+    const natural = budget(5)
+    natural.observe(65)
+    natural.observe(THINK_END)
+    assert.equal(natural.ended, true)
   })
 
   test("at the budget it waits for a whole UTF-8 character before forcing", () => {
@@ -100,13 +106,17 @@ describe("thinking budget, as llama.cpp's reasoning-budget sampler", () => {
     assert.equal(b.stats.thinkingTokens, 1, "the prompt's newline isn't the reply's")
   })
 
-  test("a thought the prompt closed (thinking off) waits for one the model opens", () => {
-    const b = budget(0, [1, THINK, THINK_END])
-    b.observe(65)
-    assert.equal(b.forcedToken, null)
-    assert.equal(b.stats.thinkingBudgetExhausted, false)
-    b.observe(THINK)
-    assert.equal(b.forcedToken, THINK_END)
+  test("a thought the prompt closed (thinking off) has ended before the reply; one the prompt left out hasn't", () => {
+    const closed = budget(0, [1, THINK, THINK_END])
+    assert.equal(closed.ended, true)
+    assert.equal(closed.forcedToken, null)
+    assert.equal(closed.stats.thinkingBudgetExhausted, false)
+    const none = budget(0, [1])
+    assert.equal(none.ended, false)
+    none.observe(THINK)
+    assert.equal(none.forcedToken, THINK_END)
+    assert.deepEqual(drain(none), [THINK_END])
+    assert.equal(none.ended, true)
   })
 
   test("a speculative batch stops acceptance immediately at the cap", () => {

@@ -28,12 +28,14 @@ As in llama.cpp, a model whose chat template supports thinking thinks by default
 - `reasoning_effort` `"none"` or `"off"` turns thinking off, whatever the model. Any other level only goes to the chat template, as `reasoning_effort` and `reasoning_strength`, and a level the template doesn't take is refused.
 - `chat_template_kwargs` passes more variables to the chat template, as in llama.cpp. Its `enable_thinking` (a boolean) turns thinking on or off, unless the effort is `"none"` or `"off"`.
 - `LiquidAI/LFM2.5-1.2B-Thinking-GGUF` always thinks.
-- Thinking off is off: if the model opens a thought of its own anyway (LFM3 sometimes writes a `<think>` after its template's empty one), its `</think>` is written at once, as with a budget of 0, so the reply has no `reasoning_content`. A `reasoning_budget_tokens` sent with thinking off changes nothing. llama.cpp differs here on purpose: it runs no budget with thinking off and puts such a thought in `content`.
+- Thinking off is off: it's a budget of 0 (see below), so a `<think>` the model would write anyway (LFM3 sometimes writes one after its template's empty `<think></think>`) is refused, and the reply has no `reasoning_content`. Where a template leaves the thought out with thinking off, a `<think>` the model writes is closed at once. A `reasoning_budget_tokens` sent with thinking off changes nothing. llama.cpp differs here on purpose: it runs no budget with thinking off and puts such a thought in `content`.
 - `models.list()` says which models think (`supports.thinking`).
 
 ## Thinking budget
 
 `reasoning_budget_tokens` (or `thinking_budget_tokens`) caps the thinking, as llama.cpp's do. -1, or leaving it out, means no cap. When the thought reaches the budget, the model's `</think>` is written for it and the model answers. A budget doesn't turn thinking on, and it's skipped for a model that doesn't think.
+
+With a budget, a reply thinks once. After the thought has ended, whether the budget closed it or the model did, `<think>` is refused for the rest of the reply (as a logit bias of -Infinity would refuse it), so the answer never holds a second thought as raw tags. llama.cpp differs here on purpose: its budget starts again at a new `<think>`, and its chat parser reads only a leading thought as reasoning, so that second thought lands in `content`, `<think>` and `</think>` included (LFM3 does this after a small budget's cut, before calling a tool). Without a budget, thinking on, nothing is refused, as in llama.cpp. This needs a template whose think tags are single tokens, as the budget does.
 
 OpenAI's API has no field for a budget. OpenRouter's `reasoning` object (`effort`, `max_tokens`) is ignored, as llama.cpp's chat completions ignore it: use `reasoning_effort` and `reasoning_budget_tokens`.
 

@@ -8422,6 +8422,21 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
    * penalized, 1 in the window from the prompt, 3 written in this reply.
    */
   setSeenState(token: number, state: 0 | 1 | 3) {
+    // (A refused token stays refused until setSeen: see refuse.)
+    if (this.maskStates?.[token] === 2) return
+    this.writeSeenState(token, state)
+  }
+
+  /**
+   * Refuses a token until the next setSeen, as the padding ids are (state 2,
+   * never drawn): in every selection, with the allowed tokens' mask or
+   * without it, and in every row of a batch.
+   */
+  refuse(token: number) {
+    this.writeSeenState(token, 2)
+  }
+
+  private writeSeenState(token: number, state: 0 | 1 | 2 | 3) {
     const states = this.maskStates
     if (!states || !Number.isInteger(token) || token < 0 || token >= this.maskLimit || states[token] === state) return
     states[token] = state

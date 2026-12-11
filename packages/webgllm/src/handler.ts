@@ -1283,7 +1283,8 @@ async function generate(request: GenerateRequest) {
   // (A model that always thinks thinks whatever enable_thinking says: effort "none" gives its template false, as llama.cpp does,
   // and its template ignores it; llama.cpp's grammar lets its thought come first either way.)
   const mandatoryThinking = !!reasoning && "levels" in reasoning && !("off" in reasoning.levels)
-  const openThinking = answerSchema !== undefined && !startsInThinking && think !== null &&
+  // (Not after a thought the prompt ended, with a budget: that `<think>` is refused, see thinkRefused.)
+  const openThinking = answerSchema !== undefined && !startsInThinking && think !== null && !thinkingBudget?.ended &&
     (request.thinking === true || mandatoryThinking)
   const schemaAt = performance.now()
   // The tokens llama.cpp's grammar for the answer names as tokens, which its JSON never draws (see StructuredGeneration):
@@ -1563,6 +1564,20 @@ async function generate(request: GenerateRequest) {
     seen.push(prompt)
     engine.setSeen(seen.entries().map(([token]) => token), vocab)
   } else sampler.see(prompt)
+  // Once a budget applies (any budget, thinking off's 0 too) and its thought has ended, closed by the budget,
+  // by the model or by the prompt (a template's `<think></think>` with thinking off), `<think>` is refused for
+  // the rest of the reply, as a logit bias of -Infinity would refuse it, in every selection and every row. A
+  // deliberate deviation from llama.cpp master: its budget re-arms on a new `<think>` (common/reasoning-budget.cpp,
+  // REASONING_BUDGET_DONE) and its chat parsers read only a leading thought as reasoning (common/chat-auto-parser-
+  // generator.cpp, analyze_reasoning::build_parser), so a thought opened after the first reached the answer as
+  // text, tags and all (LFM3 opens one after a budget's cut, then calls a tool). With no budget nothing is refused.
+  let thinkRefused = false
+  const refuseThinkOnceEnded = () => {
+    if (thinkRefused || !thinkingBudget?.ended || think === null) return
+    thinkRefused = true
+    if (onGpu) engine.refuse(think)
+  }
+  refuseThinkOnceEnded()
   // With a seed, the number each token is drawn with comes from the seed
   // and the token's place in the reply (see seeded-random.ts); else
   // Math.random, as before. Greedy picks don't depend on either.
@@ -1742,6 +1757,8 @@ async function generate(request: GenerateRequest) {
     // what the model's distribution is, before the sampler's own settings.
     if (processor) logits = processor.processLogits(logits)
     for (const [token, value] of bias) logits[token] += value
+    // (After the caller's bias, which can't bring it back: as the GPU refuses it, see engine.refuse.)
+    if (thinkRefused) logits[think as number] = -Infinity
     const free = mask ? logits.slice() : logits
     if (mask) maskLogits(logits, mask)
     const of = request.logprobs ? logprobsOf(logits, request.topLogprobs ?? 0, logprobEntry) : undefined
@@ -1896,6 +1913,7 @@ async function generate(request: GenerateRequest) {
     history.push(t)
     // (A budget counts the thinking's tokens; else the tracker does.)
     thinkingBudget?.observe(t)
+    refuseThinkOnceEnded()
     // A "required" call is written once the answer has a call's opening
     // marker and then its closing one. What's answer and what's thinking is
     // read as the reply reader reads it, so a call the reader counts as
@@ -1964,6 +1982,7 @@ async function generate(request: GenerateRequest) {
     )
     const answeringAtBatchStart = !!structured?.answering
     const holdingAtBatchStart = !!grammar?.holding
+    const refusingAtBatchStart: boolean = thinkRefused
     const preview = structured?.answering ? structured.previewAnswerDrafts(proposed) : undefined
     const drafts = preview?.drafts ?? proposed
     const batch = [token, ...drafts]
@@ -1993,9 +2012,10 @@ async function generate(request: GenerateRequest) {
         break
       }
       // A natural close accepted from a draft activates the answer grammar,
-      // or a required call's (only its opening marker may come next). The
-      // rows after it were computed with the thinking's mask: drawn again.
-      if (drafts.length > 0 && ((!answeringAtBatchStart && structured?.answering) || (!holdingAtBatchStart && grammar?.holding) || (structured && !structured.answering && thought.closing > 0))) {
+      // or a required call's (only its opening marker may come next), and
+      // with a budget refuses `<think>`. The rows after it were computed
+      // with the thinking's mask: drawn again.
+      if (drafts.length > 0 && ((!answeringAtBatchStart && structured?.answering) || (!holdingAtBatchStart && grammar?.holding) || (structured && !structured.answering && thought.closing > 0) || thinkRefused !== refusingAtBatchStart)) {
         constrainedRow = kept - 1
         break
       }

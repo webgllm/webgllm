@@ -91,6 +91,9 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
   // The mask in force at each pick.
   const stepMasks: Array<Uint32Array | null> = []
   let current: Uint32Array | null = null
+  // Tokens refused until the next setSeen (Engine.refuse: in every selection, masked or not).
+  const refused = new Set<number>()
+  const drawable = (t: number) => allows(current, t) && !refused.has(t)
   // What the penalties were given: the tokens set as seen, and each pick's penalties.
   const seen: number[][] = [], penalties: Array<[number, number]> = []
   let position = 0
@@ -103,7 +106,15 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
   let batchStart = -1
   const rankedPick = (index: number) => {
     const ranking = options.ranked![index] ?? [EOS]
-    return ranking.find((t) => allows(current, t)) ?? ranking[0]!
+    return ranking.find(drawable) ?? ranking[0]!
+  }
+  // The ranking after row `row` of the last batch (the prompt's first), for logits and candidates read back.
+  const rankingAt = (row: number) => options.ranked![batchStart < 0 ? 0 : batchStart - promptEnd + row + 1] ?? [EOS]
+  // Sampled candidates by the ranking: 20 apart in logits, so the first one drawable is drawn whatever the seed.
+  const rankedCandidates = (row: number): [number[], number[]] => {
+    const ranking = rankingAt(row)
+    const rest = Array.from({ length: 64 }, (_, t) => t).filter((t) => !ranking.includes(t))
+    return [[...ranking, ...rest], [...ranking.map((_, k) => 40 - 20 * k), ...rest.map(() => -40)]]
   }
   const engine = {
     contextLength: options.contextLength ?? 8192, snapshotLimit: 2, canSaveInside: false, canDraft: !!options.drafting, draftsReady: true, draftsCompiling: false,
@@ -134,7 +145,8 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
       if (promptEnd < 0) promptEnd = position
       return batch.length - 1
     },
-    setSeen(tokens: Iterable<number>) { seen.push([...tokens]) }, markSeen() {}, setSeenState() {},
+    setSeen(tokens: Iterable<number>) { seen.push([...tokens]); refused.clear() }, markSeen() {}, setSeenState() {},
+    refuse(token: number) { refused.add(token) },
     async argmax(_row: number, _rows: number, penalty: number, _seenRows: unknown[], _guess: boolean, presence = 0) {
       penalties.push([penalty, presence])
       stepMasks.push(current)
@@ -146,12 +158,19 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
       const token = scriptedToken ?? EOS
       // A model draws only what its mask allows: a script that goes past it is a wrong test. (Past its end, the
       // end of the reply is only what's left to draw.)
-      if (scriptedToken !== undefined) assert.ok(allows(current, token), `the mask refuses the scripted ${JSON.stringify(TEXT[token] ?? token)} at pick ${stepMasks.length - 1}`)
+      if (scriptedToken !== undefined) assert.ok(drawable(token), `the mask refuses the scripted ${JSON.stringify(TEXT[token] ?? token)} at pick ${stepMasks.length - 1}`)
       return Int32Array.of(token)
     },
     // Every logit read back: the scripted token at 4, the one after it in the script at 2, the rest at 0.
-    async logits() {
+    // (With `ranked`, the position's ranking from 40 down by 20s, the rest at -40.)
+    async logits(row = 0) {
       const logits = new Float32Array(64)
+      if (options.ranked) {
+        logits.fill(-40)
+        rankingAt(row).forEach((t, k) => { logits[t] = 40 - 20 * k })
+        reads.logits++
+        return logits
+      }
       if (queue.length > 1) logits[queue[1]] = 2
       logits[queue.shift() ?? EOS] = 4
       reads.logits++
@@ -159,14 +178,15 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
     },
     // The candidates with the mask in force (refused ones at -Infinity), and without it when asked for too.
     async candidates(_row = 0, _k = 0, _penalty = 1, _guess = false, _presence = 0, unmaskedToo = false) {
-      const [ids, logits] = options.candidates!
+      const [ids, logits] = options.candidates ?? rankedCandidates(_row)
       const raw = { ids: Int32Array.from(ids), logits: Float32Array.from(logits) }
       reads.unmaskedToo.push(unmaskedToo)
-      const masked = { ids: raw.ids, logits: raw.logits.map((l, i) => allows(current, ids[i]!) ? l : -Infinity) }
-      return unmaskedToo && current ? { ...masked, unmasked: raw } : masked
+      const masked = { ids: raw.ids, logits: raw.logits.map((l, i) => drawable(ids[i]!) ? l : -Infinity) }
+      const unmasked = { ids: raw.ids, logits: raw.logits.map((l, i) => refused.has(ids[i]!) ? -Infinity : l) }
+      return unmaskedToo && current ? { ...masked, unmasked } : masked
     },
     async pick(_row: number, rows: number, _k = 0, _penalty = 1, _seen: unknown[] = [], _guess = false, _row0 = 0, _presence = 0, unmaskedToo = false) {
-      return Promise.all(Array.from({ length: rows }, () => this.candidates(0, 0, 1, false, 0, unmaskedToo)))
+      return Promise.all(Array.from({ length: rows }, (_, r) => this.candidates(r, 0, 1, false, 0, unmaskedToo)))
     }
   }
   const tokenizer = {
@@ -198,7 +218,7 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
   const draftCosts = new WeakMap([[engine, { single: 1000, batch: [null, ...Array(7).fill(1)], samples: 5 }]])
   const state = { draftCosts, stopped, messages, model, constraint: options.constraint, processors: options.processors, claims, reclaimBytes: options.growBy === undefined ? undefined : 32 * 2 ** 20 }
   const generate = makeGenerate(state) as ((r: Request) => Promise<void>) & { forward: (r: Forward) => Promise<void>; reset: (r: Extract<WorkerRequest, { type: "reset" }>) => void }
-  return { generate, messages, masks, stepMasks, seen, penalties, reads, claims, model }
+  return { generate, messages, masks, stepMasks, seen, penalties, reads, claims, model, refused }
 }
 
 type Request = Extract<WorkerRequest, { type: "generate" }>
@@ -469,15 +489,26 @@ test("a zero budget closes the empty thought at the reply's first token, with no
     const stats = done(s.messages).stats
     assert.equal(stats.thinkingTokens, 0)
     assert.equal(stats.thinkingBudgetExhausted, true)
-    // Nothing is masked after the close: a new <think> would get a fresh budget, as llama.cpp's.
+    // No mask after the close; `<think>` alone is refused, in every selection (Engine.refuse).
     assert.ok(allows(s.stepMasks[0]!, THINK) && allows(s.stepMasks[0]!, THINK_END))
+    assert.deepEqual([...s.refused], [THINK])
   }
 })
 
-test("after the budget's close, a new <think> re-arms a fresh budget", async () => {
-  const s = scripted([], { ranked: [[id("a")], [id("b")], [id("Hello")], [THINK], [id("c")], [id("d")], [id(" world")]], prompt: [2, 20, THINK] })
-  await s.generate(request({ thinking: true, thinkingBudgetTokens: 1 }))
-  assert.equal(text(s.messages), "<think>a</think>Hello<think>c</think> world")
+test("once a budget's thought has ended, <think> is refused for the rest of the reply (a deliberate deviation from llama.cpp, whose budget re-arms)", async () => {
+  // Closed by the budget, or by the model: the model's next choice is written instead of a second thought.
+  const thoughts: Array<[string, number[][]]> = [["budget's close", [[id("a")], [id("b")]]], ["model's close", [[id("a")], [THINK_END]]]]
+  for (const [label, first] of thoughts) {
+    const s = scripted([], { ranked: [...first, [id("Hello")], [THINK, id(" world")], [THINK, id(".")]], prompt: [2, 20, THINK] })
+    await s.generate(request({ thinking: true, thinkingBudgetTokens: 1 }))
+    assert.equal(text(s.messages), "<think>a</think>Hello world.", label)
+    assert.equal(done(s.messages).stats.thinkingTokens, 1, label)
+    assert.ok(s.refused.has(THINK), label)
+  }
+  // Before the thought ends, nothing is refused: the close comes at the budget as before.
+  const open = scripted([], { ranked: [[id("a")], [id("b")]], prompt: [2, 20, THINK] })
+  await open.generate(request({ thinking: true, thinkingBudgetTokens: 5 }))
+  assert.equal(open.refused.size, 0)
 })
 
 test("Qwen3.5's generation prompt ends <think>\\n: the newline spends a token, and a zero budget forces nothing, as llama.cpp's", async () => {
@@ -490,30 +521,40 @@ test("Qwen3.5's generation prompt ends <think>\\n: the newline spends a token, a
   assert.equal(text(zero.messages), "<think>a</think>Hello")
 })
 
-test("with thinking off, a thought the model opens itself closes at once, whatever budget the request names (a deliberate deviation from llama.cpp)", async () => {
+test("with thinking off, a thought the model opens itself never reaches the reply, whatever budget the request names (a deliberate deviation from llama.cpp)", async () => {
   // LFM3 with thinking off: its template ends <think></think>, and it sometimes writes a <think> of its own.
-  // llama.cpp master runs no budget for it (none is asked for) and reads that thought into the answer; here off is off.
+  // llama.cpp master runs no budget for it (none is asked for) and reads that thought into the answer. Here thinking
+  // off is a budget of 0, and the prompt's <think></think> has ended that budget's thought: <think> is refused at once.
   for (const thinkingBudgetTokens of [undefined, 1, 64])
     for (const speculative of [false, true]) {
       const label = `budget ${thinkingBudgetTokens}, speculative ${speculative}`
-      const s = scripted([], { ranked: [[THINK], [id("a")], [id("Hello")], [id(" world")]], prompt: [2, 20, THINK, THINK_END], drafting: speculative })
+      const s = scripted([], { ranked: [[THINK, id("Hello")], [id(" world")], [THINK, EOS]], prompt: [2, 20, THINK, THINK_END], drafting: speculative })
       await s.generate(request({ thinking: false, speculative, ...(thinkingBudgetTokens !== undefined && { thinkingBudgetTokens }) }))
-      assert.equal(text(s.messages), "<think></think>Hello world", label)
+      assert.equal(text(s.messages), "Hello world", label)
       const { stats } = done(s.messages)
       assert.equal(stats.thinkingTokens, 0, label)
       assert.equal(stats.thinkingBudgetTokens, 0, label)
-      assert.equal(stats.thinkingBudgetExhausted, true, label)
+      assert.equal(stats.thinkingBudgetExhausted, false, label)
     }
-  // A reply that opens no thought is as the model writes it: nothing is forced.
+  // A template that leaves the thought out with thinking off: the model's own <think> is closed at once (the budget
+  // of 0), and a <think> after that is refused.
+  for (const speculative of [false, true]) {
+    const s = scripted([], { ranked: [[THINK], [id("a")], [THINK, id("Hello")], [id(" world")]], prompt: [2, 20, 21], drafting: speculative })
+    await s.generate(request({ thinking: false, speculative }))
+    assert.equal(text(s.messages), "<think></think>Hello world", `speculative ${speculative}`)
+    assert.equal(done(s.messages).stats.thinkingBudgetExhausted, true)
+  }
+  // A reply that opens no thought is as the model writes it.
   const plain = scripted([id("Hello"), id(" world")], { prompt: [2, 20, THINK, THINK_END] })
   await plain.generate(request({ thinking: false }))
   assert.equal(text(plain.messages), "Hello world")
-  assert.equal(done(plain.messages).stats.thinkingBudgetExhausted, false)
-  // Thinking unset (the template's default) or on, with no budget, a thought runs as the model writes it.
+  // Thinking unset (the template's default) or on, with no budget, thoughts run as the model writes them,
+  // a second one too, as llama.cpp's: nothing is refused.
   for (const thinking of [undefined, true]) {
-    const s = scripted([THINK, id("a"), THINK_END, id("Hello")], { prompt: [2, 20, THINK, THINK_END] })
+    const s = scripted([THINK, id("a"), THINK_END, id("Hello"), THINK, id("b"), THINK_END], { prompt: [2, 20, THINK, THINK_END] })
     await s.generate(request({ thinking }))
-    assert.equal(text(s.messages), "<think>a</think>Hello", `thinking ${thinking}`)
+    assert.equal(text(s.messages), "<think>a</think>Hello<think>b</think>", `thinking ${thinking}`)
+    assert.equal(s.refused.size, 0)
   }
 })
 
@@ -908,7 +949,7 @@ test("parallel calls with LFM3's tags as added tokens that aren't special: the s
   }
 })
 
-test("thinking off, no budget: a thought LFM3 opens itself reaches the page as no reasoning_content, streamed or not, an answer or a call after it", async () => {
+test("thinking off, no budget: a <think> LFM3 would write after its template's <think></think> is refused; no reasoning_content, streamed or not, an answer or a call after it", async () => {
   const real = lfm3LikeTokenizer()
   const read = (messages: WorkerResponse[], streamToolCalls: boolean) => {
     const reader = createReplyReader({ format: "lfm3", parseTools: true, tools: [weather], streamToolCalls, newId: () => "c" })
@@ -921,7 +962,7 @@ test("thinking off, no budget: a thought LFM3 opens itself reaches the page as n
       calls: end.calls.map((c) => [c.name, c.args])
     }
   }
-  // The model would think on (a, b) after its own <think>: the close comes at once and the reply goes on.
+  // The model's first choice is a <think> of its own: refused, its next choice is written.
   const cases = [
     { label: "answer", after: [[id("Hello")], [id(" world")]], tools: false, toolChoice: undefined, want: { reasoningDeltas: 0, content: "Hello world", calls: [] } },
     { label: "call", after: CALL.map((t) => [t]), tools: true, toolChoice: undefined, want: { reasoningDeltas: 0, content: "", calls: [["get_weather", { city: "Oslo" }]] } },
@@ -930,7 +971,7 @@ test("thinking off, no budget: a thought LFM3 opens itself reaches the page as n
   for (const c of cases)
     for (const speculative of [false, true]) {
       const label = `${c.label}, speculative ${speculative}`
-      const s = scripted([], { ranked: [[THINK], [id("a"), THINK_END], ...c.after], prompt: [2, 20, THINK, THINK_END], drafting: speculative })
+      const s = scripted([], { ranked: [[THINK, ...c.after[0]!], ...c.after.slice(1)], prompt: [2, 20, THINK, THINK_END], drafting: speculative })
       s.model.tokenizer.createStreamDecoder = real.createStreamDecoder
       await s.generate(request({ thinking: false, speculative, ...(c.tools && { tools: [weather] }), ...(c.toolChoice && { toolChoice: c.toolChoice }) }))
       assert.equal(done(s.messages).stats.thinkingTokens, 0, label)
@@ -997,5 +1038,99 @@ test("a structured answer never draws the tags llama.cpp's grammar names as toke
         assert.equal(all.map((d) => ("reasoning_content" in d ? d.reasoning_content : "")).join(""), thinking ? "a" : "", label)
         assert.equal(end.calls.length, 0, label)
       }
+    }
+})
+
+
+// The sampling paths a reply can take: the GPU's own pick (greedy), the GPU's candidates sampled here, and every
+// logit read back (logprobs). The refusal must be the same on each.
+const PATHS = [
+  { label: "GPU greedy", extra: { sampling: { temperature: 0, top_k: 1, repetition_penalty: 1 } } },
+  { label: "GPU sampled", extra: { sampling: { temperature: 0.7, top_k: 40, repetition_penalty: 1 }, seed: 1 } },
+  { label: "CPU", extra: { sampling: { temperature: 0, top_k: 1, repetition_penalty: 1 }, logprobs: true } }
+] as const
+
+test("a budget cuts LFM3's thought, then it would open another and call a tool: no tags in the answer, no second reasoning, the call read, streamed or not, on every sampling path, speculative or not", async () => {
+  // DeckGen with a small budget: `</think>` forced mid-sentence, then LFM3 wrote `<think>…</think>` and the call.
+  // llama.cpp master re-arms the budget and reads that second thought into content, raw tags included.
+  const real = lfm3LikeTokenizer()
+  const read = (messages: WorkerResponse[], streamToolCalls: boolean) => {
+    const reader = createReplyReader({ format: "lfm3", parseTools: true, tools: [weather], streamToolCalls, newId: () => "c" })
+    const deltas = messages.flatMap((m) => (m.type === "token" ? reader.push(m.text, m.special) : []))
+    const end = reader.finish({ finishReason: "stop" })
+    const all = [...deltas, ...end.deltas]
+    return {
+      content: all.map((d) => ("content" in d ? d.content : "")).join(""),
+      reasoning: all.map((d) => ("reasoning_content" in d ? d.reasoning_content : "")).join(""),
+      calls: end.calls.map((c) => [c.name, c.args])
+    }
+  }
+  // Each position: the model's first choice, then the next one. After the thought: <think> first, then the call.
+  const cut = [[id("a")], [id("b")]], closed = [[id("a")], [THINK_END]]
+  for (const [how, thought] of [["cut by the budget", cut], ["closed by the model", closed]] as const)
+    for (const path of PATHS)
+      for (const speculative of [false, true]) {
+        const label = `${how}, ${path.label}, speculative ${speculative}`
+        const ranked = [...thought, ...CALL.map((t) => [THINK, t])]
+        const s = scripted([], { ranked, prompt: [2, 20, THINK], drafting: speculative })
+        s.model.tokenizer.createStreamDecoder = real.createStreamDecoder
+        await s.generate(request({ thinking: true, thinkingBudgetTokens: 1, speculative, tools: [weather], ...path.extra }))
+        assert.equal(s.messages.find((m) => m.type === "error"), undefined, label)
+        assert.equal(text(s.messages), "<think>a</think>" + callText, label)
+        assert.equal(done(s.messages).stats.thinkingTokens, 1, label)
+        for (const stream of [false, true])
+          assert.deepEqual(read(s.messages, stream), { content: "", reasoning: "a", calls: [["get_weather", { city: "Oslo" }]] }, `${label}, stream ${stream}`)
+      }
+})
+
+test("property: the refused <think> and the budget agree, on every sampling path, speculative or not: never a thought after the budget's has ended, and nothing refused before", async () => {
+  const { ThinkingBudget } = await import("./thinking-budget.js")
+  const random = seededUniforms(7)
+  const pool = [THINK, THINK, THINK_END, id("a"), id("b"), id("Hello"), id(" world")]
+  const prompts = [[2, 20, THINK], [2, 20, THINK, THINK_END], [2, 20, 21]]
+  for (let run = 0; run < 120; run++) {
+    const at = (n: number) => Math.floor(random(run * 64 + n) * 0.999999 * pool.length)
+    // Random rankings of two: a refused first choice always has a second, never <think>.
+    const ranked = Array.from({ length: 10 }, (_, i) => [pool[at(2 * i)]!, pool.slice(2)[at(2 * i + 1) % (pool.length - 2)]!])
+    ranked.push([EOS])
+    const prompt = prompts[run % prompts.length]!
+    const limit = run % 4
+    const thinking = run % 5 === 0 ? false : true
+    const path = PATHS[run % PATHS.length]!
+    const speculative = run % 2 === 0
+    const label = `run ${run}: ${JSON.stringify(ranked.map((r) => r.map((t) => TEXT[t])))} prompt ${prompt} budget ${limit} thinking ${thinking} ${path.label} speculative ${speculative}`
+    const s = scripted([], { ranked, prompt, drafting: speculative })
+    await s.generate(request({ thinking, thinkingBudgetTokens: limit, speculative, ...path.extra }))
+    assert.equal(s.messages.find((m) => m.type === "error"), undefined, label)
+    // The reply's tokens through a budget of their own, fed the generation prompt as the worker feeds its own.
+    const reply = s.model.cached.slice(prompt.length)
+    const budget = new ThinkingBudget(thinking ? limit : 0, THINK, THINK_END, (t) => new TextEncoder().encode(TEXT[t] ?? ""))
+    budget.prefill(prompt.slice(prompt.lastIndexOf(2)))
+    let ended = budget.ended
+    for (const t of reply) {
+      if (ended) assert.notEqual(t, THINK, `${label}: a <think> after the thought ended`)
+      budget.observe(t)
+      ended = budget.ended
+    }
+    // Refused on the GPU exactly when the thought ended (the CPU path refuses it in its own logits).
+    assert.equal(s.refused.has(THINK), path.label !== "CPU" && ended, label)
+    // The same rankings give the same reply on each path, drafts or none.
+    const again = scripted([], { ranked, prompt, drafting: !speculative })
+    await again.generate(request({ thinking, thinkingBudgetTokens: limit, speculative: !speculative, ...PATHS[(run + 1) % PATHS.length]!.extra }))
+    assert.equal(text(again.messages), text(s.messages), `${label}: another path`)
+  }
+})
+
+test("a </think> accepted from a draft refuses <think> in the rows after it too, which were read before the close", async () => {
+  // The prompt holds "a b c d </think> <think>", so a thought of "a b c d" drafts "</think> <think> …" after it.
+  const prompt = [2, 20, id("a"), id("b"), id("c"), id("d"), THINK_END, THINK, id("e"), 2, 20, THINK]
+  const ranked = [[id("a")], [id("b")], [id("c")], [id("d")], [THINK_END], [THINK, id("Hello")], [id(" world")]]
+  for (const path of PATHS)
+    for (const speculative of [false, true]) {
+      const label = `${path.label}, speculative ${speculative}`
+      const s = scripted([], { ranked, drafting: true, prompt })
+      await s.generate(request({ thinking: true, thinkingBudgetTokens: 64, speculative, ...path.extra }))
+      assert.equal(text(s.messages), "<think>abcd</think>Hello world", label)
+      if (speculative && path.label !== "CPU") assert.ok((done(s.messages).stats.draftsKept ?? 0) > 0, `${label}: the close came from a draft`)
     }
 })

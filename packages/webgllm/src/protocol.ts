@@ -178,7 +178,10 @@ export type WorkerRequest =
        * it (see the tokenizer's `reasoningEffort` option).
        */
       reasoningEffort?: string
-      /** Close thinking at this many content tokens, then continue the answer. With `thinking: false`, 0 whatever is set. */
+      /**
+       * Close thinking at this many content tokens, then continue the answer; once the thought has ended,
+       * `<think>` is refused for the rest of the reply. With `thinking: false`, 0 whatever is set.
+       */
       thinkingBudgetTokens?: number
       /** JSON Schema enforced during answer token selection. */
       outputSchema?: object
