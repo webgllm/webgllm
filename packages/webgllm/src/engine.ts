@@ -8658,12 +8658,15 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       select(false, false)
       unmaskedRead = this.gpu.readStart(b.candidates, rect)
     }
-    select(true, guess)
+    let pending: PendingRead | undefined
     let data: Float32Array
     let unmaskedData: Float32Array | undefined
+    // Both reads stay in scope: a masked selection that throws, or one read
+    // that fails, frees whichever is still outstanding (cancel is idempotent).
     try {
+      select(true, guess)
       if (guess || TUNING.blockingReads <= 0 || both) {
-        const pending = this.gpu.readStart(b.candidates, rect)
+        pending = this.gpu.readStart(b.candidates, rect)
         // Read it forward while the candidates go back to the CPU (see guess).
         if (guess) await this.guessWhile(pending)
         unmaskedData = await unmaskedRead?.()
@@ -8675,6 +8678,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       }
     } catch (error) {
       unmaskedRead?.cancel()
+      pending?.cancel()
       throw error
     }
     // The token the GPU guessed (and read forward), as it picked it.

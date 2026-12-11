@@ -99,3 +99,28 @@ test("top-k under a mask picks the unmasked candidates first, then the masked on
   assert.equal(plain!.unmasked, undefined)
   assert.deepEqual(allowedFlags, [0, 0])
 })
+
+test("top-k with the unmasked candidates too frees the unmasked readback when the masked selection throws", async () => {
+  const { engine, live } = fakeEngine()
+  Object.assign(engine.gpu, {
+    run: (pass: { uniforms?: { uAllowedEnabled?: { int: number } } }) => {
+      if (pass.uniforms?.uAllowedEnabled?.int === 1) throw new Error("The masked selection failed.")
+    }
+  })
+  Object.assign(engine, { allowedEnabled: true, allowedRows: 1 })
+  await assert.rejects(engine.pick(0, 1, 1, 1, [], false, 0, 0, true), /masked selection failed/)
+  assert.deepEqual(live, { buffers: 0, syncs: 0 })
+})
+
+test("top-k with the unmasked candidates too frees the masked readback when the unmasked read rejects", async () => {
+  const { engine, live } = fakeEngine()
+  let waits = 0
+  Object.assign(engine.gpu, {
+    wait: async () => {
+      if (waits++ === 0) throw new Error("The unmasked read failed.")
+    }
+  })
+  Object.assign(engine, { allowedEnabled: true, allowedRows: 1 })
+  await assert.rejects(engine.pick(0, 1, 1, 1, [], false, 0, 0, true), /unmasked read failed/)
+  assert.deepEqual(live, { buffers: 0, syncs: 0 })
+})
