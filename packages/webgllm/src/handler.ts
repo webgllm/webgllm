@@ -1276,12 +1276,21 @@ async function generate(request: GenerateRequest) {
   const openThinking = answerSchema !== undefined && !startsInThinking && think !== null &&
     (request.thinking === true || mandatoryThinking)
   const schemaAt = performance.now()
+  // The tokens llama.cpp's grammar for the answer names as tokens, which its JSON never draws (see StructuredGeneration):
+  // in the XML format, where the template thinks (its preserved tokens hold `<think>`), the reasoning's tags
+  // and the call marker that may end it (common/parsers/qwen3-coder.cpp: p.token in think_body and think_close,
+  // whether thinking is on or off). LFM2's tags are text there (p.literal, common/parsers/lfm2.cpp): none.
+  const { think: thinkTag, thinkEnd: thinkEndTag, toolCall: callTag } = tokenizer.specialTokens
+  const answerTags = (modelMeta(request.model).toolFormat ?? "lfm3") !== "lfm2" && thinkTag !== null && tokenizer.preservedTokens.has(thinkTag)
+    ? [thinkTag, thinkEndTag, callTag].filter((t): t is number => t !== null)
+    : []
   const structured = answerSchema === undefined ? undefined : new StructuredGeneration(
     await createConstraint({ schema: answerSchema, tokenizer: tokenizer.constraintTokenizer }),
     tokenizer.endOfGeneration,
     tokenizer.specialTokens.thinkEnd,
     startsInThinking || openThinking,
-    tokenizer.vocabSize
+    tokenizer.vocabSize,
+    answerTags
   )
   // Automatic and required calls held to their tools while they're written,
   // in the model's own format, as llama.cpp's grammars hold them (see

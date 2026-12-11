@@ -6,21 +6,30 @@ import type { Constraint } from "./constraint/index.js"
  * end-of-generation token is refused in the reasoning, and taken where the
  * schema takes its end, as llama.cpp's grammar takes any of them once it
  * can end (llama.cpp src/llama-grammar.cpp, llama_vocab_is_eog).
+ *
+ * `tags`: tokens the reply's grammar names as tokens (the chat format's
+ * think tags and call marker), which the answer never draws: llama.cpp
+ * matches a token a grammar names only against its token rules, never its
+ * characters (llama_grammar_reject_step, `tok.opaque`), so a JSON string in
+ * its answer can't hold one, though its text would read as characters.
  */
 export class StructuredGeneration {
   private reasoning: boolean
   private readonly thinkingMask: Uint32Array
   private readonly ends: readonly number[]
+  private readonly tags: readonly number[]
 
   constructor(
     private readonly constraint: Constraint,
     endOfGeneration: Iterable<number>,
     private readonly thinkEnd: number | null,
     startsInThinking: boolean,
-    vocabSize: number
+    vocabSize: number,
+    tags: Iterable<number> = []
   ) {
     this.reasoning = startsInThinking
     this.ends = [...endOfGeneration].filter((id) => id >= 0 && id < vocabSize)
+    this.tags = [...tags].filter((id) => id >= 0 && id < vocabSize)
     this.thinkingMask = new Uint32Array(Math.ceil(vocabSize / 32)).fill(0xffffffff)
     for (const id of this.ends) this.thinkingMask[id >>> 5] &= ~(1 << (id & 31))
   }
@@ -28,12 +37,12 @@ export class StructuredGeneration {
   get answering() { return !this.reasoning }
   get complete() { return !this.reasoning && this.constraint.complete }
 
-  /** The schema's mask with every end-of-generation token where it takes its own end. */
+  /** The schema's mask with every end-of-generation token where it takes its own end, and no tag. */
   private withEnds(mask: Uint32Array): Uint32Array {
-    if (!tokenAllowed(mask, this.constraint.eosTokenId)) return mask
+    const ends = tokenAllowed(mask, this.constraint.eosTokenId)
+    if (!ends && !this.tags.some((id) => tokenAllowed(mask, id))) return mask
     if (this.ended?.from === mask) return this.ended.mask
-    const out = mask.slice()
-    for (const id of this.ends) if (id >>> 5 < out.length) out[id >>> 5] |= 1 << (id & 31)
+    const out = this.withEndsOf(mask, ends)
     this.ended = { from: mask, mask: out }
     return out
   }
@@ -73,7 +82,7 @@ export class StructuredGeneration {
     try {
       const next = () => {
         const mask = preview.computeMask()
-        return tokenAllowed(mask, preview.eosTokenId) ? this.withEndsOf(mask) : mask.slice()
+        return this.withEndsOf(mask, tokenAllowed(mask, preview.eosTokenId))
       }
       masks.push(next())
       for (const token of proposed) {
@@ -88,9 +97,10 @@ export class StructuredGeneration {
   }
 
   /** As withEnds, into a fresh array (a preview's masks outlive its constraint). */
-  private withEndsOf(mask: Uint32Array): Uint32Array {
+  private withEndsOf(mask: Uint32Array, ends: boolean): Uint32Array {
     const out = mask.slice()
-    for (const id of this.ends) if (id >>> 5 < out.length) out[id >>> 5] |= 1 << (id & 31)
+    if (ends) for (const id of this.ends) if (id >>> 5 < out.length) out[id >>> 5] |= 1 << (id & 31)
+    for (const id of this.tags) if (id >>> 5 < out.length) out[id >>> 5] &= ~(1 << (id & 31))
     return out
   }
 

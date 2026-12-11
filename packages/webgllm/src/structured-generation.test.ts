@@ -126,3 +126,21 @@ test("every end-of-generation token is refused in the reasoning and taken where 
   s.observe(40)
   assert.deepEqual(accepted, [63], "the schema takes it as its end")
 })
+
+test("the tags a grammar names are refused in the answer, its drafts' masks too, and nothing else is", () => {
+  const accepted: number[] = []
+  // A schema that takes tokens 3 to 9, the tags (5, 6) among them, and its end.
+  const mask = Uint32Array.of(0x3f8, 1 << 31)
+  const constraint: Constraint = {
+    vocabSize: 64, eosTokenId: 63, get complete() { return false },
+    computeMask: () => mask, accept: (t) => { accepted.push(t) }, clone: () => constraint, dispose: () => {}
+  }
+  const s = new StructuredGeneration(constraint, [63, 40], 62, false, 64, [5, 6])
+  const allowed = (m: Uint32Array) => Array.from({ length: 64 }, (_, t) => t).filter((t) => tokenAllowed(m, t))
+  assert.deepEqual(allowed(s.mask()), [3, 4, 7, 8, 9, 40, 63])
+  assert.equal(s.mask(), s.mask(), "kept while the schema's mask is")
+  const preview = s.previewAnswerDrafts([3, 5, 4])
+  assert.deepEqual(preview.drafts, [3], "a drafted tag ends the drafts")
+  assert.deepEqual(preview.masks.map(allowed), [[3, 4, 7, 8, 9, 40, 63], [3, 4, 7, 8, 9, 40, 63]])
+  assert.deepEqual(mask, Uint32Array.of(0x3f8, 1 << 31), "the schema's own mask untouched")
+})
