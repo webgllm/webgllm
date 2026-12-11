@@ -680,9 +680,14 @@ export function callableTools(tools: ReadonlyArray<ChatTool>, choice: ToolChoice
   return tools.filter((t) => names.includes(t.function.name))
 }
 
-/** A repair's choice of a call to any of the callable tools, held to them as the request was. */
-function anyOf(tools: ReadonlyArray<ChatTool>, callable: ReadonlyArray<ChatTool>): ToolChoice {
-  if (callable.length === tools.length) return "any"
+/**
+ * A repair's choice of a call to any of the callable tools, held to them as
+ * the request was: a named choice or allowed_tools stays a list of names
+ * even when it lists every offered tool, since "any" lets LFM2 call a name
+ * that isn't offered (as llama.cpp's grammar does).
+ */
+function anyOf(callable: ReadonlyArray<ChatTool>, choice: ToolChoice | undefined): ToolChoice {
+  if (typeof choice !== "object") return "any"
   const names = callable.map((t) => t.function.name)
   return names.length === 1 ? { name: names[0]! } : { mode: "required", names }
 }
@@ -709,7 +714,7 @@ export async function planRepairs(
   for (const [index, call] of calls.entries()) {
     const tool = callable.find((t) => t.function.name === call.name)
     if (!tool) {
-      repairs.push({ index, problem: "unknown-tool", choice: anyOf(tools, callable), draft: call })
+      repairs.push({ index, problem: "unknown-tool", choice: anyOf(callable, choice), draft: call })
       continue
     }
     let valid = true
@@ -721,7 +726,7 @@ export async function planRepairs(
     if (!valid) repairs.push({ index, problem: "invalid-arguments", choice: { name: call.name }, draft: call })
   }
   if (malformed !== undefined && calls.length === 0 && callable.length > 0) {
-    repairs.push({ index: 0, problem: "malformed", choice: anyOf(tools, callable), markup: malformed })
+    repairs.push({ index: 0, problem: "malformed", choice: anyOf(callable, choice), markup: malformed })
   }
   return repairs
 }

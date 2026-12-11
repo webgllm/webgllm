@@ -6,6 +6,7 @@ import { Images } from "./images.js"
 import { isImageModel } from "./image-models.js"
 import {
   buildCompletion,
+  callableTools,
   createChunkWriter,
   createReplyReader,
   planCompletion,
@@ -513,6 +514,8 @@ class Completions {
         repairs.push(end.stats)
         if (done.finishReason === "length") {
           // Cut off: the call as far as it was written (none written: the call stays), and the reply ends as one cut off.
+          // A call to a tool the request can't call doesn't take the call's place, cut off or not.
+          if (call && !callableTools(plan.generate.tools, plan.generate.toolChoice).some((t) => t.function.name === call.name)) continue
           if (call) calls[repair.index] = call
           finishReason = "length"
           malformed = undefined

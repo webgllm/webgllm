@@ -411,6 +411,24 @@ test("tool-call repair keeps the request's callable tools: allowed_tools and a n
   }
 })
 
+test("tool-call repair keeps an explicit restriction that names every offered tool, and a cut repair to another tool doesn't take the call's place (LFM2)", async () => {
+  const choices = [
+    { type: "function" as const, function: { name: "get_weather" } },
+    { type: "allowed_tools" as const, allowed_tools: { mode: "required" as const, tools: [{ type: "function" as const, function: { name: "get_weather" } }] } }
+  ]
+  for (const tool_choice of choices) {
+    // The first reply is markup that doesn't parse; the repair (the fake worker holds nothing to the grammar) runs out of tokens in a call to clock, which isn't offered.
+    const { llm: client, workers } = llm({
+      reply: (r) => (r.chat.length > 1 ? { tokens: ["<|tool_call_start|>[clock("], done: { finishReason: "length" } } : { tokens: ["<|tool_call_start|>[get_weather(city=)]<|tool_call_end|>"] })
+    })
+    const completion = await client.chat.completions.create({ model: LFM2, messages: hi, tools: [weatherTool], tool_choice, repair_tool_calls: true })
+    const repair = workers.of(LFM2)!.generations()[1]!
+    // Held to get_weather, not "any" (on LFM2 a call to any name is allowed there, as in llama.cpp).
+    assert.deepEqual(repair.toolChoice, { name: "get_weather" })
+    assert.equal(completion.choices[0]?.message.tool_calls, undefined)
+  }
+})
+
 test("tool-call repair: a call to an offered tool the request didn't allow is called again with the allowed ones", async () => {
   const allowed = { type: "allowed_tools" as const, allowed_tools: { mode: "auto" as const, tools: [{ type: "function" as const, function: { name: "get_weather" } }, { type: "function" as const, function: { name: "get_news" } }] } }
   const newsTool = { type: "function" as const, function: { name: "get_news", parameters: { type: "object", properties: {} } } }
