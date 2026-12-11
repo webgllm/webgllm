@@ -32,9 +32,9 @@ import type { Tokenizer } from "./tokenizer.js"
 import { closesWithText, createThinkingSplitter, createThinkingTracker, THINK_OPEN } from "./reply.js"
 import { withCallsInText, withSpaceBeforeCalls } from "./tool-calls.js"
 import { callVocab, ToolCallGrammar } from "./tool-call-grammar.js"
-import { createThinkingBudget, templateClosing } from "./thinking-budget.js"
+import { createThinkingBudget, generationPromptTokens } from "./thinking-budget.js"
 import { outputTokenLimit } from "./generation-limits.js"
-import { createConstraint } from "./constraint/index.js"
+import { createConstraint, tokenAllowed } from "./constraint/index.js"
 import { StructuredGeneration, maskLogits } from "./structured-generation.js"
 import { withPromptCachePolicy } from "./prompt-cache-policy.js"
 import { PrefixStore, savePromptPrefix } from "./prefix-store.js"
@@ -1233,11 +1233,14 @@ async function generate(request: GenerateRequest) {
   // (A raw prompt is written back as it is: no thinking of the chat template's to announce.)
   const startsInThinking = !raw && think !== null &&
     prompt.lastIndexOf(think) > Math.max(prompt.lastIndexOf(tokenizer.specialTokens.thinkEnd ?? -1), prompt.lastIndexOf(tokenizer.specialTokens.imStart ?? -1))
+  // The budget as llama.cpp's reasoning-budget sampler keeps it, fed the generation prompt's tokens first.
+  // (A raw prompt has no chat template's generation prompt.)
+  const noBytes = new Uint8Array(0)
   const thinkingBudget = createThinkingBudget(
     request.thinkingBudgetTokens,
     tokenizer.specialTokens,
-    startsInThinking,
-    request.thinkingBudgetTokens === undefined ? undefined : templateClosing(tokenizer)
+    () => raw ? [] : generationPromptTokens(tokenizer, chat, { ...(tools && { tools }), ...templateOptions }),
+    (t) => tokenizer.isSpecial(t) || tokenizer.isEndOfGeneration(t) ? noBytes : tokenizer.tokenBytes(t)
   )
   // LFM2.5 Thinking writes its opening marker itself; its template ends at
   // assistant\n. Seed that expected marker so the answer grammar never suppresses reasoning.
@@ -1620,11 +1623,9 @@ async function generate(request: GenerateRequest) {
   // which the schema would never see (see closesWithText).
   const closingRefused = () => closesWithText(tokenizer, vocab, (t) => tokenizer.isSpecial(t) ? undefined : tokenizer.tokenBytes(t), thought.closing)
   const updateAllowed = () => {
-    // JSON literals are governed by their grammar. Only unconstrained replies
-    // reserve control markers: after an explicit budgeted reasoning span closes.
-    // A tool call's mask, where one is being written, decides alone.
+    // JSON literals are governed by their grammar. A tool call's mask, where one is being written, decides alone.
     const call = grammar?.mask() ?? null
-    const open = call ?? (structured ? structured.mask(structured.answering ? undefined : closingRefused()) : thinkingBudget?.closedControlMask(vocab) ?? null)
+    const open = call ?? (structured ? structured.mask(structured.answering ? undefined : closingRefused()) : null)
     const mask = !called && noEnd && !structured && !call ? withoutEnd(open) : open
     if (structured?.answering || call || appliedMask !== mask) engine.setAllowedTokens(mask)
     appliedMask = mask
@@ -1763,8 +1764,19 @@ async function generate(request: GenerateRequest) {
     callReader?.push(THINK_OPEN)
   }
 
-  // A zero budget may close a template-opened span before any sampling.
-  let token = openThinking ? think as number : thinkingBudget?.forcedToken ?? pick(await distribution(row, guessing()))
+  // A budget forcing its close (a zero budget, after a prompt that opened the thought) forces the first token.
+  // The budget's close, unless an answer's schema or a call being written refuses it: a close written as text ended
+  // the thought for them, not for the budget, and llama.cpp has no token both would allow.
+  const budgetForced = async () => {
+    const forced = thinkingBudget?.forcedToken ?? null
+    if (forced === null) return null
+    if (structured?.answering) return tokenAllowed(structured.mask(), forced) ? forced : null
+    if (!grammar) return forced
+    await grammar.ready()
+    const mask = grammar.mask()
+    return !mask || tokenAllowed(mask, forced) ? forced : null
+  }
+  let token = openThinking ? think as number : await budgetForced() ?? pick(await distribution(row, guessing()))
   stats.promptMs = performance.now() - promptStart
   if (request.reportPhases && !stopped.has(id)) {
     post({ type: "phase", id, phase: "generating" })
@@ -1805,7 +1817,7 @@ async function generate(request: GenerateRequest) {
     policy.drawn(t)
     history.push(t)
     // (A budget counts the thinking's tokens; else the tracker does.)
-    thinkingBudget?.observe(t, closedAsText)
+    thinkingBudget?.observe(t)
     // A "required" call is written once the answer has a call's opening
     // marker and then its closing one. What's answer and what's thinking is
     // read from the text as the reply reader reads it (tags split across
@@ -1847,7 +1859,7 @@ async function generate(request: GenerateRequest) {
           !draftsNext()
         const guess = more && guessing()
         const d = await distribution(0, guess)
-        token = thinkingBudget?.forcedToken ?? pick(d)
+        token = await budgetForced() ?? pick(d)
         if (!guess) scoreGuess(d, token)
         policy.alone(performance.now() - stepStart)
         going = emit(token)
@@ -1889,8 +1901,8 @@ async function generate(request: GenerateRequest) {
       // A drafted thinking token may have just used the remaining budget.
       // Stop before accepting another; accept(kept) below rewinds its cache.
       // (First: the budget's close comes next whatever a mask would allow.)
-      const forced = thinkingBudget?.forcedToken
-      if (forced !== undefined && forced !== null) {
+      const forced = await budgetForced()
+      if (forced !== null) {
         next = forced
         break
       }

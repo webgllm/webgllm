@@ -106,15 +106,13 @@ test("reasoning_effort switches thinking and its sampling", () => {
   assert.equal(code(() => planCompletion({ model: QWEN, messages: hi, reasoning_effort: "max" as never })), "TypeError")
 })
 
-test("a thinking budget (reasoning.max_tokens) needs a model that takes one, turns thinking on, and is dropped with thinking off", () => {
+test("a thinking budget (reasoning.max_tokens) needs a model that takes one, turns thinking on, and holds with thinking off", () => {
   const budgeted = planCompletion({ model: QWEN, messages: hi, reasoning: { max_tokens: 64 } }).generate
   assert.equal(budgeted.thinkingBudgetTokens, 64)
   assert.equal(budgeted.thinking, true)
   assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning: { effort: "high", max_tokens: 64 } }).generate.thinkingBudgetTokens, 64)
-  assert.equal(
-    "thinkingBudgetTokens" in planCompletion({ model: QWEN, messages: hi, reasoning: { effort: "none", max_tokens: 64 } }).generate,
-    false
-  )
+  // With thinking off, a thought the model opens itself is held to it, as llama.cpp passes a budget whenever the template has think tags.
+  assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning: { effort: "none", max_tokens: 64 } }).generate.thinkingBudgetTokens, 64)
   assert.equal(code(() => planCompletion({ model: LFM2, messages: hi, reasoning: { max_tokens: 64 } })), "unsupported-parameter")
   // llama.cpp's names: a budget only (thinking as it was), -1 for none, and they must agree with reasoning.max_tokens.
   const llama = planCompletion({ model: QWEN, messages: hi, reasoning_effort: "high", reasoning_budget_tokens: 64 }).generate

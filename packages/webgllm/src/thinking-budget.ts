@@ -1,89 +1,132 @@
-/** A thinking-only ceiling; forced delimiters still consume the total output limit. */
+/**
+ * A thinking budget, as llama.cpp's reasoning-budget sampler keeps it
+ * (llama.cpp common/reasoning-budget.cpp): idle until a `<think>`, then
+ * counting the thought's tokens down; at the budget it waits for a whole
+ * UTF-8 character, then forces `</think>`; a `</think>` the model writes
+ * ends it early. A later `<think>` starts a fresh budget. Nothing is
+ * masked once the thought is closed. Forced delimiters still consume the
+ * total output limit.
+ */
+type State = "idle" | "counting" | "waiting" | "forcing" | "done"
+
 export class ThinkingBudget {
-  private inThinking: boolean
+  private state: State = "idle"
+  private remaining: number
+  /** The next of `forced` to force. */
+  private at = 0
+  /** What's forced at the budget: the chat format's end tag alone, as llama.cpp's server passes it. */
+  private readonly forced: readonly number[]
   private tokens = 0
-  private exhausted: boolean
-  private closedAtBudget = false
-  private closingMask: Uint32Array | undefined
-  /** How much of the close has been written once the budget ran out (-1: not closing). */
-  private step = -1
+  private exhausted = false
 
   constructor(
     readonly limit: number,
     private readonly think: number,
     private readonly thinkEnd: number,
-    startsInThinking: boolean,
-    /**
-     * What closes thinking at the budget, as the chat template writes it
-     * between a reply's reasoning and its answer (`templateClosing`): the end
-     * marker alone for LFM3, "\n</think>\n\n" for Qwen3.5. A close cut down to
-     * the marker leaves Qwen3.5 mid-sentence and it carries on reasoning in
-     * its answer.
-     */
-    private readonly closing: readonly number[] = [thinkEnd]
+    /** A token's text with special tokens' left out (common_token_to_piece, special off): for the UTF-8 check. */
+    private readonly bytesOf: (token: number) => Uint8Array
   ) {
-    this.inThinking = startsInThinking
-    this.exhausted = startsInThinking && limit === 0
+    this.remaining = limit
+    this.forced = [thinkEnd]
   }
 
-  /** Consult before sampling or accepting a speculative token. */
+  /** The token the budget forces next (the sampler's other tokens are refused), or null. */
   get forcedToken(): number | null {
-    if (this.step >= 0) return this.step < this.closing.length ? this.closing[this.step] : null
-    return this.inThinking && this.tokens >= this.limit ? this.closing[0] : null
+    return this.state === "forcing" && this.at < this.forced.length ? this.forced[this.at]! : null
   }
 
   /**
-   * Only emitted tokens count; rejected drafts and pipeline guesses never do.
-   * `closedAsText`: the token ended the thought as the reply reader reads it
-   * without being the marker (a `</think>` written in ordinary tokens), so
-   * what follows is the answer's, as the tool call grammar has it.
+   * The generation prompt's tokens, which llama.cpp feeds the budget before
+   * the reply (common/sampling.cpp, common_sampler_init): a template that
+   * opens the thought starts it counting, and what it writes after the
+   * opening counts too (Qwen3.5's "\n" after `<think>`).
    */
-  observe(token: number, closedAsText = false) {
-    const forced = this.forcedToken
-    const closingStep = forced !== null && token === forced
-    if (closingStep) this.step = Math.max(this.step, 0) + 1
-    if (token === this.think) {
-      this.inThinking = true
-      this.step = -1
-    } else if (token === this.thinkEnd || (closedAsText && this.inThinking)) {
-      if (this.inThinking && this.tokens >= this.limit) this.closedAtBudget = true
-      this.inThinking = false
-    }
-    // The close's own text isn't thinking.
-    else if (this.inThinking && !closingStep) this.tokens++
-    if (this.inThinking && this.tokens >= this.limit) this.exhausted = true
+  prefill(tokens: Iterable<number>) {
+    for (const token of tokens) this.accept(token)
   }
 
-  /**
-   * Once the budget has closed the thought, it stays closed: `<think>` is
-   * masked. `</think>` is not: after a budget close LFM3 sometimes goes on
-   * reasoning in its answer, and with the marker masked it couldn't end that
-   * reasoning and ran on to the output limit.
-   */
-  closedControlMask(vocabSize: number): Uint32Array | undefined {
-    if (!this.closedAtBudget) return undefined
-    if (!this.closingMask) {
-      this.closingMask = new Uint32Array(Math.ceil(vocabSize / 32)).fill(0xffffffff)
-      this.closingMask[this.think >>> 5] &= ~(1 << (this.think & 31))
+  /** A token of the reply. Only emitted tokens count; rejected drafts and pipeline guesses never do. */
+  observe(token: number) {
+    if ((this.state === "counting" || this.state === "waiting") && token !== this.thinkEnd) this.tokens++
+    // (A budget the reply runs out of; one a prompt's own close ended isn't.)
+    if (this.spent) this.exhausted = true
+    this.accept(token)
+  }
+
+  private startCounting() {
+    this.state = "counting"
+    this.remaining = this.limit
+    if (this.remaining <= 0) this.force()
+  }
+
+  private force() {
+    this.state = "forcing"
+    this.at = 0
+  }
+
+  private get spent() { return this.state === "forcing" || this.state === "waiting" }
+
+  private accept(token: number) {
+    switch (this.state) {
+      case "idle":
+      case "done":
+        // A new start tag re-arms a fresh budget: some models write several thoughts.
+        if (token === this.think) this.startCounting()
+        return
+      case "counting":
+      case "waiting": {
+        if (token === this.thinkEnd) {
+          this.state = "done"
+          return
+        }
+        const complete = utf8Complete(this.bytesOf(token))
+        if (this.state === "waiting") {
+          if (complete) this.force()
+        } else if (--this.remaining <= 0) {
+          if (complete) this.force()
+          else this.state = "waiting"
+        }
+        return
+      }
+      case "forcing":
+        // (An end tag already in the prompt, as in "<think></think>", ends the forcing too.)
+        this.at++
+        if (token === this.thinkEnd || this.at >= this.forced.length) this.state = "done"
     }
-    return this.closingMask
   }
 
   get stats() {
     return {
       thinkingTokens: this.tokens,
       thinkingBudgetTokens: this.limit,
-      thinkingBudgetExhausted: this.exhausted
+      thinkingBudgetExhausted: this.exhausted || this.spent
     }
   }
+}
+
+/**
+ * Whether a token's bytes end in a whole UTF-8 character, as llama.cpp
+ * judges a token's own piece (common/unicode.cpp, common_utf8_is_complete):
+ * a piece of continuation bytes alone is not.
+ */
+export function utf8Complete(bytes: Uint8Array): boolean {
+  if (bytes.length === 0) return true
+  for (let i = 1; i <= Math.min(4, bytes.length); i++) {
+    const c = bytes[bytes.length - i]!
+    if ((c & 0xc0) !== 0x80) {
+      const expected = c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : c >= 0xc0 ? 2 : 1
+      return i >= expected
+    }
+  }
+  return false
 }
 
 /** With no budget, generation keeps its usual sampling and template behavior. */
 export function createThinkingBudget(
   limit: number | undefined,
   markers: { think: number | null; thinkEnd: number | null },
-  startsInThinking: boolean,
-  closing?: readonly number[]
+  prefill: () => Iterable<number>,
+  bytesOf: (token: number) => Uint8Array
 ): ThinkingBudget | null {
   if (limit === undefined) return null
   if (!Number.isSafeInteger(limit) || limit < 0) {
@@ -97,46 +140,39 @@ export function createThinkingBudget(
   ) {
     throw new Error("A thinking budget requires distinct single-token <think> and </think> markers.")
   }
-  if (closing && (closing.filter((id) => id === thinkEnd).length !== 1 || closing.includes(think))) {
-    throw new Error("A thinking budget's closing must hold the </think> marker exactly once, and no <think>.")
-  }
-  return new ThinkingBudget(limit, think, thinkEnd, startsInThinking, closing)
+  const budget = new ThinkingBudget(limit, think, thinkEnd, bytesOf)
+  budget.prefill(prefill())
+  return budget
 }
 
-type ClosingTokenizer = {
-  specialTokens: { think: number | null; thinkEnd: number | null }
-  applyChatTemplate(messages: Array<{ role: "user" | "assistant"; content: string; reasoning_content?: string }>, options?: { enableThinking?: boolean }): string
+type PromptTokenizer<Message, Options> = {
+  applyChatTemplate(messages: Array<Message>, options?: Options): string
   encode(text: string, options?: { addSpecialTokens?: boolean }): Array<number>
+  decode(ids: ArrayLike<number>): string
 }
-
-const closings = new WeakMap<object, readonly number[]>()
 
 /**
- * The tokens the chat template writes between a reply's reasoning and its
- * answer, read by writing one back: a budget closes thinking the same way.
- * The end marker alone when the template shows no single close.
+ * The generation prompt's tokens: what the template writes for the reply's
+ * turn before the reply (the prompt with add_generation_prompt less the
+ * prompt without it; a continued message's opening, thought and text), as
+ * llama.cpp finds it (common/chat.cpp,
+ * common_chat_template_generation_prompt_impl) and tokenizes it, a leading
+ * space some tokenizers put before its first token left out
+ * (common/sampling.cpp, common_sampler_init).
  */
-export function templateClosing(tokenizer: ClosingTokenizer): readonly number[] {
-  const cached = closings.get(tokenizer)
-  if (cached) return cached
-  const { think, thinkEnd } = tokenizer.specialTokens
-  let closing: readonly number[] = thinkEnd === null ? [] : [thinkEnd]
-  if (thinkEnd !== null) {
-    try {
-      const reasoning = "⁣reasoning⁣", answer = "⁣answer⁣"
-      const text = tokenizer.applyChatTemplate(
-        [{ role: "user", content: "?" }, { role: "assistant", content: answer, reasoning_content: reasoning }],
-        { enableThinking: true }
-      )
-      const from = text.indexOf(reasoning), to = text.indexOf(answer)
-      if (from >= 0 && to > from) {
-        const ids = tokenizer.encode(text.slice(from + reasoning.length, to), { addSpecialTokens: false })
-        if (ids.filter((id) => id === thinkEnd).length === 1 && (think === null || !ids.includes(think))) closing = ids
-      }
-    } catch {
-      // A template that can't write reasoning back: the marker alone.
-    }
-  }
-  closings.set(tokenizer, closing)
-  return closing
+export function generationPromptTokens<Message, Options extends { addGenerationPrompt?: boolean; continueFinalMessage?: boolean }>(
+  tokenizer: PromptTokenizer<Message, Options>,
+  chat: Array<Message>,
+  options: Options
+): Array<number> {
+  const continued = !!options.continueFinalMessage
+  const closed = { ...options, addGenerationPrompt: false, continueFinalMessage: false }
+  const before = tokenizer.applyChatTemplate(continued ? chat.slice(0, -1) : chat, closed)
+  const full = tokenizer.applyChatTemplate(chat, continued ? options : { ...options, addGenerationPrompt: true })
+  let n = 0
+  while (n < before.length && n < full.length && before[n] === full[n]) n++
+  const text = full.slice(n)
+  const ids = tokenizer.encode(text, { addSpecialTokens: false })
+  if (ids.length && /^\s/.test(tokenizer.decode([ids[0]!])) && !/^\s/.test(text)) ids.shift()
+  return ids
 }

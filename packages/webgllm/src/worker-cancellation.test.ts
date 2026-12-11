@@ -26,6 +26,7 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
   import { createThinkingBudget } from './thinking-budget.js';
   import { outputTokenLimit } from './generation-limits.js';
   import { StructuredGeneration } from './structured-generation.js';
+  import { tokenAllowed } from './constraint/index.js';
   import { withPromptCachePolicy } from './prompt-cache-policy.js';
   import { PrefixStore, savePromptPrefix } from './prefix-store.js';
   import { persistPrefix, untilAborted } from './prefix-disk.js';

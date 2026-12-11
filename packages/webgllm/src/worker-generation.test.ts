@@ -27,9 +27,10 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
   import { adaptivePrefixFor } from './checkpoint-policy.js';
   import { modelMeta } from './model-meta.js';
   import { anchorFor, readPrompt, systemPrefixFor, templateFramingFor } from './prompt.js';
-  import { createThinkingBudget, templateClosing, zeroBudgetClose } from './thinking-budget.js';
+  import { createThinkingBudget, generationPromptTokens } from './thinking-budget.js';
   import { outputTokenLimit } from './generation-limits.js';
   import { StructuredGeneration, maskLogits } from './structured-generation.js';
+  import { tokenAllowed } from './constraint/index.js';
   import { withPromptCachePolicy } from './prompt-cache-policy.js';
   import { PrefixStore, savePromptPrefix } from './prefix-store.js';
   import { persistPrefix, untilAborted } from './prefix-disk.js';
@@ -72,6 +73,7 @@ const words = ["Hello", " world", ".", " STOP", " more", "{", "\"city\"", ":", "
   "\n<function=get_weather>\n", "<parameter=city>\n", "Oslo", "\n</parameter>\n", "</function>\n", "nk>{"]
 words.forEach((w, i) => { TEXT[10 + i] = w })
 const id = (w: string) => 10 + words.indexOf(w)
+const GENERATION = "\u0000generation prompt"
 
 /**
  * A model whose greedy picks follow `script` (then EOS), and whose sampled
@@ -158,7 +160,10 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
   }
   const tokenizer = {
     encodeChat: () => options.prompt ?? [2, 20, 21, 22, 23, 24],
+    // The template's generation prompt (see generationPromptTokens): the prompt's last turn, from its <|im_start|>.
+    applyChatTemplate: (_chat: unknown, o: { addGenerationPrompt?: boolean; continueFinalMessage?: boolean }) => o.addGenerationPrompt || o.continueFinalMessage ? GENERATION : "",
     encode: (prompt: string) => {
+      if (prompt === GENERATION) { const all = options.prompt ?? [2, 20, 21, 22, 23, 24]; return all.slice(all.lastIndexOf(2)) }
       reads.raw.push(prompt)
       return prompt === "" ? [] : prompt.endsWith("<think>") ? [2, 20, THINK] : [2, 20, 21]
     },
@@ -171,7 +176,7 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
     isSpecial: (t: number) => t < 10,
     tokenToId: (token: string) => Object.entries(TEXT).find(([, text]) => text === token)?.[0] as number | undefined,
     constraintTokenizer: {},
-    decode: (ids: number[]) => ids.map((t) => TEXT[t] ?? "").join(""),
+    decode: (ids: ArrayLike<number>) => Array.from(ids, (t) => TEXT[t] ?? "").join(""),
     tokenBytes: (t: number) => new TextEncoder().encode(TEXT[t] ?? ""),
     createStreamDecoder: () => ({ push: (t: number) => TEXT[t] ?? "", flush: () => "" })
   }
@@ -281,7 +286,8 @@ function jsonConstraint(last: number) {
   const constraint: Constraint = {
     vocabSize: 64, eosTokenId: EOS,
     get complete() { return accepted.includes(last) },
-    computeMask: () => new Uint32Array(2).fill(0xffffffff),
+    // Any text and the end; no other control token (ids 2–9), as a schema allows none.
+    computeMask: () => Uint32Array.of(0xffffffff & ~0x3fc, 0xffffffff),
     accept: (t) => { accepted.push(t) },
     clone: () => constraint,
     dispose: () => {}
@@ -370,12 +376,22 @@ test("required: a drafted </think> doesn't let the next token through on the thi
   }
 })
 
-test("required with a thinking budget: a close written as text ends the budgeted thinking, so the call isn't cut into", async () => {
-  // "</thi"+"nk>" closes the thought; the call after it runs past an 8-token budget counted from the thought's start.
+test("a close written as text doesn't end a thinking budget: its </think> comes at the budget, as llama.cpp's", async () => {
+  // "</thi"+"nk>" in ordinary tokens; the budget of 4 runs out at "Hello" and forces its close in place of " more".
+  const ranked = [[id("a")], [id("</thi")], [id("nk>")], [id("Hello")], [id(" more")], [id(" world")]]
+  for (const speculative of [false, true]) {
+    const s = scripted([], { ranked, drafting: speculative, prompt: [2, 20, THINK] })
+    await s.generate(request({ thinking: true, thinkingBudgetTokens: 4, speculative }))
+    assert.equal(text(s.messages), "<think>a</thi" + "nk>Hello</think> world", `speculative: ${speculative}`)
+    assert.equal(done(s.messages).stats.thinkingTokens, 4)
+  }
+})
+
+test("a required call being written isn't cut into by a budget a close written as text didn't end", async () => {
   const script = [id("a"), id("</thi"), id("nk>"), ...CALL]
   for (const speculative of [false, true]) {
     const s = scripted(script, { prompt: [2, 20, THINK] })
-    await s.generate(request({ tools: [weather], toolChoice: "required", thinking: true, thinkingBudgetTokens: 8, speculative }))
+    await s.generate(request({ tools: [weather], toolChoice: "required", thinking: true, thinkingBudgetTokens: 4, speculative }))
     assert.equal(text(s.messages), "<think>a</thi" + "nk>" + callText, `speculative: ${speculative}`)
     assert.equal(done(s.messages).finishReason, "stop")
   }
@@ -421,9 +437,31 @@ test("a zero budget closes the empty thought at the reply's first token, with no
     const stats = done(s.messages).stats
     assert.equal(stats.thinkingTokens, 0)
     assert.equal(stats.thinkingBudgetExhausted, true)
-    // Closed at the budget: <think> is masked from the answer's first token on; </think> isn't.
-    assert.ok(!allows(s.stepMasks[0]!, THINK) && allows(s.stepMasks[0]!, THINK_END))
+    // Nothing is masked after the close: a new <think> would get a fresh budget, as llama.cpp's.
+    assert.ok(allows(s.stepMasks[0]!, THINK) && allows(s.stepMasks[0]!, THINK_END))
   }
+})
+
+test("after the budget's close, a new <think> re-arms a fresh budget", async () => {
+  const s = scripted([], { ranked: [[id("a")], [id("b")], [id("Hello")], [THINK], [id("c")], [id("d")], [id(" world")]], prompt: [2, 20, THINK] })
+  await s.generate(request({ thinking: true, thinkingBudgetTokens: 1 }))
+  assert.equal(text(s.messages), "<think>a</think>Hello<think>c</think> world")
+})
+
+test("Qwen3.5's generation prompt ends <think>\\n: the newline spends a token, and a zero budget forces nothing, as llama.cpp's", async () => {
+  const NL = id("\n\n")
+  const one = scripted([], { ranked: [[id("a")], [id("b")], [id("Hello")]], prompt: [2, 20, THINK, NL] })
+  await one.generate(request({ thinking: true, thinkingBudgetTokens: 2 }))
+  assert.equal(text(one.messages), "<think>a</think>Hello")
+  const zero = scripted([id("a"), THINK_END, id("Hello")], { prompt: [2, 20, THINK, NL] })
+  await zero.generate(request({ thinking: true, thinkingBudgetTokens: 0 }))
+  assert.equal(text(zero.messages), "<think>a</think>Hello")
+})
+
+test("with thinking off, a thought the model opens itself is held to the budget", async () => {
+  const s = scripted([], { ranked: [[THINK], [id("a")], [id("b")], [id("Hello")]], prompt: [2, 20, THINK, THINK_END] })
+  await s.generate(request({ thinking: false, thinkingBudgetTokens: 1 }))
+  assert.equal(text(s.messages), "<think>a</think>Hello")
 })
 
 test("a zero budget with a required call: the call comes right after the close", async () => {
@@ -431,7 +469,6 @@ test("a zero budget with a required call: the call comes right after the close",
     const s = scripted(CALL, { prompt: [2, 20, THINK] })
     await s.generate(request({ tools: [weather], toolChoice: "required", thinking: true, thinkingBudgetTokens: 0, speculative }))
     assert.equal(text(s.messages), "<think></think>" + callText, `speculative: ${speculative}`)
-    assert.ok(!allows(s.stepMasks[0]!, THINK), "no thought opens again")
   }
 })
 
