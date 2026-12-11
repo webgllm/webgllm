@@ -204,6 +204,19 @@ test("json_schema objects that don't set additionalProperties are closed, as too
   assert.deepEqual(planCompletion({ model: LFM3, messages: hi, response_format: { type: "json_object" } }).generate.outputSchema, { type: "object" })
 })
 
+test("allowed_tools as llama.cpp master reads it: auto or required, names that each match one tool", () => {
+  const time = { type: "function" as const, function: { name: "get_time", parameters: { type: "object", properties: {} } } }
+  const allowed = (mode: string, names: Array<string>) => ({ type: "allowed_tools", allowed_tools: { mode, tools: names.map((name) => ({ type: "function", function: { name } })) } })
+  const plan = (tool_choice: unknown) => planCompletion({ model: LFM3, messages: hi, tools: [weather, time], tool_choice } as never)
+  assert.deepEqual(plan(allowed("required", ["get_time"])).generate.toolChoice, { mode: "required", names: ["get_time"] })
+  assert.deepEqual(plan(allowed("auto", ["get_time"])).generate.toolChoice, { mode: "auto", names: ["get_time"] })
+  // An empty list: "none" for auto, refused for required.
+  assert.equal(plan(allowed("auto", [])).generate.toolChoice, "none")
+  assert.equal(code(() => plan(allowed("required", []))), "TypeError")
+  assert.equal(code(() => plan(allowed("required", ["nope"]))), "TypeError")
+  assert.equal(code(() => plan(allowed("sometimes", ["get_time"]))), "TypeError")
+})
+
 test("tools and tool_choice", () => {
   const auto = planCompletion({ model: LFM3, messages: hi, tools: [weather] })
   assert.equal(auto.parseTools, true)

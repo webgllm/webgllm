@@ -82,6 +82,7 @@ export type ChatCompletionToolChoiceOption =
   | "auto"
   | "required"
   | { type: "function"; function: { name: string } }
+  | { type: "allowed_tools"; allowed_tools: { mode: "auto" | "required"; tools: Array<{ type: "function"; function: { name: string } }> } }
 
 export type ResponseFormat =
   | { type: "text" }

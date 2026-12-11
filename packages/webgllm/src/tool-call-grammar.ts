@@ -8,12 +8,12 @@
  *
  * The two formats, as llama.cpp builds their grammars:
  *
- * - XML (LFM3, Qwen3.5; llama.cpp's tag-tagged autoparser):
+ * - XML (LFM3, Qwen3.5; llama.cpp's qwen3-coder handler):
  *   `<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n...</function>\n</tool_call>`.
- *   Required parameters first, in the order the schema declares them, then
- *   optional ones in any order (once each here). A value that may be a
- *   string is raw text up to `\n</parameter>`; any other value is JSON held
- *   to the parameter's schema.
+ *   Required parameters in any order (the schema's past 6), then optional
+ *   ones in any order, repeats allowed. A value that may be a string is raw
+ *   text up to `\n</parameter>\n`; any other value is a newline and JSON
+ *   held to the parameter's schema.
  * - Python style (LFM2; llama.cpp's python_style_tool_calls):
  *   `<|tool_call_start|>[name(key="value", n=1), ...]<|tool_call_end|>`.
  *   Arguments in any order, repeats allowed, none required. A parameter
@@ -22,18 +22,14 @@
  *   as llama.cpp's grammar takes it. Tools that weren't offered may be called
  *   too (llama.cpp's undeclared calls), except under a named tool choice.
  *
- * After a call, the reply ends, as llama.cpp's grammar ends it: with
- * parallel calls, XML calls may follow (whitespace between them).
+ * After a call, the reply ends, as llama.cpp's grammar ends it: after an
+ * XML call, whitespace first, and with parallel calls more XML calls.
  *
- * A required call (tool_choice "required", or a named tool) is the reply:
- * its thinking first, where it thinks, then the call's opening marker, with
- * no text before it. llama.cpp's grammar lets text come before a required
- * call; OpenAI's API, DeepSeek's and Apple's Foundation Models write none,
- * and an agent loop that must think, call, think and call again read that
- * text as an answer (LFM3 thinking with a budget of 0 wrote its whole answer
- * before each call). So in a thought, a token that would close it as text
- * and go on with answer text (LFM3's `>.` after `</think`) is refused too:
- * the close may come in one token, but nothing but whitespace after it.
+ * A required call (tool_choice "required", a named tool, allowed_tools
+ * "required"): the reply can't end before one (the handler masks its end).
+ * Thinking is free. In the XML format at most one line of up to 256
+ * characters may come before the call, after the thinking (see preamble);
+ * in LFM2's, any text, as llama.cpp master has it.
  *
  * As in llama.cpp's byte-level grammars, a token may cross between a JSON
  * value and the call's text. One may close a value and start the text after
@@ -54,7 +50,7 @@
 import { StructuredOutputError, tokenAllowed } from "./constraint/index.js"
 import type { Constraint } from "./constraint/index.js"
 import type { ChatTool } from "./tokenizer.js"
-import { closesWithText, createThinkingTracker } from "./reply.js"
+import { createThinkingTracker } from "./reply.js"
 import { closeObjects } from "./tool-choice.js"
 import type { ToolFormat } from "./tool-calls.js"
 import { isString, mayBeString, toolSchema, valueSchema } from "./tool-schemas.js"
@@ -410,8 +406,18 @@ type Tool = ToolSchema
 /** A value's JSON Schema for the constraint: the parameter's own, references resolved, objects closed as llama.cpp reads them. */
 const jsonSchema = (tool: Tool, schema: unknown) => closeObjects(valueSchema(tool, schema)) as object
 
-/** The XML format's call, after its opening marker. */
-function xmlCall(tools: Array<Tool>, end: number): State {
+/** Where the XML format's call ends: its closing marker, then what the reply may do after it. */
+type XmlEnd = { end: number; eog: ReadonlyArray<number>; start: number; parallel: boolean }
+
+/**
+ * The XML format's call, after its opening marker, as llama.cpp's
+ * qwen3-coder grammar (common/parsers/qwen3-coder.cpp) holds it: the
+ * required parameters in any order (in the schema's order past 6, as
+ * permute does), then optional ones in any order, repeats allowed. After
+ * the closing marker, whitespace, then the reply's end or (parallel) the
+ * next call.
+ */
+function xmlCall(tools: Array<Tool>, at: XmlEnd): State {
   const args = (tool: Tool, used: Array<string>): State => {
     const value = (name: string, schema: unknown): State => {
       const after = () => args(tool, [...used, name])
@@ -422,15 +428,25 @@ function xmlCall(tools: Array<Tool>, end: number): State {
     // A value that may be a string: raw text from the tag on (its leading newline optional, as llama.cpp's
     // grammar writes it); any other: a newline, then JSON.
     const open = ([name, schema]: [string, unknown]) => ({ text: mayBeString(tool, schema) ? `<parameter=${name}>` : `<parameter=${name}>\n`, next: () => value(name, schema) })
-    const required = tool.required.find((r) => !used.includes(r))
-    if (required !== undefined) return pick([open(tool.properties.find(([name]) => name === required)!)])
+    const required = tool.properties.filter(([name]) => tool.required.includes(name))
+    const left = required.filter(([name]) => !used.includes(name))
+    if (left.length) return pick((required.length > MAX_PERMUTE ? left.slice(0, 1) : left).map(open))
     return pick([
-      { text: "</function>\n", next: (): State => ({ k: "special", ids: [end], next: () => ({ k: "end" }) }) },
-      ...tool.properties.filter(([name]) => !used.includes(name)).map(open)
+      { text: "</function>\n", next: (): State => ({ k: "special", ids: [at.end], next: () => afterXmlCall(tools, at) }) },
+      ...tool.properties.filter(([name]) => !tool.required.includes(name)).map(open)
     ])
   }
   return pick(tools.map((tool) => ({ text: `\n<function=${tool.name}>\n`, next: () => args(tool, []) })))
 }
+/** llama.cpp's COMMON_CHAT_MAX_PERMUTE (common/chat-peg-parser.h): past it, required parameters keep the schema's order. */
+const MAX_PERMUTE = 6
+/** After an XML call's closing marker: whitespace (`p.space()`), then the end of the reply or, with parallel calls, another call. */
+const afterXmlCall = (tools: Array<Tool>, at: XmlEnd): State =>
+  space(() => ({
+    k: "special",
+    ids: [...at.eog, ...(at.parallel ? [at.start] : [])],
+    next: (id) => (id === at.start ? xmlCall(tools, at) : { k: "end" })
+  }))
 
 /** Up to 20 spaces or tabs, then `next`. */
 const indent = (n: number, next: Next): State =>
@@ -484,6 +500,31 @@ const identifier = (next: Next): State => {
 }
 
 /**
+ * The text before a required call in the XML format, after the thinking:
+ * whitespace, at most one line of up to 256 characters with no `<`, and
+ * whitespace, then the call's opening marker. This is the rule of
+ * https://github.com/ggml-org/llama.cpp/pull/33877 (`reasoning << chars("[^\\n<]", 0, 256) << call`), open
+ * upstream and tracked in https://github.com/webgllm/webgllm/issues/37; llama.cpp master lets any text
+ * come first, and a model that would rather answer kept writing until its token limit. (Characters
+ * are counted, not bytes.)
+ */
+function preamble(call: Next): State {
+  const line = (n: number, next: Next, cont = 0): State => {
+    if (cont > 0) return fn((b) => (b >= 0x80 && b < 0xc0 ? line(n, next, cont - 1) : null))
+    if (n >= 256) return next()
+    return alt([next(), fn((b) => {
+      if (b === 0x0a || b === 0x3c) return null
+      if (b < 0x80) return line(n + 1, next)
+      if (b >= 0xc0 && b < 0xe0) return line(n + 1, next, 1)
+      if (b >= 0xe0 && b < 0xf0) return line(n + 1, next, 2)
+      if (b >= 0xf0 && b < 0xf8) return line(n + 1, next, 3)
+      return null
+    })])
+  }
+  return space(() => line(0, () => space(call)))
+}
+
+/**
  * The Python-style list of calls, after its opening marker, as llama.cpp's
  * python_style_tool_calls (chat-peg-parser.cpp) builds it for LFM2:
  * `[` space call (`,` space call)* space `]` (one call without parallel
@@ -528,12 +569,13 @@ export type ToolCallGrammarOptions = {
   /** The call's opening and closing markers (special tokens). */
   start: number
   end: number
-  eos: number
+  /** The tokens that end the reply (end of generation). */
+  eog: ReadonlyArray<number>
   think: number | null
   thinkEnd: number | null
   /** Whether the reply starts inside a thought (no call is read there). */
   startsInThinking: boolean
-  /** A call is required: outside thinking, the reply opens with it, no text first. */
+  /** A call is required (the reply can't end before one; the handler masks its end). In the XML format, only a short line may come before it (see preamble). */
   required?: boolean
   /** Whether the reply may open a thought itself first (a model that writes its own `<think>`), where it doesn't start in one. */
   opensThinking?: boolean
@@ -577,37 +619,33 @@ export class ToolCallGrammar {
   constructor(private readonly o: ToolCallGrammarOptions) {
     this.thinking = createThinkingTracker({ startsInThinking: o.startsInThinking })
     this.tools = o.tools.map(toolSchema)
+    if (!o.startsInThinking) this.pre = this.freshPreamble()
   }
 
-  /** Inside a call. */
-  get calling() { return this.state !== null && this.state.k !== "end" }
-  /** Inside a call or past one, or held to a required call's opening: each token has its own mask (no drafts). */
-  get holding() { return this.state !== null || this.opening || this.closingHeld }
+  /** Inside a call (not past it). */
+  get calling() { return this.state !== null && this.state.k !== "end" && !this.closed }
+  /** Inside a call or past one, or before a required XML call outside thinking: each token has its own mask (no drafts). */
+  get holding() { return this.active !== null }
 
-  /** Before a required call, outside thinking: only its opening marker may come (or a thought's, at the reply's start). */
-  private get opening() { return !!this.o.required && this.state === null && !this.thinking.thinking }
-
-  /** Before a required call, in a thought whose end begins a `</think>` written as text: its close is checked token by token. */
-  private get closingHeld() { return !!this.o.required && this.state === null && this.thinking.closing > 0 }
-
-  /** Before a required call, in a thought: every token but the end and those that would close it with answer text after; null where none would. */
-  private closingMask(): Uint32Array | null {
-    const held = this.thinking.closing
-    const known = this.closingMasks.get(held)
-    if (known !== undefined) return known
-    const refused = closesWithText(this.o.vocab, this.o.vocab.size, (id) => this.o.vocab.bytes[id], held)
-    let bits: Uint32Array | null = null
-    if (refused.length) {
-      bits = new Uint32Array(Math.ceil(this.o.vocab.size / 32)).fill(0xffffffff)
-      for (const id of [...refused, this.o.eos]) bits[id >>> 5] &= ~(1 << (id & 31))
-    }
-    this.closingMasks.set(held, bits)
-    return bits
+  /** The last call's closing marker was taken in (and no call opened since). */
+  private closed = false
+  /** Before a required XML call, outside thinking: the text that may come first (see preamble); null where none is held. */
+  private pre: State | null = null
+  /** The state the next token is held to, or null where nothing is. */
+  private get active(): State | null {
+    if (this.state !== null) return this.state
+    return this.pre !== null && !this.thinking.thinking ? this.pre : null
   }
-  private closingMasks = new Map<number, Uint32Array | null>()
+  /** A fresh preamble where the format holds a required call's: the XML format's (LFM2's text before a call is free, as in llama.cpp). */
+  private freshPreamble(): State | null {
+    if (!this.o.required || this.o.format === "lfm2") return null
+    return preamble(() => ({ k: "special", ids: [this.o.start], next: () => this.begin() }))
+  }
 
   private begin(): State {
-    return this.o.format === "lfm2" ? pythonCalls(this.tools, this.o.end, this.o.parallel, !this.o.restricted) : xmlCall(this.tools, this.o.end)
+    return this.o.format === "lfm2"
+      ? pythonCalls(this.tools, this.o.end, this.o.parallel, !this.o.restricted)
+      : xmlCall(this.tools, { end: this.o.end, eog: this.o.eog, start: this.o.start, parallel: this.o.parallel })
   }
 
   /**
@@ -616,7 +654,7 @@ export class ToolCallGrammar {
    * next mask.
    */
   async ready() {
-    const s = this.state
+    const s = this.active
     if (s?.k === "json" && !this.sub) {
       this.sub = (await this.freshFor(s.schema, false))!.constraint!.clone()
       this.after = this.afterOf(s)
@@ -720,22 +758,12 @@ export class ToolCallGrammar {
 
   /** The tokens that may come next, or null where the call doesn't decide (outside a call). */
   mask(): Uint32Array | null {
-    const s = this.state
-    if (s === null) {
-      if (!this.opening) return this.o.required && this.thinking.thinking ? this.closingMask() : null
-      const bits = new Uint32Array(Math.ceil(this.o.vocab.size / 32))
-      setBit(bits, this.o.start)
-      if (this.o.opensThinking && !this.started && this.o.think !== null) setBit(bits, this.o.think)
-      return bits
-    }
+    const s = this.active
+    if (s === null) return null
     const bits = new Uint32Array(Math.ceil(this.o.vocab.size / 32))
     switch (s.k) {
       case "end":
-        setBit(bits, this.o.eos)
-        if (this.o.parallel && this.o.format !== "lfm2") {
-          setBit(bits, this.o.start)
-          for (const id of this.o.vocab.whitespace) setBit(bits, id)
-        }
+        for (const id of this.o.eog) setBit(bits, id)
         return bits
       case "special":
         for (const id of s.ids) setBit(bits, id)
@@ -744,7 +772,7 @@ export class ToolCallGrammar {
         if (!this.sub) throw new Error("ToolCallGrammar.ready() must run before mask().")
         const value = this.sub.computeMask()
         bits.set(value.subarray(0, bits.length))
-        bits[this.o.eos >>> 5] &= ~(1 << (this.o.eos & 31))
+        for (const id of this.o.eog) bits[id >>> 5] &= ~(1 << (id & 31))
         if (this.sub.complete) allow(this.o.vocab, this.after!, bits)
         // A token may also run past the value's end: a head that ends it, then the text after it.
         const after = this.after!
@@ -766,6 +794,8 @@ export class ToolCallGrammar {
         if (this.prepared?.state === s) bits.set(this.prepared.bits)
         else this.walk(s, bits, this.into)
         for (const id of specialsOf(s)) setBit(bits, id)
+        // (Before a required call, a model that writes its own `<think>` may open a thought first.)
+        if (s === this.pre && this.o.opensThinking && !this.started && this.o.think !== null) setBit(bits, this.o.think)
         return bits
     }
   }
@@ -785,11 +815,24 @@ export class ToolCallGrammar {
   observe(token: number, text?: string) {
     this.started = true
     const s = this.state
-    if (s === null || s.k === "end") {
-      if (!this.thinking.thinking && token === this.o.start && (s === null || this.o.parallel)) this.state = this.begin()
+    if (s === null) {
+      const thinking = this.thinking.thinking
+      if (!thinking && token === this.o.start) {
+        this.state = this.begin()
+        this.pre = null
+      } else if (!thinking && this.pre) {
+        // Text before a required call (a special token, like a model's own `<think>`, leaves it as it is).
+        const bytes = this.o.vocab.bytes[token] ?? new Uint8Array(0)
+        if (bytes.length) this.pre = run(this.pre, bytes)
+      }
       this.thinking.observe(text ?? this.textOf(token))
+      // A thought that closed: the text before the call starts after it.
+      if (thinking && !this.thinking.thinking && this.state === null) this.pre = this.freshPreamble()
       return
     }
+    if (s.k === "end") return
+    if (token === this.o.end) this.closed = true
+    else if (token === this.o.start) this.closed = false
     if (s.k === "special") {
       if (!s.ids.includes(token)) throw new Error("The tool call's grammar didn't allow that token.")
       this.state = s.next(token)

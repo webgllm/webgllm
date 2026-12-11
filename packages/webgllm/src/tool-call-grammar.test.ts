@@ -55,7 +55,7 @@ const time: ChatTool = { type: "function", function: { name: "get_time", descrip
 
 function grammar(format: "lfm3" | "lfm2", parallel = true, tools = [weather, time]) {
   return new ToolCallGrammar({
-    format, tools, parallel, vocab: callVocab(tokenizer), start: START, end: END, eos: EOS, think: THINK, thinkEnd: THINK_END,
+    format, tools, parallel, vocab: callVocab(tokenizer), start: START, end: END, eog: [EOS], think: THINK, thinkEnd: THINK_END,
     startsInThinking: false, json: async () => digits()
   })
 }
@@ -137,80 +137,82 @@ test("a <think> opens a thought only where the reply reader opens one: at the st
   assert.equal(g.calling, true)
 })
 
-test("a required call is the reply: after thinking, only the call's marker; never text before it", async () => {
-  const required = (startsInThinking: boolean, opensThinking: boolean) => new ToolCallGrammar({
-    format: "lfm3", tools: [weather, time], parallel: true, vocab: callVocab(tokenizer), start: START, end: END, eos: EOS, think: THINK, thinkEnd: THINK_END,
+test("a required XML call (llama.cpp PR #33877): after the thinking, at most one line of 256 characters, then the call", async () => {
+  const required = (startsInThinking: boolean, opensThinking: boolean, format: "lfm3" | "lfm2" = "lfm3") => new ToolCallGrammar({
+    format, tools: [weather, time], parallel: true, vocab: callVocab(tokenizer), start: START, end: END, eog: [EOS], think: THINK, thinkEnd: THINK_END,
     startsInThinking, required: true, opensThinking, json: async () => digits()
   })
-  const only = (mask: Uint32Array | null, ids: Array<number>) => {
-    assert.ok(mask, "the reply is constrained")
-    for (let id = 0; id < 1005; id++) assert.equal(allowed(mask, id), ids.includes(id), `${id} ${JSON.stringify(texts.get(id))}`)
-  }
-  // A model that doesn't think: the reply opens with the call, and holds drafts until then.
+  // One line, then whitespace, then the call; the reply's end isn't among the tokens.
   {
     const g = required(false, false)
-    only(g.mask(), [START])
     assert.equal(g.holding, true)
-    await write(g, [START, "\n<function=", "get_time", ">\n", "</function>\n", END])
+    await g.ready()
+    assert.ok(allowed(g.mask(), START) && allowed(g.mask(), "L".charCodeAt(0)) && !allowed(g.mask(), EOS))
+    await write(g, ["Let me call it.", "\n", START, "\n<function=", "get_time", ">\n", "</function>\n", END])
     assert.equal(g.calling, false, "the call closed")
-    assert.notEqual(g.mask(), null, "past the call, the reply ends or another call opens")
   }
-  // A model that writes its own <think>: it may open a thought at the reply's start, and think freely inside.
+  // A second line, or `<`, isn't allowed.
+  {
+    const g = required(false, false)
+    await write(g, ["Hello!", "\n"])
+    await g.ready()
+    assert.ok(!allowed(g.mask(), "H".charCodeAt(0)) && allowed(g.mask(), START))
+    const h = required(false, false)
+    await write(h, ["a"])
+    await h.ready()
+    assert.ok(!allowed(h.mask(), "<".charCodeAt(0)))
+  }
+  // 256 characters, not 257 (characters, not bytes).
+  {
+    const g = required(false, false)
+    await write(g, ["a".repeat(256)])
+    await g.ready()
+    assert.ok(!allowed(g.mask(), "a".charCodeAt(0)) && allowed(g.mask(), 10) && allowed(g.mask(), START))
+  }
+  // A model that writes its own <think> may open a thought first; thinking is free, and the line comes after it.
   {
     const g = required(false, true)
-    only(g.mask(), [START, THINK])
+    await g.ready()
+    assert.ok(allowed(g.mask(), THINK))
     g.observe(THINK)
-    // (Thinking is free: only a close that goes on with answer text is refused; see the next test.)
-    assert.ok(allowed(g.mask(), "p".charCodeAt(0)) && allowed(g.mask(), THINK_END) && allowed(g.mask(), START))
+    assert.equal(g.mask(), null, "thinking is free (the handler keeps the reply from ending)")
     assert.equal(g.holding, false)
-    for (const c of "plan") g.observe(c.charCodeAt(0))
+    for (const c of "plan\nmore") g.observe(c.charCodeAt(0))
     g.observe(THINK_END)
-    // After the thought, the call, and no second thought.
-    only(g.mask(), [START])
+    await g.ready()
+    assert.equal(g.holding, true)
+    assert.ok(allowed(g.mask(), "S".charCodeAt(0)) && allowed(g.mask(), START) && !allowed(g.mask(), THINK))
   }
-  // A reply the template opens in a thought: thinking is free until it closes, then the call.
+  // A reply the template opens in a thought: free until it closes.
   {
     const g = required(true, false)
-    assert.ok(allowed(g.mask(), "p".charCodeAt(0)) && allowed(g.mask(), THINK_END))
-    assert.equal(g.holding, false)
-    for (const c of "plan") g.observe(c.charCodeAt(0))
+    assert.equal(g.mask(), null)
     g.observe(THINK_END)
-    only(g.mask(), [START])
-    assert.equal(g.holding, true)
+    await write(g, ["\n", "\n", "Sure.", " ", START])
+    assert.equal(g.calling, true)
   }
+  // LFM2: any text before the call, as llama.cpp master's lfm2 grammar has it (#37).
+  assert.equal(required(false, false, "lfm2").mask(), null)
   // Not required ("auto"): nothing is constrained outside a call.
   assert.equal(grammar("lfm3").mask(), null)
   assert.equal(grammar("lfm3").holding, false)
 })
 
-test("a required call: a token that closes the thought written as text can't carry answer text with it (LFM3's `>.`)", async () => {
-  const g = new ToolCallGrammar({
-    format: "lfm3", tools: [weather, time], parallel: true, vocab: callVocab(tokenizer), start: START, end: END, eos: EOS, think: THINK, thinkEnd: THINK_END,
-    startsInThinking: true, required: true, json: async () => digits()
-  })
-  // Mid-thought, a token that closes it and goes on is refused at once; one that closes it with whitespace isn't.
-  for (const c of "plan") g.observe(c.charCodeAt(0))
-  let mask = g.mask()
-  assert.ok(!allowed(mask, idOf("</think>.")), "closes, then text")
-  assert.ok(allowed(mask, idOf("</think>\n")) && allowed(mask, THINK_END) && allowed(mask, idOf("</think")) && allowed(mask, idOf("</thi")))
-  assert.ok(!allowed(mask, EOS), "the reply can't end before the call")
-  // After "</think" (written as text), ">." would close it and leave "." as answer text: refused; ">" isn't.
-  g.observe(idOf("</think"))
-  assert.equal(g.holding, true, "a close begun in text: one token at a time")
-  mask = g.mask()
-  assert.ok(!allowed(mask, idOf(">.")))
-  assert.ok(allowed(mask, ">".charCodeAt(0)) && allowed(mask, "x".charCodeAt(0)))
-  // After "</thi", "nk> ok" is refused too.
-  const h = new ToolCallGrammar({
-    format: "lfm3", tools: [weather, time], parallel: true, vocab: callVocab(tokenizer), start: START, end: END, eos: EOS, think: THINK, thinkEnd: THINK_END,
-    startsInThinking: true, required: true, json: async () => digits()
-  })
-  h.observe(idOf("</thi"))
-  assert.ok(!allowed(h.mask(), idOf("nk> ok")))
-  // The close, then only the call.
-  g.observe(">".charCodeAt(0))
-  assert.equal(g.mask()?.filter((w) => w !== 0).length, 1)
-  assert.ok(allowed(g.mask(), START))
+test("XML: required parameters in any order (schema order past 6), then optional ones in any order, repeats allowed", async () => {
+  const props = (n: number) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`p${i}`, { type: "string" }]))
+  const tool = (n: number): ChatTool => ({ type: "function", function: { name: "get_weather", description: "", parameters: { type: "object", properties: { ...props(n), units: { type: "string" } }, required: Object.keys(props(n)) } } })
+  const g = grammar("lfm3", true, [tool(2)])
+  g.observe(START)
+  await write(g, ["\n<function=", "get_weather", ">\n", "<parameter=", "p", "1", ">", "x", "\n</parameter>\n"])
+  await g.ready()
+  assert.ok(!allowed(g.mask(), idOf("</function>\n")), "p0 still required")
+  await write(g, ["<parameter=", "p", "0", ">", "x", "\n</parameter>\n", "<parameter=", "units", ">", "x", "\n</parameter>\n", "<parameter=", "units", ">", "y", "\n</parameter>\n", "</function>\n", END])
+  // Past 6, the schema's order.
+  const h = grammar("lfm3", true, [tool(7)])
+  h.observe(START)
+  await write(h, ["\n<function=", "get_weather", ">\n", "<parameter=", "p"])
+  await h.ready()
+  assert.ok(allowed(h.mask(), "0".charCodeAt(0)) && !allowed(h.mask(), "1".charCodeAt(0)))
 })
 
 test("XML: a call to an offered tool, required parameters first, strings raw, other values held to their schema", async () => {
@@ -250,6 +252,9 @@ test("XML: a call to an offered tool, required parameters first, strings raw, ot
   one.observe(START)
   await write(one, ["\n<function=", "get_time", ">\n", "</function>\n", END])
   assert.ok(allowed(one.mask(), EOS) && !allowed(one.mask(), START), "one call only")
+  assert.ok(allowed(one.mask(), 10), "whitespace after it, as llama.cpp's p.space()")
+  await write(one, ["\n"])
+  assert.ok(allowed(one.mask(), EOS) && !allowed(one.mask(), "x".charCodeAt(0)))
 })
 
 test("XML: a string value needn't start with a newline; a JSON value does (llama.cpp's grammar)", async () => {
@@ -315,7 +320,7 @@ test("Python style, as llama.cpp's python_style_tool_calls: any order, repeats, 
   await write(h, ["[", "get_weather", "(", "days", "=", "True", ",", " ", "days", "=", "null", ")", "]", END])
   // (Checked restricted to the offered tools: the undeclared form takes any value.)
   const quotedOnly = new ToolCallGrammar({
-    format: "lfm2", tools: [weather], restricted: true, parallel: true, vocab: callVocab(tokenizer), start: START, end: END, eos: EOS, think: THINK, thinkEnd: THINK_END,
+    format: "lfm2", tools: [weather], restricted: true, parallel: true, vocab: callVocab(tokenizer), start: START, end: END, eog: [EOS], think: THINK, thinkEnd: THINK_END,
     startsInThinking: false, json: async () => digits()
   })
   quotedOnly.observe(START)
@@ -328,7 +333,7 @@ test("Python style, as llama.cpp's python_style_tool_calls: any order, repeats, 
   any.observe(START)
   await write(any, ["[", "o", "t", "h", "e", "r", "(", "x", "=", "12", ")", "]", END])
   const named = new ToolCallGrammar({
-    format: "lfm2", tools: [time], restricted: true, parallel: true, vocab: callVocab(tokenizer), start: START, end: END, eos: EOS, think: THINK, thinkEnd: THINK_END,
+    format: "lfm2", tools: [time], restricted: true, parallel: true, vocab: callVocab(tokenizer), start: START, end: END, eog: [EOS], think: THINK, thinkEnd: THINK_END,
     startsInThinking: false, json: async () => digits()
   })
   named.observe(START)
@@ -359,7 +364,7 @@ test("a parameter's references resolve against the whole tool, and a root $ref i
   // The grammar asks for the root $ref's required parameter.
   const g = new ToolCallGrammar({
     format: "lfm3", tools: [{ type: "function", function: { name: "get_weather", description: "", parameters: { $ref: "#/$defs/args", $defs: { args: { type: "object", properties: { city: { type: "string" } }, required: ["city"] } } } } }],
-    parallel: true, vocab: callVocab(tokenizer), start: START, end: END, eos: EOS, think: THINK, thinkEnd: THINK_END, startsInThinking: false, json: async () => digits()
+    parallel: true, vocab: callVocab(tokenizer), start: START, end: END, eog: [EOS], think: THINK, thinkEnd: THINK_END, startsInThinking: false, json: async () => digits()
   })
   g.observe(START)
   await write(g, ["\n<function=", "get_weather", ">\n"])
@@ -469,7 +474,7 @@ const editCards: ChatTool = {
 
 function realGrammar(format: "lfm3" | "lfm2", tools = [editCards]) {
   return new ToolCallGrammar({
-    format, tools, parallel: false, vocab: callVocab(realTokenizer), start: R_START, end: R_END, eos: R_EOS, think: null, thinkEnd: null,
+    format, tools, parallel: false, vocab: callVocab(realTokenizer), start: R_START, end: R_END, eog: [R_EOS], think: null, thinkEnd: null,
     startsInThinking: false, json: async (schema) => (await import("./constraint/index.js")).createConstraint({ schema, tokenizer: realTokenizer })
   })
 }
@@ -626,7 +631,7 @@ test("a value's schema is readied only where a token of the vocabulary goes into
   }))
   const compiled: Array<string> = []
   const grammar = (format: "lfm3" | "lfm2", tools: Array<ChatTool>) => new ToolCallGrammar({
-    format, tools, parallel: false, vocab: callVocab(realTokenizer), start: R_START, end: R_END, eos: R_EOS, think: null, thinkEnd: null, startsInThinking: false,
+    format, tools, parallel: false, vocab: callVocab(realTokenizer), start: R_START, end: R_END, eog: [R_EOS], think: null, thinkEnd: null, startsInThinking: false,
     json: (schema) => { compiled.push(JSON.stringify(schema)); return createConstraint({ schema, tokenizer: realTokenizer }) }
   })
   await writeCall(grammar("lfm3", [noop, ...others]), `\n<function=noop>\n</function>\n`)

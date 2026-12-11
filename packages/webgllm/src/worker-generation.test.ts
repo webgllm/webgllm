@@ -298,15 +298,17 @@ test("an automatic call is held to its tools once its opening marker is written,
   assert.ok(allows(s.stepMasks[2]!, id("\n<function=get_weather>\n")))
 })
 
-test("required: the call comes first, no text or stray closing marker before it, and no end before it's closed", async () => {
+test("required: a short line may come before the call (llama.cpp PR #33877), no `<` or second line, and no end before it's closed", async () => {
   const s = scripted([...CALL])
   await s.generate(request({ tools: [weather], toolChoice: "required" }))
   assert.equal(text(s.messages), callText)
-  // The first pick: only the call's opening marker.
-  assert.ok(allows(s.stepMasks[0]!, TOOL_CALL))
-  for (const token of [id("Hello"), id("<thi"), TOOL_CALL_END, THINK, EOS]) assert.ok(!allows(s.stepMasks[0]!, token), TEXT[token] ?? String(token))
+  assert.ok(allows(s.stepMasks[0]!, TOOL_CALL) && allows(s.stepMasks[0]!, id("Hello")))
+  for (const token of [id("<thi"), TOOL_CALL_END, THINK, EOS]) assert.ok(!allows(s.stepMasks[0]!, token), TEXT[token] ?? String(token))
   // Every pick before the closing marker refused the end; the one after it allows it.
   assert.deepEqual(s.stepMasks.map(blocksEnd), [...Array(CALL.length).fill(true), false])
+  const line = scripted([id("Hello"), ...CALL])
+  await line.generate(request({ tools: [weather], toolChoice: "required" }))
+  assert.equal(text(line.messages), "Hello" + callText)
 })
 
 test("required: a model that opens its own thought thinks first; a call written in the thinking doesn't let the reply end", async () => {
@@ -315,10 +317,10 @@ test("required: a model that opens its own thought thinks first; a call written 
   const thought = scripted(script)
   await thought.generate(request({ tools: [weather], toolChoice: "required", thinking: true }))
   assert.equal(text(thought.messages), "<think><tool_call>a</tool_call></think>" + callText)
-  // The first pick: the thought's opening marker or the call's, nothing else.
-  assert.ok(allows(thought.stepMasks[0]!, THINK) && allows(thought.stepMasks[0]!, TOOL_CALL) && !allows(thought.stepMasks[0]!, id("Hello")))
-  // After the thought's close, only the call's opening marker.
-  assert.ok(!allows(thought.stepMasks[5]!, id("Hello")) && allows(thought.stepMasks[5]!, TOOL_CALL))
+  // The first pick: the thought's opening marker, the call's, or the line before it (the thought is optional).
+  assert.ok(allows(thought.stepMasks[0]!, THINK) && allows(thought.stepMasks[0]!, TOOL_CALL) && allows(thought.stepMasks[0]!, id("Hello")) && !allows(thought.stepMasks[0]!, TOOL_CALL_END))
+  // After the thought's close, a line of text or the call's opening marker.
+  assert.ok(allows(thought.stepMasks[5]!, id("Hello")) && allows(thought.stepMasks[5]!, TOOL_CALL) && !allows(thought.stepMasks[5]!, id("<thi")))
   // Pick i draws token i+1 (pick 0 drew the first). The end is refused through the answer's call, then open.
   const refused = thought.stepMasks.map(blocksEnd)
   assert.deepEqual(refused.slice(0, script.length), Array(script.length).fill(true))
@@ -331,18 +333,18 @@ test("required: a close split across ordinary tokens is read as the reply reader
   const s = scripted(script, { prompt: [2, 20, THINK] })
   await s.generate(request({ tools: [weather], toolChoice: "required", thinking: true }))
   assert.equal(text(s.messages), "<think><tool_call>a</tool_call></thi" + "nk>" + callText)
-  // After the split close, only the call's opening marker.
-  assert.ok(!allows(s.stepMasks[5]!, id("Hello")) && allows(s.stepMasks[5]!, TOOL_CALL))
+  // After the split close, a line of text or the call's opening marker.
+  assert.ok(allows(s.stepMasks[5]!, id("Hello")) && allows(s.stepMasks[5]!, TOOL_CALL) && !allows(s.stepMasks[5]!, id("<thi")))
   const refused = s.stepMasks.map(blocksEnd)
   assert.deepEqual(refused.slice(0, script.length), Array(script.length).fill(true))
   assert.equal(refused[script.length], false)
 })
 
 test("required: a drafted </think> doesn't let the next token through on the thinking's mask", async () => {
-  // The prompt holds "a b c d </think> Hello", so a thought of "a b c d" drafts "</think> Hello …" after it.
-  const prompt = [2, 20, id("a"), id("b"), id("c"), id("d"), THINK_END, id("Hello"), 2, 20, THINK]
-  // The model would rather say "Hello" after its thought than call; under the required call's mask, it calls.
-  const ranked = [[id("a")], [id("b")], [id("c")], [id("d")], [THINK_END], [id("Hello"), TOOL_CALL], ...CALL.slice(1).map((t) => [t])]
+  // The prompt holds "a b c d </think> <thi", so a thought of "a b c d" drafts "</think> <thi …" after it.
+  const prompt = [2, 20, id("a"), id("b"), id("c"), id("d"), THINK_END, id("<thi"), 2, 20, THINK]
+  // The model would rather write "<thi" after its thought than call; the required call's mask refuses `<` there, so it calls.
+  const ranked = [[id("a")], [id("b")], [id("c")], [id("d")], [THINK_END], [id("<thi"), TOOL_CALL], ...CALL.slice(1).map((t) => [t])]
   for (const speculative of [false, true]) {
     const s = scripted([], { ranked, drafting: true, prompt })
     await s.generate(request({ tools: [weather], toolChoice: "required", thinking: true, speculative }))
