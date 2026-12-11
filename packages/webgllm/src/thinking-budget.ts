@@ -27,6 +27,8 @@ export class ThinkingBudget {
    * passes them (reasoning_budget_forced, tools/server/server-schema.cpp). The forced tokens don't count.
    */
   private readonly forced: readonly number[]
+  /** How many of `forced` are the message's. */
+  private readonly messageLength: number
   private tokens = 0
   /** The thought's tokens the generation prompt holds (a continued message's reasoning), which spend the budget too. */
   private prefilled = 0
@@ -49,6 +51,7 @@ export class ThinkingBudget {
     this.remaining = limit
     this.forced = [...message, thinkEnd]
     this.forcing = this.forced
+    this.messageLength = message.length
   }
 
   /** Whether a token ends the thought (llama.cpp's end_matcher, single-token end tags). */
@@ -64,6 +67,11 @@ export class ThinkingBudget {
   /** The token the budget forces next (the sampler's other tokens are refused), or null. */
   get forcedToken(): number | null {
     return this.state === "forcing" && this.at < this.forcing.length ? this.forcing[this.at]! : null
+  }
+
+  /** Whether the token forced next is the close's (the end tag, or the rest of a close written as text), not the message's. */
+  get forcingClose(): boolean {
+    return this.forcedToken !== null && (this.forcing !== this.forced || this.at >= this.messageLength)
   }
 
   /**

@@ -1359,6 +1359,34 @@ test("LFM2's <think> written in ordinary tokens with text after it in its last t
       }
 })
 
+test("a stop sequence matching inside the budget's forced </think> ends the reply where the close began: no piece of the tag is posted, so thinking off (LFM2) and a zero budget (LFM3) stream no reasoning; on every sampling path, speculative or not", async () => {
+  // llama.cpp master matches stop strings in forced text too: thinking off's forced close cut by "/thi" stops after
+  // that token, streaming nothing of it (its final message holds "<" as content). webgllm's reply is its stream.
+  const read = (format: "lfm2" | "lfm3", messages: WorkerResponse[]) => {
+    const reader = createReplyReader({ format, parseTools: false, streamToolCalls: false })
+    const deltas = messages.flatMap((m) => (m.type === "token" ? reader.push(m.text, m.special) : []))
+    const all = [...deltas, ...reader.finish({ finishReason: "stop" }).deltas]
+    return all.map((d) => ("reasoning_content" in d ? d.reasoning_content : "")).join("")
+  }
+  for (const stop of ["/think", "/thi", "</think>", "think>", ">", "<", "</"])
+    for (const path of PATHS)
+      for (const speculative of [false, true]) {
+        const label = `stop ${JSON.stringify(stop)}, ${path.label}, speculative ${speculative}`
+        // LFM2, thinking off: "<" "thi" "nk>" opens the thought in text, the budget of 0 forces </think> at once.
+        const spelled = [id("<"), id("thi"), id("nk>"), id(" hm")]
+        const lfm2 = scripted([], { ranked: [...spelled.map((t) => [t]), [id("Hello")], [id(" world")]], prompt: [2, 20, 21, ...spelled, 2, 20, 21], drafting: speculative })
+        await lfm2.generate(request({ model: LFM2_MODEL, thinking: false, stop: [stop], speculative, ...path.extra }))
+        assert.equal(lfm2.messages.find((m) => m.type === "error"), undefined, label)
+        assert.equal(read("lfm2", lfm2.messages), "", `${label}: LFM2`)
+        assert.equal(done(lfm2.messages).stats.thinkingTokens, 0, `${label}: LFM2`)
+        // LFM3, a zero budget: its template opened the thought, the budget forces the </think> token at once.
+        const lfm3 = scripted([], { ranked: [[id("a")], [id("Hello")]], prompt: [2, 20, THINK] })
+        await lfm3.generate(request({ thinking: true, thinkingBudgetTokens: 0, stop: [stop], speculative, ...path.extra }))
+        assert.equal(lfm3.messages.find((m) => m.type === "error"), undefined, label)
+        assert.equal(read("lfm3", lfm3.messages), "", `${label}: LFM3`)
+      }
+})
+
 test("property: LFM2's tags written at any token splits, thinking off or a budget, a thought begun in the prompt or not, message or none, the reply ended anywhere (mid-tag too) by its end, the output limit, a stop sequence or a cancel, on every sampling path, speculative or not: the thinking tokens counted are the tokens of the thought the reader streams, with the prompt's within the budget; reasoning holds no part of a tag but an unfinished close at its end; nothing forced lands in a tag or after the close; thinking off streams no reasoning", async () => {
   const random = seededUniforms(11)
   const FREE = 10 + words.length
@@ -1405,11 +1433,8 @@ test("property: LFM2's tags written at any token splits, thinking off or a budge
     const at = Math.floor(r() * 0.999999 * planned.length)
     const stopAt = Math.floor(r() * 0.999999 * (plan.length - 1))
     const stop = plan.slice(stopAt, stopAt + 2 + Math.floor(r() * 3))
-    // (With thinking off, a stop sequence that could match in a tag could cut the budget's forced </think>, and the
-    // reader would read what's before it as an open thought, as llama.cpp's would: none of those then.)
-    const touchesTag = ["<think>", "</think>"].some((tag) => tag.includes(stop) ||
-      Array.from({ length: stop.length - 1 }, (_, k) => k + 1).some((k) => tag.endsWith(stop.slice(0, k)) || tag.startsWith(stop.slice(-k))))
-    const ending = chosen === "stop" && !thinking && touchesTag ? "plan" : chosen
+    // (With thinking off a stop sequence may match in the budget's forced </think>: the reply ends where it began.)
+    const ending = chosen
     const path = PATHS[run % PATHS.length]!
     const speculative = run % 2 === 0
     const label = `run ${run}: ${JSON.stringify(pieces)} thinking ${thinking} budget ${limit} prompt's thought ${continued ? prefilled : "none"} message ${JSON.stringify(message)} ending ${ending} ${ending === "stop" ? JSON.stringify(stop) : at} ${path.label} speculative ${speculative}`

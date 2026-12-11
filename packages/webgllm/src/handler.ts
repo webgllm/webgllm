@@ -1872,8 +1872,11 @@ async function generate(request: GenerateRequest) {
   // Where the tags are text (LFM2's): the reply's text and each token's place in it, and whether the budget forced
   // it, for the thought the reader streams when the reply ends (see textThoughtTokens).
   const textReply = callOpens === undefined ? { text: [] as string[], tokens: [] as Array<{ from: number; to: number; forced: boolean }> } : undefined
-  /** Sends reply text (`special`: the special token's text it ends with); false once a stop sequence ended the reply. */
-  const send = (text: string, special?: string) => {
+  /**
+   * Sends reply text (`special`: the special token's text it ends with; `forcedClose`: it's a close the budget forced);
+   * false once a stop sequence ended the reply.
+   */
+  const send = (text: string, special?: string, forcedClose = false) => {
     if (special) specialAt.push(written + text.length - special.length)
     textReply?.text.push(text)
     written += text.length
@@ -1882,7 +1885,13 @@ async function generate(request: GenerateRequest) {
       postText(text)
       return true
     }
+    const before = stopFilter.held
     const out = stopFilter.push(text)
+    // A stop sequence that matches inside a close the budget forced ends the reply where the close began: no piece of
+    // the tag reaches the reader, which would read the text before it as an open thought (with thinking off, "<" of
+    // `</think>` as reasoning). llama.cpp master matches stop strings in forced text too and stops there, streaming
+    // nothing of it, though its final message holds the piece as content; webgllm's reply is its stream.
+    if (out.stopped && forcedClose) out.text = out.text.slice(0, before)
     if (out.text) postText(out.text)
     stopHit = out.stopped
     return !stopHit
@@ -1926,6 +1935,8 @@ async function generate(request: GenerateRequest) {
     stats.outputTokens++
     // (The token's text as the reply reader gets it, special tokens' included: the grammar reads thinking from it.)
     const { text, special } = isEnd(t) ? { text: "" } : decoder.pushPiece(t)
+    // (Whether the budget forced the token as its close: see send.)
+    const forcedClose = thinkingBudget?.forcedToken === t && thinkingBudget.forcingClose
     // (Where in its text a special token's starts: the XML format's tags are only those.)
     const tags = special ? [text.length - special.length] : []
     // The thinking as the reply reader reads it: where it ends (at the
@@ -1983,7 +1994,7 @@ async function generate(request: GenerateRequest) {
         callTail = callTail.slice(-32)
       }
     }
-    if (text && !send(text, special)) return false
+    if (text && !send(text, special, forcedClose)) return false
     return stats.outputTokens < maxTokens
   }
   let going = emit(token)

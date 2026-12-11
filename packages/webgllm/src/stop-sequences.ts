@@ -12,6 +12,8 @@ export type StopFilter = {
   push(text: string): { text: string; stopped: boolean }
   /** What was held back, at the end of a reply no stop sequence ended. */
   flush(): string
+  /** How many characters are held back now. */
+  readonly held: number
 }
 
 /** Length of the longest end of `text` that is a proper start of one of `tags`. */
@@ -63,5 +65,5 @@ export function createStopFilter(stops: ReadonlyArray<string> | undefined): Stop
     return out
   }
 
-  return { push, flush }
+  return { push, flush, get held() { return buffer.length } }
 }
