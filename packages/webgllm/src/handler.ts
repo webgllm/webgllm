@@ -27,6 +27,7 @@ import { DraftPolicy, draftTimes, lookupDraft, type DraftTimes } from "./draft.j
 import { createSampler, draw, drawAt, logprobsOf, verify, verifyAt } from "./sampler.js"
 import { download, incumbentGpuTuning, previousGpuTuning, readGpuNotes, saveManifest, sharedGpuTuning, storedFile, writeGpuNote } from "./storage.js"
 import { loadTokenizer } from "./tokenizer.js"
+import { ggufVocabIds } from "./end-of-generation.js"
 import type { Tokenizer } from "./tokenizer.js"
 import { closesWithText, createThinkingSplitter, createThinkingTracker, THINK_OPEN } from "./reply.js"
 import { withCallsInText, withSpaceBeforeCalls } from "./tool-calls.js"
@@ -541,7 +542,9 @@ async function load(
         string,
         unknown
       >,
-      ...(templateFile && { chatTemplate: await templateFile.text() })
+      ...(templateFile && { chatTemplate: await templateFile.text() }),
+      // The end-of-generation ids llama.cpp reads: a GGUF header's, else its converter's (config.json's eos too).
+      ...(ggufHeader ? { vocabIds: ggufVocabIds(ggufHeader.metadata) } : { modelConfig: JSON.parse(await weightFiles[0].text()) as Record<string, unknown> })
     })
     const gpuScope = `${engine.gpu.limits.renderer}|${navigator.userAgent}|`
     const passes = plain ? "plain" : "mrt"
@@ -1245,7 +1248,7 @@ async function generate(request: GenerateRequest) {
   const schemaAt = performance.now()
   const structured = answerSchema === undefined ? undefined : new StructuredGeneration(
     await createConstraint({ schema: answerSchema, tokenizer: tokenizer.constraintTokenizer }),
-    tokenizer.specialTokens.eos,
+    tokenizer.endOfGeneration,
     tokenizer.specialTokens.thinkEnd,
     startsInThinking || openThinking,
     tokenizer.vocabSize
@@ -1267,7 +1270,7 @@ async function generate(request: GenerateRequest) {
       vocab: callVocab(tokenizer),
       start: callStart,
       end: callEnd,
-      eos: tokenizer.specialTokens.eos,
+      eog: [...tokenizer.endOfGeneration],
       think: tokenizer.specialTokens.think,
       thinkEnd: tokenizer.specialTokens.thinkEnd,
       startsInThinking,
@@ -1599,10 +1602,9 @@ async function generate(request: GenerateRequest) {
   // out from it, and it looped until max_tokens instead.
   // "required" before its call: every token but the end of the reply.
   let noEnd: Uint32Array | null = null
-  const eosToken = tokenizer.specialTokens.eos
-  if (!called && eosToken >= 0 && eosToken < vocab) {
+  if (!called) {
     noEnd = new Uint32Array(Math.ceil(vocab / 32)).fill(0xffffffff)
-    noEnd[eosToken >>> 5] &= ~(1 << (eosToken & 31))
+    for (const end of tokenizer.endOfGeneration) if (end >= 0 && end < vocab) noEnd[end >>> 5] &= ~(1 << (end & 31))
   }
   // (The last mask with the end taken out, by the mask it came from: the same array while that is.)
   let endless: { from: Uint32Array; mask: Uint32Array } | undefined
@@ -1769,7 +1771,8 @@ async function generate(request: GenerateRequest) {
   const firstTokenAt = performance.now()
   stats.firstTokenMs = firstTokenAt - requested
   const decoder = tokenizer.createStreamDecoder({ skipSpecialTokens: false })
-  const eos = tokenizer.specialTokens.eos
+  // Any end-of-generation token ends the reply, as llama.cpp's server stops on llama_vocab_is_eog.
+  const isEnd = (t: number) => tokenizer.isEndOfGeneration(t)
   // Prompt and reply so far, where drafts are looked up.
   const history = prompt.slice()
   // Writes out a token of the reply; false once the reply is over.
@@ -1778,20 +1781,20 @@ async function generate(request: GenerateRequest) {
     // (Whether this token is the answer's, before it may close the thinking.)
     const constrained = !!structured?.answering
     // (The token's text as the reply reader gets it, special tokens' included: the grammar reads thinking from it.)
-    const text = t === eos ? "" : decoder.push(t)
+    const text = isEnd(t) ? "" : decoder.push(t)
     // The thinking as the reply reader reads it: where a close written in
     // ordinary tokens ends it, the answer starts (its schema, a budget's
     // end), as the tool call grammar has it.
     const thinkingBefore = thought.thinking
-    if (t !== eos) thought.observe(text, tokenizer.tokenBytes(t))
+    if (!isEnd(t)) thought.observe(text, tokenizer.tokenBytes(t))
     const closedAsText = thinkingBefore && !thought.thinking
     structured?.observe(t, closedAsText)
     grammar?.observe(t, text)
     processor?.processSampledToken(t)
     // (A token the model didn't choose, like a forced close of its thinking, has no distribution: probability 1.)
-    if (scoring && t !== eos) waiting.push(scored?.token === t ? scored.of(t) : { ...logprobEntry(t, 0), top_logprobs: [] })
+    if (scoring && !isEnd(t)) waiting.push(scored?.token === t ? scored.of(t) : { ...logprobEntry(t, 0), top_logprobs: [] })
     scored = undefined
-    if (t === eos) {
+    if (isEnd(t)) {
       sawEos = true
       return false
     }

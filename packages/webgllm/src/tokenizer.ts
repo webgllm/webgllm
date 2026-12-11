@@ -12,6 +12,7 @@
 import { Template } from "@huggingface/jinja"
 import { chatTemplateOf } from "./chat-template.js"
 import { Tokenizer as HfTokenizer } from "@huggingface/tokenizers"
+import { convertedVocabIds, endOfGenerationIds, type VocabIds } from "./end-of-generation.js"
 
 /** A tool call in a past assistant turn; arguments as an object. */
 export type ChatToolCall = {
@@ -142,6 +143,9 @@ export type Tokenizer = {
   /** Ids `isSpecial` is true of: those decode skips when asked to. */
   isSpecial: (id: number) => boolean
   specialTokens: SpecialTokenIds
+  /** The tokens that end a reply: llama.cpp's end-of-generation set (see end-of-generation.ts). */
+  endOfGeneration: ReadonlySet<number>
+  isEndOfGeneration: (id: number) => boolean
   /** Whether the chat template writes past turns' `tool_calls` (found once, by rendering one). */
   writesToolCalls: () => boolean
   /**
@@ -162,6 +166,10 @@ export type TokenizerFiles = {
   tokenizerConfig?: Record<string, unknown>
   /** chat_template.jinja; tokenizer_config.json's `chat_template` if left out. */
   chatTemplate?: string
+  /** A GGUF model's header ids (eos, eot, eom, FIM): llama.cpp reads them there. */
+  vocabIds?: VocabIds
+  /** config.json, parsed: its eos_token_id where tokenizer_config.json names none (llama.cpp's converter). */
+  modelConfig?: Record<string, unknown>
 }
 
 /** LFM3's special tokens, for a tokenizer_config.json that doesn't name them. */
@@ -245,6 +253,11 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
     toolCall: idOf("<tool_call>"),
     toolCallEnd: idOf("</tool_call>")
   }
+
+  const endOfGeneration: ReadonlySet<number> = endOfGenerationIds(
+    files.vocabIds ?? convertedVocabIds({ tokenizerJson: files.tokenizerJson, tokenizerConfig: config, modelConfig: files.modelConfig, nameOf: tokenName }),
+    { tokenToId: (text) => hf.token_to_id(text), idToToken: (id) => hf.id_to_token(id) }
+  )
 
   const encode = (text: string, options?: { addSpecialTokens?: boolean }) =>
     text === ""
@@ -434,6 +447,8 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
     tokenBytes,
     isSpecial: (id) => specialIds.has(id),
     specialTokens,
+    endOfGeneration,
+    isEndOfGeneration: (id) => endOfGeneration.has(id),
     vocabSize,
     constraintTokenizer: {
       // What the schema constraint reads (src/constraint: the decoder's

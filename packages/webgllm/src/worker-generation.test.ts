@@ -66,7 +66,7 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
 const { makeGenerate } = await import(pathToFileURL(outfile).href)
 
 /** Token ids 0–9 are control tokens; the rest are words of TEXT. */
-const EOS = 1, THINK = 3, THINK_END = 4, TOOL_CALL = 5, TOOL_CALL_END = 6
+const EOS = 1, END_OF_TEXT = 7, THINK = 3, THINK_END = 4, TOOL_CALL = 5, TOOL_CALL_END = 6
 const TEXT: Record<number, string> = { [THINK]: "<think>", [THINK_END]: "</think>", [TOOL_CALL]: "<tool_call>", [TOOL_CALL_END]: "</tool_call>" }
 const words = ["Hello", " world", ".", " STOP", " more", "{", "\"city\"", ":", "\"Oslo\"", "}", " hm", "\n\n", "a", "b", "c", "d", "<thi", "nk>", "</thi",
   "\n<function=get_weather>\n", "<parameter=city>\n", "Oslo", "\n</parameter>\n", "</function>\n", "nk>{"]
@@ -164,6 +164,8 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
     },
     vocabSize: 64,
     specialTokens: { think: THINK, thinkEnd: THINK_END, eos: EOS, imStart: 2, toolCall: TOOL_CALL, toolCallEnd: TOOL_CALL_END },
+    endOfGeneration: new Set([EOS, END_OF_TEXT]),
+    isEndOfGeneration: (t: number) => t === EOS || t === END_OF_TEXT,
     writesToolCalls: () => true,
     writesParallelToolCalls: () => true,
     isSpecial: (t: number) => t < 10,
@@ -197,6 +199,24 @@ const done = (messages: WorkerResponse[]) => {
   assert.ok(d?.type === "done")
   return d
 }
+
+test("any end-of-generation token ends the reply, not only the eos, and writes no text", async () => {
+  const a = scripted([id("Hello"), END_OF_TEXT, id(" world")])
+  await a.generate(request())
+  assert.equal(text(a.messages), "Hello")
+  assert.equal(done(a.messages).finishReason, "stop")
+  assert.equal(done(a.messages).stats.outputTokens, 2)
+})
+
+test("a required call's mask refuses every end-of-generation token until the call is written", async () => {
+  // (In its thinking, where the call's own grammar leaves the tokens free.)
+  const a = scripted([id(" hm")], { prompt: [2, 20, THINK] })
+  await a.generate(request({ thinking: true, maxTokens: 1, tools: [{ type: "function", function: { name: "f", parameters: { type: "object" } } }], toolChoice: "required" }))
+  const first = a.stepMasks[0]
+  assert.ok(first)
+  assert.equal(allows(first, EOS), false)
+  assert.equal(allows(first, END_OF_TEXT), false)
+})
 
 test("an end-of-turn token finishes with stop, maxTokens with length", async () => {
   const a = scripted([id("Hello"), id(" world")])
