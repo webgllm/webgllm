@@ -18,8 +18,10 @@ type State = "idle" | "counting" | "waiting" | "forcing" | "done"
 export class ThinkingBudget {
   private state: State = "idle"
   private remaining: number
-  /** The next of `forced` to force. */
+  /** The next of `forcing` to force. */
   private at = 0
+  /** What's being forced: `forced`, or the rest of a close written as text the budget ran out in (see observeText). */
+  private forcing: readonly number[] = []
   /**
    * What's forced at the budget: a message's tokens, then the chat format's end tag, as llama.cpp's server
    * passes them (reasoning_budget_forced, tools/server/server-schema.cpp). The forced tokens don't count.
@@ -46,6 +48,7 @@ export class ThinkingBudget {
   ) {
     this.remaining = limit
     this.forced = [...message, thinkEnd]
+    this.forcing = this.forced
   }
 
   /** Whether a token ends the thought (llama.cpp's end_matcher, single-token end tags). */
@@ -60,7 +63,7 @@ export class ThinkingBudget {
 
   /** The token the budget forces next (the sampler's other tokens are refused), or null. */
   get forcedToken(): number | null {
-    return this.state === "forcing" && this.at < this.forced.length ? this.forced[this.at]! : null
+    return this.state === "forcing" && this.at < this.forcing.length ? this.forcing[this.at]! : null
   }
 
   /**
@@ -79,7 +82,7 @@ export class ThinkingBudget {
    */
   prefill(tokens: Iterable<number>) {
     for (const token of tokens) {
-      if (this.state === "forcing" && !this.ends(token) && token !== this.forced[this.at]) continue
+      if (this.state === "forcing" && !this.ends(token) && token !== this.forcing[this.at]) continue
       this.accept(token)
     }
     // (As llama.cpp's prefill spends it: the reply's thought has what's left, whichever way its tokens are counted.)
@@ -99,37 +102,55 @@ export class ThinkingBudget {
    * master, whose budget matches the tags' tokens alone: a thought opened in
    * text ran unbounded there while its parser read it as reasoning, and one
    * closed in text was still counted, its forced close landing in the answer.
+   *
+   * The thought's end may be the start of a `</think>` (`closing` bytes of
+   * it, in `held` tokens wholly of it): those tokens aren't the thought's
+   * until the reply shows they aren't the close. If they could take the
+   * budget past its end, or the budget runs out with the start of a close
+   * written, the close is completed in text (`completeClose`: the rest of
+   * `</think>`, as tokens), with no message in the middle of the tag; the
+   * reasoning holds no part of it, and the count is the reader's.
    */
-  observeText(token: number, thinking: boolean, thoughtTokens: number) {
+  observeText(token: number, thought: { thinking: boolean; tokens: number; held: number; closing: number }, completeClose: (held: number) => readonly number[]) {
     if (this.spent) this.exhausted = true
     switch (this.state) {
       case "idle":
-        if (!thinking) return
+        if (!thought.thinking) return
         this.state = "counting"
-        this.count(token, thoughtTokens)
+        this.count(token, thought, completeClose)
         return
       case "done":
         return
       case "counting":
       case "waiting":
-        if (!thinking) {
-          this.tokens = thoughtTokens
+        if (!thought.thinking) {
+          this.tokens = thought.tokens
           this.state = "done"
           return
         }
-        this.count(token, thoughtTokens)
+        this.count(token, thought, completeClose)
         return
       case "forcing":
         // (The forced tokens don't count; the reader's close, wherever it comes, ends the forcing.)
         this.at++
-        if (!thinking || this.ends(token) || this.at >= this.forced.length) this.state = "done"
+        if (!thought.thinking || this.ends(token) || this.at >= this.forcing.length) this.state = "done"
     }
   }
 
   /** The thought's tokens so far, as the reader counts them: at the budget, after a whole UTF-8 character, the forcing. */
-  private count(token: number, thoughtTokens: number) {
-    this.tokens = thoughtTokens
-    this.remaining = this.limit - this.prefilled - thoughtTokens
+  private count(token: number, thought: { tokens: number; held: number; closing: number }, completeClose: (held: number) => readonly number[]) {
+    // (Its tokens the reader knows are the thought's: not those held as the start of a close.)
+    this.tokens = thought.tokens - thought.held
+    this.remaining = this.limit - this.prefilled - this.tokens
+    if (thought.closing > 0) {
+      // Held tokens that turn out not to be the close count all at once: the close is completed before they could.
+      if (this.remaining - thought.held <= 0) {
+        this.state = "forcing"
+        this.forcing = completeClose(thought.closing)
+        this.at = 0
+      }
+      return
+    }
     if (this.remaining > 0) return
     // (No thought's token of the reply yet: a budget the opening, or the prompt, has spent forces at once.)
     if (this.tokens === 0 || utf8Complete(this.bytesOf(token))) this.force()
@@ -152,6 +173,7 @@ export class ThinkingBudget {
 
   private force() {
     this.state = "forcing"
+    this.forcing = this.forced
     this.at = 0
   }
 
@@ -183,7 +205,7 @@ export class ThinkingBudget {
       case "forcing":
         // (An end tag already in the prompt, as in "<think></think>", ends the forcing too; so does one a message holds.)
         this.at++
-        if (this.ends(token) || this.at >= this.forced.length) this.state = "done"
+        if (this.ends(token) || this.at >= this.forcing.length) this.state = "done"
     }
   }
 

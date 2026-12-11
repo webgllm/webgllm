@@ -191,6 +191,10 @@ export function createThinkingTracker(o: { startsInThinking: boolean; tags?: "to
     get opening() {
       return o.tags !== "token" && canThink ? lead.length : null
     },
+    /** Inside a thought, its tokens wholly in the start of a `</think>` written as text, not yet counted (0 outside one). */
+    get held() {
+      return thinking ? heldTokens.length : 0
+    },
     /** The thought's tokens so far (a reply that ends in a thought: all its text is). */
     get tokens() {
       return counted + (thinking ? heldTokens.length : 0)

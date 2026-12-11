@@ -1706,6 +1706,9 @@ async function generate(request: GenerateRequest) {
   const callOpens = format !== "lfm2" ? "<tool_call>" : undefined
   // (The XML format's tags are special tokens alone, as llama.cpp's qwen3-coder parser matches them; LFM2's are text.)
   const thought = createThinkingTracker({ startsInThinking, ...(callOpens && { callOpens, tags: "token" as const }) })
+  // The rest of a `</think>` the reply has begun in text, as ordinary tokens: what LFM2's budget forces when it runs
+  // out there (see ThinkingBudget.observeText), so the tag is whole and nothing lands in the middle of it.
+  const completeClose = (held: number) => tokenizer.encode("</think>".slice(held), { addSpecialTokens: false })
   // In a structured answer's reasoning: the tokens that would close it and go on with answer text the schema
   // would never see. LFM2's: a close written as text with text after it (see closesWithText); its tags are text
   // (p.literal, common/parsers/lfm2.cpp). The XML format's: its call marker, which ends a thought there but isn't
@@ -1945,7 +1948,7 @@ async function generate(request: GenerateRequest) {
     // (A budget counts the thinking's tokens; else the tracker does.) Where the tags are text (LFM2's), the budget
     // follows the thought as the tracker reads it, opened and closed in any tokens (see observeText).
     if (callOpens) thinkingBudget?.observe(t)
-    else thinkingBudget?.observeText(t, thought.thinking, thought.tokens)
+    else thinkingBudget?.observeText(t, thought, completeClose)
     refuseThinkOnceEnded()
     // A "required" call is written once the answer has a call's opening
     // marker and then its closing one. What's answer and what's thinking is
