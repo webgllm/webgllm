@@ -1192,12 +1192,13 @@ async function generate(request: GenerateRequest) {
   const format = modelMeta(request.model).toolFormat ?? "lfm3"
   const chat = raw ? request.chat : withSpaceBeforeCalls(request.chat, format)
   // A last assistant message is continued (llama.cpp's prefill_assistant, on by default there).
-  const continues = chat?.[chat.length - 1]?.role === "assistant"
+  // (Or as the request says: llama.cpp's continue_final_message and add_generation_prompt.)
+  const continues = request.continueFinalMessage ?? (chat?.[chat.length - 1]?.role === "assistant" || undefined)
   const templateOptions = {
     ...variables,
     ...(request.thinking !== undefined && { enableThinking: request.thinking }),
-    addGenerationPrompt: !continues,
-    ...(continues && { continueFinalMessage: true })
+    addGenerationPrompt: !continues && request.addGenerationPrompt !== false,
+    ...(continues && { continueFinalMessage: continues })
   }
   const encoded = raw ? tokenizer.encode(request.prompt!) : tokenizer.encodeChat(chat, { tools, ...templateOptions })
   // The text those tokens are of, for another source: how the image step

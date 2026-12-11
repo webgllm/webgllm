@@ -162,6 +162,14 @@ export type WorkerRequest =
        */
       templateVariables?: Record<string, unknown>
       /**
+       * Continue the chat's last message (llama.cpp's continue_final_message;
+       * see the tokenizer's continueFinalMessage). Unset: a last assistant
+       * message is continued, as llama.cpp's prefill_assistant does.
+       */
+      continueFinalMessage?: true | "content" | "reasoning"
+      /** False: no generation prompt after the chat (llama.cpp's add_generation_prompt). */
+      addGenerationPrompt?: boolean
+      /**
        * The request's `reasoning_effort`, for the template as llama.cpp gives
        * it (see the tokenizer's `reasoningEffort` option).
        */

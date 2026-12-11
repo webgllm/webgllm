@@ -162,6 +162,15 @@ export type ChatCompletionCreateParamsBase = {
   /** False: don't reuse or keep the prompt's cache across calls. */
   cache_prompt?: boolean | null
   /**
+   * Continue the last message (llama.cpp's): true (its thinking left open
+   * where it has no content yet), "content" or "reasoning_content". Needs
+   * `add_generation_prompt: false`. Left out, a last assistant message is
+   * continued, as llama.cpp does by default.
+   */
+  continue_final_message?: boolean | "content" | "reasoning_content" | null
+  /** False: the prompt ends after the chat, with no assistant turn opened (llama.cpp's; true by default). */
+  add_generation_prompt?: boolean | null
+  /**
    * More chat template variables, by their names in the template, over
    * webgllm's own (as llama.cpp's). Its `enable_thinking` (a boolean) turns
    * thinking on or off, unless `reasoning_effort` is "none" or "off".

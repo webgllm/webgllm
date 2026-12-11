@@ -172,24 +172,24 @@ export function toChatMessages(
   if (!Array.isArray(messages) || messages.length === 0) throw new TypeError("messages must be a non-empty array.")
   const chat: Array<ChatMessage> = []
   for (const m of messages) {
+    // As llama-server requires (oaicompat_chat_params_parse): content on every message, content or tool_calls on an assistant's.
+    if (m && typeof m === "object" && !("content" in m) && (m.role !== "assistant" || !("tool_calls" in m))) {
+      throw new TypeError(m.role === "assistant" ? "Assistant message must contain either 'content' or 'tool_calls'!" : "All non-assistant messages must contain 'content'")
+    }
+    // A name on any message goes to the template, as llama.cpp passes it.
+    const name = (m as { name?: unknown } | undefined)?.name
+    const named = typeof name === "string" && name ? { name } : {}
     switch (m?.role) {
       case "system":
       case "developer":
-        chat.push({ role: "system", content: contentOf(m.content) })
+        chat.push({ role: "system", content: contentOf(m.content), ...named })
         break
       case "user":
-        chat.push({ role: "user", content: userContent(m.content, images) })
+        chat.push({ role: "user", content: userContent(m.content, images), ...named })
         break
-      case "tool": {
-        const name = (m as { name?: unknown }).name
-        chat.push({
-          role: "tool",
-          content: contentOf(m.content),
-          ...(m.tool_call_id && { tool_call_id: m.tool_call_id }),
-          ...(typeof name === "string" && name && { name })
-        })
+      case "tool":
+        chat.push({ role: "tool", content: contentOf(m.content), ...(m.tool_call_id && { tool_call_id: m.tool_call_id }), ...named })
         break
-      }
       case "assistant": {
         const text = contentOf(m.content)
         const calls = (m.tool_calls ?? []).map((call) => {
@@ -198,7 +198,7 @@ export function toChatMessages(
           }
           return { id: call.id, name: call.function.name, args: argumentsText(call.function.arguments) }
         })
-        const turn: ChatMessage = calls.length ? assistantToolTurn(text, calls) : { role: "assistant", content: text }
+        const turn: ChatMessage = { ...(calls.length ? assistantToolTurn(text, calls) : { role: "assistant", content: text }), ...named }
         chat.push(m.reasoning_content ? { ...turn, reasoning_content: m.reasoning_content } : turn)
         break
       }
@@ -207,6 +207,18 @@ export function toChatMessages(
     }
   }
   return chat
+}
+
+/**
+ * llama.cpp's continue_final_message (common_chat_continuation_parse,
+ * common/chat.cpp): true (by the message: its thinking left open where it
+ * has no content), "content" or "reasoning_content"; false or null for none.
+ */
+function continuationOf(value: unknown): true | "content" | "reasoning" | undefined {
+  if (value === undefined || value === null || value === false) return undefined
+  if (value === true || value === "content") return value
+  if (value === "reasoning_content") return "reasoning"
+  throw new TypeError('Invalid continue_final_message: expected a boolean, "content" or "reasoning_content"')
 }
 
 function toTools(tools: Array<ChatCompletionTool>): Array<ChatTool> {
@@ -356,10 +368,24 @@ export function planCompletion(params: ChatCompletionCreateParams): CompletionPl
 
   const chat = toChatMessages(body.messages as Array<ChatCompletionMessageParam>, meta.supports.input.includes("image"))
 
-  // A last assistant message is continued, as llama.cpp does: one, without tool calls.
-  if (chat.at(-1)?.role === "assistant") {
+  // The last message continued, as llama-server decides it (oaicompat_chat_params_parse,
+  // tools/server/server-common.cpp): as continue_final_message asks, or a last assistant
+  // message (prefill_assistant, on by default there), which turns the generation prompt off.
+  if (body.add_generation_prompt !== undefined && body.add_generation_prompt !== null && typeof body.add_generation_prompt !== "boolean") {
+    throw new TypeError("add_generation_prompt must be a boolean.")
+  }
+  let addGenerationPrompt = body.add_generation_prompt ?? true
+  let continueFinalMessage = continuationOf(body.continue_final_message)
+  if (continueFinalMessage === undefined && chat.at(-1)?.role === "assistant") {
     if (chat.at(-2)?.role === "assistant") throw new TypeError("Cannot have 2 or more assistant messages at the end of the list.")
-    if (chat.at(-1)?.tool_calls?.length) throw new TypeError("Cannot continue an assistant message that contains tool calls.")
+    continueFinalMessage = true
+    addGenerationPrompt = false
+  }
+  if (continueFinalMessage !== undefined && addGenerationPrompt) {
+    throw new TypeError("Cannot set both add_generation_prompt and continue_final_message to true.")
+  }
+  if (continueFinalMessage !== undefined && chat.at(-1)?.role === "assistant" && chat.at(-1)?.tool_calls?.length) {
+    throw new TypeError("Cannot continue an assistant message that contains tool calls.")
   }
   if (body.tools !== undefined && body.tools !== null && !Array.isArray(body.tools)) throw new TypeError("tools must be an array.")
   const offered = toTools((body.tools as Array<ChatCompletionTool> | null | undefined) ?? [])
@@ -410,6 +436,8 @@ export function planCompletion(params: ChatCompletionCreateParams): CompletionPl
     ...(thinking !== undefined && { thinking }),
     ...(Object.keys(templateVariables).length && { templateVariables }),
     ...(effort !== undefined && { reasoningEffort: effort }),
+    ...(continueFinalMessage !== undefined && { continueFinalMessage }),
+    ...(!addGenerationPrompt && continueFinalMessage === undefined && { addGenerationPrompt: false }),
     // Thinking switched off ignores a budget.
     ...(budget !== undefined && thinking !== false && { thinkingBudgetTokens: budget }),
     ...(outputSchema && { outputSchema }),

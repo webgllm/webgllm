@@ -308,6 +308,38 @@ test("messages: a refusal part is refused, as llama-server refuses parts it does
   )
 })
 
+test("messages: a name goes to the template on any message; a message without content is refused, as llama-server refuses it", () => {
+  assert.deepEqual(toChatMessages([{ role: "user", content: "Hi", name: "Ana" }, { role: "assistant", content: "Hello", name: "Bot" } as never]), [
+    { role: "user", content: "Hi", name: "Ana" },
+    { role: "assistant", content: "Hello", name: "Bot" }
+  ])
+  assert.throws(() => toChatMessages([{ role: "user" } as never]), /All non-assistant messages must contain 'content'/)
+  assert.throws(() => toChatMessages([{ role: "user", content: "Hi" }, { role: "assistant" } as never]), /Assistant message must contain either 'content' or 'tool_calls'/)
+  // An assistant message with tool calls and no content is fine.
+  assert.equal(toChatMessages([{ role: "user", content: "Hi" }, { role: "assistant", tool_calls: [{ id: "c", type: "function", function: { name: "f", arguments: "{}" } }] } as never])[1]?.content, "")
+})
+
+test("continue_final_message and add_generation_prompt, as llama-server reads them", () => {
+  const withReply = [...hi, { role: "assistant" as const, content: "Hel" }]
+  // A last assistant message is continued by default (prefill_assistant), with no generation prompt.
+  const prefill = planCompletion({ model: LFM3, messages: withReply }).generate
+  assert.equal(prefill.continueFinalMessage, true)
+  assert.equal("addGenerationPrompt" in prefill, false)
+  // Explicitly: with add_generation_prompt false, as llama.cpp requires.
+  assert.equal(planCompletion({ model: LFM3, messages: withReply, continue_final_message: "content", add_generation_prompt: false }).generate.continueFinalMessage, "content")
+  assert.equal(planCompletion({ model: LFM3, messages: hi, continue_final_message: "reasoning_content", add_generation_prompt: false }).generate.continueFinalMessage, "reasoning")
+  assert.throws(() => planCompletion({ model: LFM3, messages: hi, continue_final_message: true }), /Cannot set both add_generation_prompt and continue_final_message/)
+  assert.throws(() => planCompletion({ model: LFM3, messages: hi, continue_final_message: "yes", add_generation_prompt: false } as never), /Invalid continue_final_message/)
+  // No generation prompt, no continuation.
+  assert.equal(planCompletion({ model: LFM3, messages: hi, add_generation_prompt: false }).generate.addGenerationPrompt, false)
+  assert.equal("addGenerationPrompt" in planCompletion({ model: LFM3, messages: hi }).generate, false)
+  assert.throws(() => planCompletion({ model: LFM3, messages: [...withReply, { role: "assistant", content: "x" }] }), /Cannot have 2 or more assistant messages/)
+  assert.throws(
+    () => planCompletion({ model: LFM3, messages: [...hi, { role: "assistant", content: "", tool_calls: [{ id: "c", type: "function", function: { name: "f", arguments: "{}" } }] }] }),
+    /Cannot continue an assistant message that contains tool calls/
+  )
+})
+
 const end = { finishReason: "stop" as const }
 const ids = () => {
   let n = 0
