@@ -49,7 +49,7 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
   import { createSampler, draw, drawAt, grammarMixture, logprobsOf, verify, verifyAt } from './sampler.js';
   import { resolveSampling } from './model-sampling.js';
   import { DraftPolicy, draftTimes, lookupDraft } from './draft.js';
-  import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, THINK_OPEN } from './reply.js';
+  import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, textThoughtTokens, THINK_OPEN } from './reply.js';
   const MAX_CHUNKS = 64, TUNING = { draftMatch: 2, draftStart: 4, guessDrafts: 0 };
   const DRAFTS = 7, GUESS_MIN_HITS = 0.6, GUESS_WINDOW = 16;
   // (Text prompts: the image steps pass the prompt through; image-input.test.ts covers them.)
@@ -219,7 +219,7 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
   const draftCosts = new WeakMap([[engine, { single: 1000, batch: [null, ...Array(7).fill(1)], samples: 5 }]])
   const state = { draftCosts, stopped, messages, model, constraint: options.constraint, processors: options.processors, claims, reclaimBytes: options.growBy === undefined ? undefined : 32 * 2 ** 20 }
   const generate = makeGenerate(state) as ((r: Request) => Promise<void>) & { forward: (r: Forward) => Promise<void>; reset: (r: Extract<WorkerRequest, { type: "reset" }>) => void }
-  return { generate, messages, masks, stepMasks, seen, penalties, reads, claims, model, refused }
+  return { generate, messages, masks, stepMasks, seen, penalties, reads, claims, model, refused, stopped }
 }
 
 type Request = Extract<WorkerRequest, { type: "generate" }>
@@ -1294,12 +1294,12 @@ const readLfm2 = (messages: WorkerResponse[]) => {
   const all = [...deltas, ...reader.finish({ finishReason: "stop" }).deltas]
   return { reasoning: all.map((d) => ("reasoning_content" in d ? d.reasoning_content : "")).join(""), content: all.map((d) => ("content" in d ? d.content : "")).join("") }
 }
-/** Text as the scripted vocabulary's ordinary tokens, longest first; null where it has none for it. */
+/** Text as the scripted vocabulary's words, longest first; null where it has none for it. */
 const spell = (text: string): number[] | null => {
   const ids: number[] = []
   for (let at = 0; at < text.length;) {
     let best = -1
-    for (const [t, w] of Object.entries(TEXT)) if (Number(t) >= 10 && w && text.startsWith(w, at) && (best < 0 || w.length > TEXT[best]!.length)) best = Number(t)
+    for (const [t, w] of Object.entries(TEXT)) if (Number(t) >= 10 && Number(t) < 10 + words.length && w && text.startsWith(w, at) && (best < 0 || w.length > TEXT[best]!.length)) best = Number(t)
     if (best < 0) return null
     ids.push(best)
     at += TEXT[best]!.length
@@ -1359,12 +1359,12 @@ test("LFM2's <think> written in ordinary tokens with text after it in its last t
       }
 })
 
-test("property: LFM2's tags written at any token splits, thinking off or a budget, a thought begun in the prompt or not, message or none, on every sampling path, speculative or not: the thinking tokens counted are the tokens of the thought the reader streams, with the prompt's within the budget; reasoning holds no part of a tag; nothing forced lands in a tag or after the close; thinking off streams no reasoning", async () => {
+test("property: LFM2's tags written at any token splits, thinking off or a budget, a thought begun in the prompt or not, message or none, the reply ended anywhere (mid-tag too) by its end, the output limit, a stop sequence or a cancel, on every sampling path, speculative or not: the thinking tokens counted are the tokens of the thought the reader streams, with the prompt's within the budget; reasoning holds no part of a tag but an unfinished close at its end; nothing forced lands in a tag or after the close; thinking off streams no reasoning", async () => {
   const random = seededUniforms(11)
   const FREE = 10 + words.length
   const thoughts = ["ab", " c", "d.", "b c"]
   const answers = ["Hello", " world", "{\"x\"}"]
-  for (let run = 0; run < 200; run++) {
+  for (let run = 0; run < 240; run++) {
     let n = 0
     const r = () => random(run * 4096 + n++)
     const pick = <T>(xs: readonly T[]) => xs[Math.floor(r() * 0.999999 * xs.length)]!
@@ -1376,20 +1376,21 @@ test("property: LFM2's tags written at any token splits, thinking off or a budge
     const continued = thinking && r() < 0.4
     const prefilled = continued ? Math.floor(r() * 0.999999 * (limit + 1)) : 0
     // What the model means to write: a thought in tags (opened by the prompt, if it began it), then an answer, split
-    // into pieces of 1 to 4 characters (a tag split anywhere, text before or after it in its tokens).
+    // into pieces of 2 to 5 characters (a tag split anywhere, text before or after it in its tokens).
     const thought = Array.from({ length: 1 + Math.floor(r() * 2) }, () => pick(thoughts)).join("")
     const plan = `${continued ? "" : "<think>"}${thought}</think>${pick(answers)}`
     const pieces: string[] = []
     for (let at = 0; at < plan.length;) {
-      const len = Math.min(plan.length - at, 1 + Math.floor(r() * 4))
+      const len = Math.min(plan.length - at, 2 + Math.floor(r() * 4))
       pieces.push(plan.slice(at, at + len))
       at += len
     }
-    // Each piece a token of its own (a word's, or a free id's for this run).
+    // Each piece a token of this run's own, so a token the budget forced (the message's, the close's, the rest of a
+    // close as words) is told from the model's by its id.
     const added: number[] = []
     const tokenOf = (piece: string) => {
-      const known = Object.entries(TEXT).find(([t, w]) => Number(t) >= 10 && w === piece)
-      if (known) return Number(known[0])
+      const known = added.find((t) => TEXT[t] === piece)
+      if (known !== undefined) return known
       const t = FREE + added.length
       assert.ok(t < 64, "the scripted vocabulary has room")
       TEXT[t] = piece
@@ -1397,46 +1398,63 @@ test("property: LFM2's tags written at any token splits, thinking off or a budge
       return t
     }
     const planned = pieces.map(tokenOf)
+    const forced = (t: number) => t < FREE && t !== id("b")
+    // How the reply ends: its plan's end, the end of generation or the output limit somewhere in it, a stop sequence
+    // from its text, or a cancel after some of its tokens.
+    const chosen = pick(["plan", "eos", "length", "stop", "cancel"] as const)
+    const at = Math.floor(r() * 0.999999 * planned.length)
+    const stopAt = Math.floor(r() * 0.999999 * (plan.length - 1))
+    const stop = plan.slice(stopAt, stopAt + 2 + Math.floor(r() * 3))
+    // (With thinking off, a stop sequence that could match in a tag could cut the budget's forced </think>, and the
+    // reader would read what's before it as an open thought, as llama.cpp's would: none of those then.)
+    const touchesTag = ["<think>", "</think>"].some((tag) => tag.includes(stop) ||
+      Array.from({ length: stop.length - 1 }, (_, k) => k + 1).some((k) => tag.endsWith(stop.slice(0, k)) || tag.startsWith(stop.slice(-k))))
+    const ending = chosen === "stop" && !thinking && touchesTag ? "plan" : chosen
     const path = PATHS[run % PATHS.length]!
     const speculative = run % 2 === 0
-    const label = `run ${run}: ${JSON.stringify(pieces)} thinking ${thinking} budget ${limit} prompt's thought ${continued ? prefilled : "none"} message ${JSON.stringify(message)} ${path.label} speculative ${speculative}`
+    const label = `run ${run}: ${JSON.stringify(pieces)} thinking ${thinking} budget ${limit} prompt's thought ${continued ? prefilled : "none"} message ${JSON.stringify(message)} ending ${ending} ${ending === "stop" ? JSON.stringify(stop) : at} ${path.label} speculative ${speculative}`
     try {
       // Each position: the planned piece, else (refused) a plain word.
       const ranked = [...planned.map((t) => [t, id("b")]), [EOS]]
+      if (ending === "eos") ranked.splice(at, 0, [EOS])
       const prompt = [2, 20, ...planned, 2, 20, ...(continued ? [THINK, ...Array<number>(prefilled).fill(id("a"))] : [21])]
       const chat = continued ? [{ role: "user" as const, content: "Hi" }, { role: "assistant" as const, content: "", reasoning_content: "a".repeat(prefilled) }] : undefined
-      const s = withMessage(scripted([], { ranked, prompt, drafting: speculative }))
-      await s.generate(request({ model: LFM2_MODEL, thinking, ...(chat && { chat }), ...(thinking && { thinkingBudgetTokens: limit }), ...(message && { thinkingBudgetMessage: message }), speculative, ...path.extra }))
+      const s = cancellable(ranked, speculative, ending === "cancel" ? at + 1 : undefined, prompt)
+      await s.generate(request({
+        model: LFM2_MODEL, thinking, ...(chat && { chat }), ...(thinking && { thinkingBudgetTokens: limit }), ...(message && { thinkingBudgetMessage: message }),
+        ...(ending === "length" && { maxTokens: at + 1 }), ...(ending === "stop" && { stop: [stop] }), speculative, ...path.extra
+      }))
       assert.equal(s.messages.find((m) => m.type === "error"), undefined, label)
-      const reply = s.model.cached.slice(prompt.length)
+      const reply = s.written
       const { reasoning } = readLfm2(s.messages)
       const { stats } = done(s.messages)
       if (!thinking) assert.equal(reasoning, "", `${label}: thinking off`)
-      // The reply as the reader reads it (a thought the prompt began is announced first), and its thought: from after
-      // a leading <think> to its </think> (or the end), by characters.
+      // What the reader got (a thought the prompt began is announced first; a stop sequence and what's after it never
+      // reach it), and its thought: from after a leading <think> to its </think>, or to the end, by characters.
       const base = continued ? "<think>".length : 0
+      const posted = text(s.messages)
       const all = (continued ? "<think>" : "") + reply.map((t) => TEXT[t] ?? "").join("")
-      assert.equal(text(s.messages), all, label)
-      const opened = all.startsWith("<think>")
-      const closeAt = opened ? all.indexOf("</think>", 7) : -1
-      const span = opened ? [7, closeAt < 0 ? all.length : closeAt] : [0, 0]
-      if (opened) assert.equal(reasoning, all.slice(span[0], span[1]).trim() ? all.slice(span[0], span[1]) : "", `${label}: the reader's thought`)
-      // No part of a tag in the reasoning (the thoughts have no "<"), and the message, where forced, ends it.
-      assert.ok(!reasoning.includes("<"), `${label}: part of a tag in the reasoning`)
-      if (reasoning.includes(" more")) assert.ok(reasoning.endsWith(" more"), `${label}: the message inside the thought`)
-      // Each token with any of the thought's characters is the thought's; the message's forced token isn't counted.
-      let at = base
+      assert.ok(all.startsWith(posted), `${label}: the reader's text is the reply's`)
+      const opened = posted.startsWith("<think>")
+      const closeAt = opened ? posted.indexOf("</think>", 7) : -1
+      const span = opened ? [7, closeAt < 0 ? posted.length : closeAt] : [0, 0]
+      const shown = posted.slice(span[0], span[1])
+      if (opened) assert.equal(reasoning, shown.trim() ? shown : "", `${label}: the reader's thought`)
+      // No part of a tag in the reasoning (the thoughts have no "<") but an unfinished close at its end, where the
+      // reply ended in one; the message, where forced, ends the thought.
+      let unfinished = 0
+      if (closeAt < 0) for (let k = 7; k > 0; k--) if (reasoning.endsWith("</think>".slice(0, k))) { unfinished = k; break }
+      assert.ok(!reasoning.slice(0, reasoning.length - unfinished).includes("<"), `${label}: part of a tag in the reasoning`)
+      if (reasoning.includes(" more")) assert.ok(reasoning.slice(0, reasoning.length - unfinished).endsWith(" more"), `${label}: the message inside the thought`)
+      // Each token with any of the thought's characters the reader got is the thought's; forced tokens aren't counted.
+      let from = base
       let inThought = 0
-      let forcedMessage = 0
-      reply.forEach((t, i) => {
-        const end = at + (TEXT[t] ?? "").length
-        if (end > span[0] && at < span[1]) {
-          inThought++
-          if (message && stats.thinkingBudgetExhausted && t === id(" more") && reply[i + 1] === THINK_END) forcedMessage++
-        }
-        at = end
-      })
-      assert.equal(stats.thinkingTokens, inThought - forcedMessage, `${label}: thinking tokens`)
+      for (const t of reply) {
+        const to = from + (TEXT[t] ?? "").length
+        if (to > span[0] && from < span[1] && !forced(t)) inThought++
+        from = to
+      }
+      assert.equal(stats.thinkingTokens, inThought, `${label}: thinking tokens`)
       if (thinking) assert.ok(prefilled + stats.thinkingTokens <= limit, `${label}: within the budget, the prompt's thought included`)
       // A budget that ran out forced the close (its `</think>`, or the rest of one begun in text): nothing forced follows it.
       if (stats.thinkingBudgetExhausted && closeAt >= 0) {
@@ -1487,4 +1505,51 @@ test("LFM2's budget runs out while a </think> is partly written: the held start 
             assert.deepEqual(readLfm2(s.messages), { reasoning: "a", content: "Hello world" }, label)
             assert.equal(done(s.messages).stats.thinkingTokens, 1, label)
           }
+})
+
+/**
+ * A scripted model whose reply is cancelled once `after` of its tokens are written (or never), and the tokens it
+ * wrote, as its stream decoder got them (the last may never be read into the cache). (The cancel's hook is a logit
+ * processor, so that reply reads every logit, as the CPU path does.)
+ */
+const cancellable = (ranked: Array<number[]>, drafting: boolean, after?: number, prompt?: number[]) => {
+  const written: number[] = []
+  const holder: { s?: ReturnType<typeof scripted> } = {}
+  const processors = after === undefined ? undefined : new Map([[LFM2_MODEL, {
+    processLogits: (l: Float32Array) => l, resetState() {}, processSampledToken(t: number) { if (t !== EOS && t !== END_OF_TEXT && written.length === after) holder.s!.stopped.add("r") }
+  }]])
+  const s = (holder.s = withMessage(scripted([], { ranked, drafting, ...(processors && { processors }), ...(prompt && { prompt }) })))
+  const decoder = s.model.tokenizer.createStreamDecoder
+  s.model.tokenizer.createStreamDecoder = () => {
+    const d = decoder()
+    return { ...d, pushPiece: (t: number) => { written.push(t); return d.pushPiece(t) } }
+  }
+  return Object.assign(s, { written })
+}
+
+test("LFM2's reply ending partway through a </think> written in text: the unfinished tag is the reader's reasoning, and its tokens count; at the output limit, the end of generation, a stop sequence or a cancel, budget or none, on every sampling path, speculative or not", async () => {
+  // "a", "</", "think" and the reply ends: the reader flushes "a</think" as reasoning, three tokens of it.
+  const thought = [[THINK], [id("a")], [id("</")], [id("think")]]
+  const ends = [
+    { how: "length", extra: { maxTokens: 4 }, after: [[id("Hello")]], reasoning: "a</think", tokens: 3 },
+    { how: "end of generation", extra: {}, after: [[EOS]], reasoning: "a</think", tokens: 3 },
+    // A stop sequence that never comes: the text it held back reaches the reader at the end.
+    { how: "a stop sequence held back", extra: { stop: ["</thinker"] }, after: [[EOS]], reasoning: "a</think", tokens: 3 },
+    // One that comes in the tag ("</th"): the reader has "a" alone, and "</" is no thought's token.
+    { how: "a stop sequence", extra: { stop: ["</th"] }, after: [[id("Hello")]], reasoning: "a", tokens: 1 },
+    // One that comes inside a token: the reader has "a<", two tokens of it.
+    { how: "a stop sequence mid-token", extra: { stop: ["/thi"] }, after: [[id("Hello")]], reasoning: "a<", tokens: 2 },
+    { how: "a cancel", cancel: 4, extra: {}, after: [[id("Hello")], [id(" world")]], reasoning: "a</think", tokens: 3 }
+  ]
+  for (const end of ends)
+    for (const budget of [undefined, 20])
+      for (const path of PATHS)
+        for (const speculative of [false, true]) {
+          const label = `${end.how}, budget ${budget}, ${path.label}, speculative ${speculative}`
+          const s = cancellable([...thought, ...end.after], speculative, end.cancel)
+          await s.generate(request({ model: LFM2_MODEL, thinking: true, ...(budget !== undefined && { thinkingBudgetTokens: budget }), speculative, ...path.extra, ...end.extra }))
+          assert.equal(s.messages.find((m) => m.type === "error"), undefined, label)
+          assert.equal(readLfm2(s.messages).reasoning, end.reasoning, label)
+          assert.equal(done(s.messages).stats.thinkingTokens, end.tokens, label)
+        }
 })

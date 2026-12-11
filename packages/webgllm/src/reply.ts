@@ -433,3 +433,24 @@ export function splitThinking(text: string, o: { format?: ToolFormat; tags?: Rea
   const join = (kind: ReplyPiece["kind"]) => pieces.filter((p) => p.kind === kind).map((p) => p.text).join("")
   return { thinking: join("thinking"), answer: join("answer") }
 }
+
+/**
+ * Where the tags are text (LFM2's): the reply's thinking tokens as its reader streams the thought, whatever ended the
+ * reply. The reader gets the reply's first `posted` characters (a stop sequence and what follows it never reach it);
+ * a thought opens at a leading `<think>` and ends at `</think>`, or at the end of what it got, which it flushes as the
+ * thought's, an unfinished close's text too. Each token with any of the thought's characters (or none of its own yet,
+ * inside it: a character's first bytes) is the thought's; the budget's forced tokens aren't counted.
+ */
+export function textThoughtTokens(reply: { text: readonly string[]; tokens: ReadonlyArray<{ from: number; to: number; forced: boolean }> }, posted: number): number {
+  const text = reply.text.join("").slice(0, posted)
+  if (!text.startsWith(THINK_OPEN)) return 0
+  const start = THINK_OPEN.length
+  const close = text.indexOf("</think>", start)
+  const end = close < 0 ? text.length : close
+  let n = 0
+  for (const t of reply.tokens) {
+    if (t.forced || t.from >= end) continue
+    if (t.to > start || (t.to === t.from && t.from >= start)) n++
+  }
+  return n
+}

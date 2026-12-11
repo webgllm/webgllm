@@ -30,7 +30,7 @@ import { download, incumbentGpuTuning, previousGpuTuning, readGpuNotes, saveMani
 import { loadTokenizer } from "./tokenizer.js"
 import { ggufVocabIds } from "./end-of-generation.js"
 import type { Tokenizer } from "./tokenizer.js"
-import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, THINK_OPEN } from "./reply.js"
+import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, textThoughtTokens, THINK_OPEN } from "./reply.js"
 import { withSpaceBeforeCalls } from "./tool-calls.js"
 import { callVocab, ToolCallGrammar } from "./tool-call-grammar.js"
 import { createThinkingBudget, generationPromptTokens } from "./thinking-budget.js"
@@ -1869,9 +1869,13 @@ async function generate(request: GenerateRequest) {
   let callTail = ""
   let callOpen = false
   const callReader = called ? undefined : createThinkingSplitter({ format })
+  // Where the tags are text (LFM2's): the reply's text and each token's place in it, and whether the budget forced
+  // it, for the thought the reader streams when the reply ends (see textThoughtTokens).
+  const textReply = callOpens === undefined ? { text: [] as string[], tokens: [] as Array<{ from: number; to: number; forced: boolean }> } : undefined
   /** Sends reply text (`special`: the special token's text it ends with); false once a stop sequence ended the reply. */
   const send = (text: string, special?: string) => {
     if (special) specialAt.push(written + text.length - special.length)
+    textReply?.text.push(text)
     written += text.length
     track(text)
     if (!stopFilter) {
@@ -1941,6 +1945,8 @@ async function generate(request: GenerateRequest) {
       sawEos = true
       return false
     }
+    // (A token the budget forced: what it forces next, and the token is that one.)
+    textReply?.tokens.push({ from: written, to: written + text.length, forced: thinkingBudget?.forcedToken === t })
     if (onGpu) for (const [token, state] of seen.push([t], true)) engine.setSeenState(token, state)
     else sampler.see([t], true)
     policy.drawn(t)
@@ -2114,6 +2120,7 @@ async function generate(request: GenerateRequest) {
   stats.decodeMs = performance.now() - firstTokenAt
   if (thinkingBudget) Object.assign(stats, thinkingBudget.stats)
   else if (thought.tokens) stats.thinkingTokens = thought.tokens
+  if (textReply) stats.thinkingTokens = textThoughtTokens(textReply, posted)
   // Programs the warm-up missed compile mid-request: worth knowing.
   const compiled = engine.gpu.compiled.count - compiledBefore
   if (compiled > 0) {
