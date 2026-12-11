@@ -495,46 +495,24 @@ export function createTagGuard(o: { format?: ToolFormat; calls: boolean }) {
   const tags: Array<[number, number]> = []
   /** Where a tag the text ends partway through may start (LFM2's), or -1. */
   let partial = -1
-  /** Where the text is still to be looked at for LFM2's tags. */
-  let from = 0
-  let text = ""
+  /** The reply's length so far, and (LFM2's) its text not yet settled, from `windowAt` on. */
+  let length = 0
+  let window = ""
+  let windowAt = 0
 
-  /** Where the first of `of` starts at `from` or later in the text, whole, or -1. */
-  const first = (of: ReadonlyArray<string>) => {
-    let at = -1
-    let tag = ""
-    for (const t of of) {
-      const i = text.indexOf(t, from)
-      if (i >= 0 && (at < 0 || i < at)) {
-        at = i
-        tag = t
-      }
-    }
-    return { at, tag }
-  }
-  /** Where a tag of `of` the text ends partway through starts (not before `from`), or -1. */
-  const unfinished = (of: ReadonlyArray<string>) => {
-    const longest = Math.max(...of.map((t) => t.length))
-    for (let k = Math.min(longest - 1, text.length - from); k > 0; k--) {
-      const end = text.slice(-k)
-      if (of.some((t) => t.length > k && t.startsWith(end))) return text.length - k
-    }
-    return -1
-  }
-
-  /** Takes in the reply's text so far (`all`; what's new is at its end) and the special token it ends with, if any. */
-  function push(all: string, special?: string) {
-    text = all
+  /** Takes in the reply's next piece of text and the special token it ends with, if any. */
+  function push(piece: string, special?: string) {
+    length += piece.length
     partial = -1
     if (xml) {
       if (!special) {
-        if (phase === "start" && text) phase = "answer"
+        if (phase === "start" && length) phase = "answer"
         return
       }
-      const at = text.length - special.length
+      const at = length - special.length
       if (phase === "start") {
         if (at === 0 && special === THINK_OPEN) {
-          tags.push([0, text.length])
+          tags.push([0, length])
           phase = "thought"
           return
         }
@@ -542,39 +520,63 @@ export function createTagGuard(o: { format?: ToolFormat; calls: boolean }) {
       }
       if (phase === "thought") {
         if (special === THINK_CLOSE || special === "<tool_call>") {
-          tags.push([at, text.length])
+          tags.push([at, length])
           phase = "answer"
         }
         return
       }
-      if (o.calls && CALL_TAGS.includes(special)) tags.push([at, text.length])
+      if (o.calls && CALL_TAGS.includes(special)) tags.push([at, length])
       return
     }
+    window += piece
     for (;;) {
       if (phase === "start") {
-        if (text.length < THINK_OPEN.length && THINK_OPEN.startsWith(text)) {
-          if (text) partial = 0
+        if (window.length < THINK_OPEN.length && THINK_OPEN.startsWith(window)) {
+          if (window) partial = 0
           return
         }
-        if (text.startsWith(THINK_OPEN)) {
+        if (window.startsWith(THINK_OPEN)) {
           tags.push([0, THINK_OPEN.length])
           phase = "thought"
-          from = THINK_OPEN.length
+          window = window.slice(THINK_OPEN.length)
+          windowAt = THINK_OPEN.length
         } else phase = "answer"
         continue
       }
       const of = phase === "thought" ? [THINK_CLOSE] : o.calls ? CALL_TAGS : []
-      if (!of.length) return
-      const found = first(of)
-      if (found.at >= 0) {
-        tags.push([found.at, found.at + found.tag.length])
-        from = found.at + found.tag.length
+      if (!of.length) {
+        window = ""
+        windowAt = length
+        return
+      }
+      let at = -1
+      let tag = ""
+      for (const t of of) {
+        const i = window.indexOf(t)
+        if (i >= 0 && (at < 0 || i < at)) {
+          at = i
+          tag = t
+        }
+      }
+      if (at >= 0) {
+        tags.push([windowAt + at, windowAt + at + tag.length])
+        window = window.slice(at + tag.length)
+        windowAt += at + tag.length
         if (phase === "thought") phase = "answer"
         continue
       }
-      partial = unfinished(of)
       // (What's before a tag's possible start is settled.)
-      from = Math.max(from, text.length - Math.max(...of.map((t) => t.length)) + 1)
+      const longest = Math.max(...of.map((t) => t.length))
+      for (let k = Math.min(longest - 1, window.length); k > 0; k--) {
+        const end = window.slice(-k)
+        if (of.some((t) => t.length > k && t.startsWith(end))) {
+          partial = length - k
+          break
+        }
+      }
+      const keep = Math.min(window.length, longest - 1)
+      windowAt += window.length - keep
+      window = window.slice(window.length - keep)
       return
     }
   }

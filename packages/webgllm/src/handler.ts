@@ -1873,7 +1873,9 @@ async function generate(request: GenerateRequest) {
   const callReader = called ? undefined : createThinkingSplitter({ format })
   // The reply's text, where special tokens' text is in it, and each token's place in it and whether the budget forced
   // it: for the thought the reader shows when the reply ends (see thoughtTokens).
-  const textReply = { text: "", specials: [] as Array<[number, number]>, tokens: [] as Array<{ from: number; to: number; forced: boolean }> }
+  const textReply = { text: [] as string[], specials: [] as Array<[number, number]>, tokens: [] as Array<{ from: number; to: number; forced: boolean }> }
+  // (With stop sequences: the text written and not yet posted. Each token's work looks at its own text, never the whole reply's.)
+  let unposted = ""
   // Tokens whose bytes no text has shown yet, with their places and byte counts (see placeTokens).
   const undecoded: Array<{ place: { from: number; to: number }; bytes: number }> = []
   // The tags the reader reads, as the reply is written (where it reads calls: tools to call, no answer's schema).
@@ -1886,9 +1888,12 @@ async function generate(request: GenerateRequest) {
       specialAt.push(written + text.length - special.length)
       textReply.specials.push([written + text.length - special.length, written + text.length])
     }
-    textReply.text += text
+    textReply.text.push(text)
     written += text.length
-    if (stopFilter) tagGuard.push(textReply.text, special)
+    if (stopFilter) {
+      unposted += text
+      tagGuard.push(text, special)
+    }
     track(text)
     if (!stopFilter) {
       postText(text)
@@ -1904,7 +1909,12 @@ async function generate(request: GenerateRequest) {
     // `</think>` as reasoning. llama.cpp master matches stop strings in forced text too and stops there, streaming
     // nothing of the tag, though its final message holds the piece as content; webgllm's reply is its stream.
     const end = tagGuard.safe(released)
-    if (end > posted) postText(textReply.text.slice(posted, end))
+    if (end > posted) {
+      const n = end - posted
+      const piece = unposted.slice(0, n)
+      unposted = unposted.slice(n)
+      postText(piece)
+    }
     return !stopHit
   }
   // When the template opens the thinking itself (LFM3 with thinking on ends
@@ -2137,7 +2147,7 @@ async function generate(request: GenerateRequest) {
   if (rest) placeTokens(rest, written, undecoded.splice(0))
   if (rest && !stopHit) send(rest)
   // (Without a stop sequence ending it, what was held back, a tag's start too, is the reply's end.)
-  if (!stopHit && posted < written) postText(textReply.text.slice(posted))
+  if (!stopHit && unposted) postText(unposted)
   // What's left: tokens whose text never made a message (an unfinished
   // character's); after a stop sequence, nothing past it.
   const unsent = !scoring ? [] : stopHit ? sentEntries() : [...sentEntries(), ...spans.splice(0).flatMap((span) => span.entries), ...waiting]
@@ -2146,7 +2156,7 @@ async function generate(request: GenerateRequest) {
   if (thinkingBudget) Object.assign(stats, thinkingBudget.stats)
   // The thinking tokens are the tokens of the thought the reader shows, however the reply ended: none for a thought
   // of whitespace alone, which the reader drops (common/chat-peg-parser.cpp; llama.cpp master reports no count).
-  const shown = thoughtTokens(textReply, posted, format)
+  const shown = thoughtTokens({ ...textReply, text: textReply.text.join("") }, posted, format)
   if (thinkingBudget || callOpens === undefined || shown > 0) stats.thinkingTokens = shown
   // Programs the warm-up missed compile mid-request: worth knowing.
   const compiled = engine.gpu.compiled.count - compiledBefore

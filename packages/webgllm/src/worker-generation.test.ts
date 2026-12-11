@@ -1622,6 +1622,38 @@ test("a token with no text in a thought (a control token) is none of its tokens:
         }
 })
 
+test("a long reply's work per token stays the same however long it gets: LFM2, LFM3 and Qwen3.5's prompt, stop sequences or none, a budget or none", async () => {
+  // (A reply four times as long takes about four times as long, nowhere near sixteen: nothing looks at the whole reply
+  // per token. Each is timed twice, the faster kept.)
+  const formats = [
+    { name: "LFM2", model: LFM2_MODEL, prompt: [2, 20, 21], opens: [THINK] },
+    { name: "LFM3", model: "LiquidAI/LFM3-1.7B-GGUF", prompt: [2, 20, THINK], opens: [] },
+    { name: "Qwen3.5's prompt", model: "LiquidAI/LFM3-1.7B-GGUF", prompt: [2, 20, THINK, id("\n\n")], opens: [] }
+  ]
+  const time = async (format: (typeof formats)[number], n: number, stops: boolean, budget: boolean) => {
+    const half = n / 2
+    const reply = [...format.opens, ...Array.from({ length: half }, (_, i) => (i % 3 === 2 ? id("<") : i % 2 ? id(" hm") : id("a"))), THINK_END,
+      ...Array.from({ length: half }, (_, i) => (i % 3 === 2 ? id("</") : i % 2 ? id(" world") : id("Hello")))]
+    let best = Infinity
+    for (let k = 0; k < 2; k++) {
+      const s = scripted([], { ranked: [...reply.map((t) => [t]), [EOS]], prompt: format.prompt, contextLength: 65_536 })
+      const at = performance.now()
+      await s.generate(request({ model: format.model, thinking: true, maxTokens: reply.length + 2, ...(stops && { stop: ["</x", "zz"] }), ...(budget && { thinkingBudgetTokens: half + 10 }) }))
+      best = Math.min(best, performance.now() - at)
+      assert.equal(s.messages.find((m) => m.type === "error"), undefined, format.name)
+      assert.equal(done(s.messages).stats.outputTokens, reply.length + 1, `${format.name}: the whole reply`)
+    }
+    return best
+  }
+  for (const format of formats)
+    for (const stops of [false, true])
+      for (const budget of [false, true]) {
+        const short = await time(format, 12_500, stops, budget)
+        const long = await time(format, 50_000, stops, budget)
+        assert.ok(long / short < 9, `${format.name} stops ${stops} budget ${budget}: ${short.toFixed(0)} ms for 12,500 tokens, ${long.toFixed(0)} ms for 50,000`)
+      }
+})
+
 test("property: LFM2's tags written at any token splits (one token spanning two tags too), a thought of text, whitespace alone or nothing, thinking off or a budget, a thought begun in the prompt or not, message or none, the reply ended anywhere (mid-tag too) by its end, the output limit, a stop sequence or a cancel, on every sampling path, speculative or not: the thinking tokens counted are the tokens of the thought the reader streams, with the prompt's within the budget; reasoning holds no part of a tag but an unfinished close at its end; nothing forced lands in a tag or after the close; thinking off streams no reasoning", async () => {
   const random = seededUniforms(11)
   const FREE = 10 + words.length
