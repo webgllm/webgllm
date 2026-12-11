@@ -49,7 +49,7 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
   import { createSampler, draw, drawAt, grammarMixture, logprobsOf, verify, verifyAt } from './sampler.js';
   import { resolveSampling } from './model-sampling.js';
   import { DraftPolicy, draftTimes, lookupDraft } from './draft.js';
-  import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, outsideTags, THINK_CLOSE, THINK_OPEN, thoughtTokens } from './reply.js';
+  import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, outsideTags, placeTokens, THINK_CLOSE, THINK_OPEN, thoughtTokens } from './reply.js';
   const MAX_CHUNKS = 64, TUNING = { draftMatch: 2, draftStart: 4, guessDrafts: 0 };
   const DRAFTS = 7, GUESS_MIN_HITS = 0.6, GUESS_WINDOW = 16;
   // (Text prompts: the image steps pass the prompt through; image-input.test.ts covers them.)
@@ -75,6 +75,8 @@ const { makeGenerate } = await import(pathToFileURL(outfile).href)
 /** Token ids 0–9 are control tokens; the rest are words of TEXT. */
 const EOS = 1, END_OF_TEXT = 7, THINK = 3, THINK_END = 4, TOOL_CALL = 5, TOOL_CALL_END = 6
 const TEXT: Record<number, string> = { [THINK]: "<think>", [THINK_END]: "</think>", [TOOL_CALL]: "<tool_call>", [TOOL_CALL_END]: "</tool_call>" }
+// Tokens that are bytes, not whole characters (a character's first bytes, the rest of one): their bytes.
+const BYTES: Record<number, Uint8Array> = {}
 const words = ["Hello", " world", ".", " STOP", " more", "{", "\"city\"", ":", "\"Oslo\"", "}", " hm", "\n\n", "a", "b", "c", "d", "<thi", "nk>", "</thi",
   "\n<function=get_weather>\n", "<parameter=city>\n", "Oslo", "\n</parameter>\n", "</function>\n", "nk>{", "<tool_c", "all>", "\"", "<", "thi", "</", "think", ">", ">The", "The", "/", "hink>", "ink>", "k>"]
 words.forEach((w, i) => { TEXT[10 + i] = w })
@@ -210,9 +212,30 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
     tokenToId: (token: string) => Object.entries(TEXT).find(([, text]) => text === token)?.[0] as number | undefined,
     constraintTokenizer: {},
     decode: (ids: ArrayLike<number>) => Array.from(ids, (t) => TEXT[t] ?? "").join(""),
-    tokenBytes: (t: number) => new TextEncoder().encode(TEXT[t] ?? ""),
-    // (The special tokens' text, with the flag llama.cpp's tokens carry: the XML format's tags are those alone.)
-    createStreamDecoder: () => ({ push: (t: number) => TEXT[t] ?? "", pushPiece: (t: number) => (t < 10 && TEXT[t] ? { text: TEXT[t]!, special: TEXT[t]! } : { text: TEXT[t] ?? "" }), flush: () => "" })
+    tokenBytes: (t: number) => BYTES[t] ?? new TextEncoder().encode(TEXT[t] ?? ""),
+    // (The special tokens' text, with the flag llama.cpp's tokens carry: the XML format's tags are those alone. A
+    // character's bytes in several tokens are its text once the last of them comes.)
+    createStreamDecoder: () => {
+      let held = new Uint8Array(0)
+      const pushPiece = (t: number): { text: string; special?: string } => {
+        if (t < 10 && TEXT[t]) return { text: TEXT[t]!, special: TEXT[t]! }
+        const bytes = Uint8Array.from([...held, ...(BYTES[t] ?? new TextEncoder().encode(TEXT[t] ?? ""))])
+        try {
+          const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes)
+          held = new Uint8Array(0)
+          return { text }
+        } catch {
+          held = bytes
+          return { text: "" }
+        }
+      }
+      const flush = () => {
+        const text = new TextDecoder().decode(held)
+        held = new Uint8Array(0)
+        return text
+      }
+      return { push: (t: number) => pushPiece(t).text, pushPiece, flush }
+    }
   }
   const model = { model: "LiquidAI/LFM3-1.7B-GGUF", engine, tokenizer, cached: [] as number[], claimed: 0, prefixes: new PrefixStore(() => {}) }
   // Batches priced as cheap beside a token alone, so drafts are checked as soon as they're found.
@@ -1436,6 +1459,73 @@ test("the thinking tokens are the tokens of the thought the reader shows: none f
           }
   } finally {
     extra.forEach((_, i) => { delete TEXT[FREE + i] })
+  }
+})
+
+test("property: a thought of characters of one to four bytes, whitespace and none, split into tokens at any byte (a character across tokens too), closed or not: the thinking tokens are the tokens with bytes in the thought the reader shows, past the XML format's left-out whitespace too; LFM2, LFM3 and Qwen3.5's prompt, budget or none, on every sampling path, speculative or not", async () => {
+  const random = seededUniforms(23)
+  const FREE = 10 + words.length
+  const segments = ["a", "😊", "é", "€", " ", "\n", "b c", " 😊", "😊\n"]
+  const utf8 = new TextEncoder()
+  const formats = [
+    { name: "LFM2", model: LFM2_MODEL, reader: "lfm2" as const, prompt: [2, 20, 21], opens: [THINK] },
+    { name: "LFM3", model: "LiquidAI/LFM3-1.7B-GGUF", reader: "lfm3" as const, prompt: [2, 20, THINK], opens: [] },
+    { name: "Qwen3.5's prompt", model: "LiquidAI/LFM3-1.7B-GGUF", reader: "lfm3" as const, prompt: [2, 20, THINK, id("\n\n")], opens: [] }
+  ]
+  for (let run = 0; run < 180; run++) {
+    let n = 0
+    const r = () => random(run * 4096 + n++)
+    const pick = <T>(xs: readonly T[]) => xs[Math.floor(r() * 0.999999 * xs.length)]!
+    const format = formats[run % formats.length]!
+    const thought = Array.from({ length: Math.floor(r() * 5) }, () => pick(segments)).join("")
+    const closed = r() < 0.7
+    const budget = r() < 0.5 ? undefined : 50
+    const bytes = utf8.encode(thought)
+    // The thought's bytes in tokens of 1 to 4 bytes, a token of its own for each run of bytes.
+    const added: number[] = []
+    const tokens: Array<{ id: number; from: number; to: number }> = []
+    for (let at = 0; at < bytes.length;) {
+      const len = Math.min(bytes.length - at, 1 + Math.floor(r() * 4))
+      const piece = bytes.slice(at, at + len)
+      let t = added.find((k) => BYTES[k]!.length === piece.length && BYTES[k]!.every((b, i) => b === piece[i]))
+      if (t === undefined) {
+        t = FREE + added.length
+        assert.ok(t < 64, "the scripted vocabulary has room")
+        BYTES[t] = piece
+        added.push(t)
+      }
+      tokens.push({ id: t, from: at, to: at + len })
+      at += len
+    }
+    const path = PATHS[run % PATHS.length]!
+    const speculative = run % 2 === 0
+    const label = `run ${run}: ${format.name} ${JSON.stringify(thought)} in ${JSON.stringify(tokens.map((t) => [t.from, t.to]))} closed ${closed} budget ${budget} ${path.label} speculative ${speculative}`
+    try {
+      const reply = [...format.opens, ...tokens.map((t) => t.id), ...(closed ? [THINK_END, id("Hello")] : [])]
+      const s = scripted([], { ranked: [...reply.map((t) => [t]), [EOS]], prompt: [...format.prompt, ...reply, ...format.prompt], drafting: speculative })
+      await s.generate(request({ model: format.model, thinking: true, ...(budget !== undefined && { thinkingBudgetTokens: budget }), speculative, ...path.extra }))
+      assert.equal(s.messages.find((m) => m.type === "error"), undefined, label)
+      // The thought the reader shows: LFM2's as written; the XML format's past whitespace after <think> and one
+      // newline before </think>. Whitespace alone is none.
+      let from = 0
+      let to = thought.length
+      if (format.reader === "lfm3") {
+        if (closed && thought.endsWith("\n")) to--
+        while (from < to && /\s/.test(thought[from]!)) from++
+      }
+      const shown = thought.slice(from, to).trim() ? thought.slice(from, to) : ""
+      const reader = createReplyReader({ format: format.reader, parseTools: false, streamToolCalls: false })
+      const deltas = s.messages.flatMap((m) => (m.type === "token" ? reader.push(m.text, m.special) : []))
+      const all = [...deltas, ...reader.finish({ finishReason: "stop" }).deltas]
+      assert.equal(all.map((d) => ("reasoning_content" in d ? d.reasoning_content : "")).join(""), shown, `${label}: reasoning`)
+      // Its bytes, and the tokens with any of them.
+      const b0 = utf8.encode(thought.slice(0, from)).length
+      const b1 = utf8.encode(thought.slice(0, to)).length
+      const expected = shown ? tokens.filter((t) => t.from < b1 && t.to > b0).length : 0
+      assert.equal(done(s.messages).stats.thinkingTokens ?? 0, expected, `${label}: thinking tokens`)
+    } finally {
+      for (const t of added) delete BYTES[t]
+    }
   }
 })
 

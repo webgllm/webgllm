@@ -435,6 +435,47 @@ export function splitThinking(text: string, o: { format?: ToolFormat; tags?: Rea
 }
 
 /**
+ * Where in a reply's text the tokens a decoded piece holds the bytes of are: the piece's text starts at `at`, and
+ * `parts` are the tokens' places and byte counts, in order (tokens that decoded to nothing yet, a character's first
+ * bytes, then the one that completed it). A token spans the characters any of its bytes are in; one of no bytes sits
+ * where its place in the bytes is. Where the bytes don't add up to the text's (a decoder that changed them), each
+ * spans the whole piece.
+ */
+export function placeTokens(text: string, at: number, parts: ReadonlyArray<{ place: { from: number; to: number }; bytes: number }>) {
+  // Each character's first byte and its place in the text.
+  const bytes: number[] = []
+  const chars: number[] = []
+  let b = 0
+  let c = 0
+  for (const ch of text) {
+    bytes.push(b)
+    chars.push(c)
+    const cp = ch.codePointAt(0)!
+    b += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4
+    c += ch.length
+  }
+  chars.push(c)
+  if (parts.reduce((n, p) => n + p.bytes, 0) !== b) {
+    for (const { place } of parts) Object.assign(place, { from: at, to: at + text.length })
+    return
+  }
+  /** The character a byte is in (the text's end past it). */
+  const charOf = (byte: number) => {
+    if (byte >= b) return bytes.length
+    let k = bytes.length - 1
+    while (bytes[k]! > byte) k--
+    return k
+  }
+  let off = 0
+  for (const { place, bytes: n } of parts) {
+    const first = charOf(off)
+    place.from = at + chars[first]!
+    place.to = n === 0 ? place.from : at + chars[charOf(off + n - 1) + 1]!
+    off += n
+  }
+}
+
+/**
  * The last place at or before `end` in a reply's `text` that isn't inside a tag: a special token's text (`specials`,
  * in order), or a tag written as text (`textTags`, LFM2's), one the text ends partway through included.
  */

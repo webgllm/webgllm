@@ -30,7 +30,7 @@ import { download, incumbentGpuTuning, previousGpuTuning, readGpuNotes, saveMani
 import { loadTokenizer } from "./tokenizer.js"
 import { ggufVocabIds } from "./end-of-generation.js"
 import type { Tokenizer } from "./tokenizer.js"
-import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, outsideTags, THINK_CLOSE, THINK_OPEN, thoughtTokens } from "./reply.js"
+import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, outsideTags, placeTokens, THINK_CLOSE, THINK_OPEN, thoughtTokens } from "./reply.js"
 import { withSpaceBeforeCalls } from "./tool-calls.js"
 import { callVocab, ToolCallGrammar } from "./tool-call-grammar.js"
 import { createThinkingBudget, generationPromptTokens } from "./thinking-budget.js"
@@ -1271,6 +1271,8 @@ async function generate(request: GenerateRequest) {
   // The budget as llama.cpp's reasoning-budget sampler keeps it, fed the generation prompt's tokens first.
   // (A raw prompt has no chat template's generation prompt.)
   const noBytes = new Uint8Array(0)
+  const utf8 = new TextEncoder()
+  const utf8Length = (text: string) => utf8.encode(text).length
   const thinkingBudget = createThinkingBudget(
     thinkingBudgetTokens,
     tokenizer.specialTokens,
@@ -1872,6 +1874,8 @@ async function generate(request: GenerateRequest) {
   // The reply's text, where special tokens' text is in it, and each token's place in it and whether the budget forced
   // it: for the thought the reader shows when the reply ends (see thoughtTokens).
   const textReply = { text: "", specials: [] as Array<[number, number]>, tokens: [] as Array<{ from: number; to: number; forced: boolean }> }
+  // Tokens whose bytes no text has shown yet, with their places and byte counts (see placeTokens).
+  const undecoded: Array<{ place: { from: number; to: number }; bytes: number }> = []
   // (Where the tags are text, LFM2's: the tags that may be written in any tokens.)
   const textTags = callOpens === undefined ? [THINK_OPEN, THINK_CLOSE] : []
   // How much of the reply the stop filter has let through.
@@ -1961,7 +1965,11 @@ async function generate(request: GenerateRequest) {
       return false
     }
     // (A token the budget forced: what it forces next, and the token is that one.)
-    textReply.tokens.push({ from: written, to: written + text.length, forced: thinkingBudget?.forcedToken === t })
+    // (A token that decoded to nothing yet holds a character's first bytes: it's placed with the token that completes it.)
+    const place = { from: written, to: written, forced: thinkingBudget?.forcedToken === t }
+    textReply.tokens.push(place)
+    undecoded.push({ place, bytes: special ? utf8Length(special) : tokenizer.isSpecial(t) ? 0 : tokenizer.tokenBytes(t).length })
+    if (text) placeTokens(text, written, undecoded.splice(0))
     if (onGpu) for (const [token, state] of seen.push([t], true)) engine.setSeenState(token, state)
     else sampler.see([t], true)
     policy.drawn(t)
@@ -2125,6 +2133,7 @@ async function generate(request: GenerateRequest) {
   // A guess still pending is for a token that wasn't drawn.
   engine.dropGuess()
   const rest = decoder.flush()
+  if (rest) placeTokens(rest, written, undecoded.splice(0))
   if (rest && !stopHit) send(rest)
   // (Without a stop sequence ending it, what was held back, a tag's start too, is the reply's end.)
   if (!stopHit && posted < written) postText(textReply.text.slice(posted))

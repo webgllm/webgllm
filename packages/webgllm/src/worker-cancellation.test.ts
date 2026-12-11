@@ -36,7 +36,7 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
   import { createStopFilter } from './stop-sequences.js';
   import { DEFAULT_REPEAT_LAST_N, PenaltyWindow } from './penalty-window.js';
   import { seededUniforms } from './seeded-random.js';
-  import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, outsideTags, THINK_CLOSE, THINK_OPEN, thoughtTokens } from './reply.js';
+  import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, outsideTags, placeTokens, THINK_CLOSE, THINK_OPEN, thoughtTokens } from './reply.js';
   import { CodedError } from './worker-errors.js';
   export function makeGenerate(state) {
     const stopped=state.stopped,post=m=>state.messages.push(m),logitProcessors=undefined;
