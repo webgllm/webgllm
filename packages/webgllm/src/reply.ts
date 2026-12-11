@@ -476,44 +476,122 @@ export function placeTokens(text: string, at: number, parts: ReadonlyArray<{ pla
 }
 
 /**
- * The last place at or before `end` in a reply's `text` that isn't inside a tag its reader would read: a special token's
- * text (`specials`, in order), anywhere; where the tags are text (`textTags`, LFM2's), `<think>` as the reply's first
- * text and the `</think>` that ends that thought, one the text ends partway through included (the reader reads no
- * other tag there: elsewhere, those characters are text).
+ * The tags in a reply its reader reads as tags, as the reply is written, so that no stop sequence leaves a piece of
+ * one in what's posted (see `safe`). One question for every tag, a token or text: would the reader read it as a tag
+ * there? (See createThinkingSplitter and the tool call reader.)
+ * - The XML format (special tokens' text alone): a `<think>` token as the reply's first text; the `</think>` or
+ *   `<tool_call>` token that ends that thought; where the reader reads calls (`calls`), `<tool_call>` and
+ *   `</tool_call>` tokens in the answer.
+ * - LFM2 (text, in any tokens): `<think>` as the reply's first text, the `</think>` that ends that thought, and where
+ *   the reader reads calls, `<|tool_call_start|>` and `<|tool_call_end|>` in the answer; a tag the text ends partway
+ *   through included, until what comes next says.
+ * Elsewhere those characters, and other special tokens' text, are text. Each piece of text is looked at once.
  */
-export function outsideTags(text: string, end: number, specials: ReadonlyArray<readonly [number, number]>, textTags: boolean): number {
-  /** Where a tag starts at `from` or later, whole or the text's unfinished end. */
-  const tagAt = (tag: string, from: number) => {
-    const whole = text.indexOf(tag, from)
-    if (whole >= 0) return whole
-    for (let k = Math.min(tag.length - 1, text.length - from); k > 0; k--) if (tag.startsWith(text.slice(-k))) return text.length - k
-    return -1
-  }
-  let at = end
-  for (let moved = true; moved;) {
-    moved = false
-    for (let k = specials.length - 1; k >= 0; k--) {
-      const [from, to] = specials[k]!
-      if (to <= at) break
-      if (from < at) {
-        at = from
-        moved = true
+export function createTagGuard(o: { format?: ToolFormat; calls: boolean }) {
+  const xml = (o.format ?? "lfm3") !== "lfm2"
+  const CALL_TAGS = xml ? ["<tool_call>", "</tool_call>"] : ["<|tool_call_start|>", "<|tool_call_end|>"]
+  let phase: "start" | "thought" | "answer" = "start"
+  /** The tags read so far, in order: where each starts and ends. */
+  const tags: Array<[number, number]> = []
+  /** Where a tag the text ends partway through may start (LFM2's), or -1. */
+  let partial = -1
+  /** Where the text is still to be looked at for LFM2's tags. */
+  let from = 0
+  let text = ""
+
+  /** Where the first of `of` starts at `from` or later in the text, whole, or -1. */
+  const first = (of: ReadonlyArray<string>) => {
+    let at = -1
+    let tag = ""
+    for (const t of of) {
+      const i = text.indexOf(t, from)
+      if (i >= 0 && (at < 0 || i < at)) {
+        at = i
+        tag = t
       }
     }
-    if (!textTags || at === 0) continue
-    if (tagAt(THINK_OPEN, 0) !== 0) continue
-    if (at < THINK_OPEN.length) {
-      at = 0
-      moved = true
-      continue
+    return { at, tag }
+  }
+  /** Where a tag of `of` the text ends partway through starts (not before `from`), or -1. */
+  const unfinished = (of: ReadonlyArray<string>) => {
+    const longest = Math.max(...of.map((t) => t.length))
+    for (let k = Math.min(longest - 1, text.length - from); k > 0; k--) {
+      const end = text.slice(-k)
+      if (of.some((t) => t.length > k && t.startsWith(end))) return text.length - k
     }
-    const close = tagAt(THINK_CLOSE, THINK_OPEN.length)
-    if (close >= 0 && close < at && at < close + THINK_CLOSE.length) {
-      at = close
-      moved = true
+    return -1
+  }
+
+  /** Takes in the reply's text so far (`all`; what's new is at its end) and the special token it ends with, if any. */
+  function push(all: string, special?: string) {
+    text = all
+    partial = -1
+    if (xml) {
+      if (!special) {
+        if (phase === "start" && text) phase = "answer"
+        return
+      }
+      const at = text.length - special.length
+      if (phase === "start") {
+        if (at === 0 && special === THINK_OPEN) {
+          tags.push([0, text.length])
+          phase = "thought"
+          return
+        }
+        phase = "answer"
+      }
+      if (phase === "thought") {
+        if (special === THINK_CLOSE || special === "<tool_call>") {
+          tags.push([at, text.length])
+          phase = "answer"
+        }
+        return
+      }
+      if (o.calls && CALL_TAGS.includes(special)) tags.push([at, text.length])
+      return
+    }
+    for (;;) {
+      if (phase === "start") {
+        if (text.length < THINK_OPEN.length && THINK_OPEN.startsWith(text)) {
+          if (text) partial = 0
+          return
+        }
+        if (text.startsWith(THINK_OPEN)) {
+          tags.push([0, THINK_OPEN.length])
+          phase = "thought"
+          from = THINK_OPEN.length
+        } else phase = "answer"
+        continue
+      }
+      const of = phase === "thought" ? [THINK_CLOSE] : o.calls ? CALL_TAGS : []
+      if (!of.length) return
+      const found = first(of)
+      if (found.at >= 0) {
+        tags.push([found.at, found.at + found.tag.length])
+        from = found.at + found.tag.length
+        if (phase === "thought") phase = "answer"
+        continue
+      }
+      partial = unfinished(of)
+      // (What's before a tag's possible start is settled.)
+      from = Math.max(from, text.length - Math.max(...of.map((t) => t.length)) + 1)
+      return
     }
   }
-  return at
+
+  /** The last place at or before `end` that isn't inside a tag the reader reads (nor one the text ends partway through). */
+  function safe(end: number) {
+    let at = end
+    if (partial >= 0 && at > partial) at = partial
+    for (let k = tags.length - 1; k >= 0; k--) {
+      const [start, stop] = tags[k]!
+      if (stop <= at) break
+      if (start < at) at = start
+    }
+    return at
+  }
+
+  return { push, safe }
 }
 
 /**

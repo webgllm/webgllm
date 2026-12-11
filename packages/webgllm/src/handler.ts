@@ -30,7 +30,7 @@ import { download, incumbentGpuTuning, previousGpuTuning, readGpuNotes, saveMani
 import { loadTokenizer } from "./tokenizer.js"
 import { ggufVocabIds } from "./end-of-generation.js"
 import type { Tokenizer } from "./tokenizer.js"
-import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, outsideTags, placeTokens, THINK_OPEN, thoughtTokens } from "./reply.js"
+import { closesWithText, createThinkingSplitter, createThinkingTracker, createTagGuard, opensWithText, placeTokens, THINK_OPEN, thoughtTokens } from "./reply.js"
 import { withSpaceBeforeCalls } from "./tool-calls.js"
 import { callVocab, ToolCallGrammar } from "./tool-call-grammar.js"
 import { createThinkingBudget, generationPromptTokens } from "./thinking-budget.js"
@@ -1876,8 +1876,8 @@ async function generate(request: GenerateRequest) {
   const textReply = { text: "", specials: [] as Array<[number, number]>, tokens: [] as Array<{ from: number; to: number; forced: boolean }> }
   // Tokens whose bytes no text has shown yet, with their places and byte counts (see placeTokens).
   const undecoded: Array<{ place: { from: number; to: number }; bytes: number }> = []
-  // (Where the tags are text, LFM2's, written in any tokens.)
-  const textTags = callOpens === undefined
+  // The tags the reader reads, as the reply is written (where it reads calls: tools to call, no answer's schema).
+  const tagGuard = createTagGuard({ format, calls: toolPlan.mode !== "none" && toolPlan.tools.length > 0 && answerSchema === undefined })
   // How much of the reply the stop filter has let through.
   let released = 0
   /** Sends reply text (`special`: the special token's text it ends with); false once a stop sequence ended the reply. */
@@ -1888,6 +1888,7 @@ async function generate(request: GenerateRequest) {
     }
     textReply.text += text
     written += text.length
+    if (stopFilter) tagGuard.push(textReply.text, special)
     track(text)
     if (!stopFilter) {
       postText(text)
@@ -1902,7 +1903,7 @@ async function generate(request: GenerateRequest) {
     // where the tag began. The reader would read the piece as text: with thinking off, "<" of the budget's forced
     // `</think>` as reasoning. llama.cpp master matches stop strings in forced text too and stops there, streaming
     // nothing of the tag, though its final message holds the piece as content; webgllm's reply is its stream.
-    const end = outsideTags(textReply.text, released, textReply.specials, textTags)
+    const end = tagGuard.safe(released)
     if (end > posted) postText(textReply.text.slice(posted, end))
     return !stopHit
   }

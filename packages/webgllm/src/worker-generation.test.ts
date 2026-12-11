@@ -49,7 +49,7 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
   import { createSampler, draw, drawAt, grammarMixture, logprobsOf, verify, verifyAt } from './sampler.js';
   import { resolveSampling } from './model-sampling.js';
   import { DraftPolicy, draftTimes, lookupDraft } from './draft.js';
-  import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, outsideTags, placeTokens, THINK_OPEN, thoughtTokens } from './reply.js';
+  import { closesWithText, createThinkingSplitter, createThinkingTracker, createTagGuard, opensWithText, placeTokens, THINK_OPEN, thoughtTokens } from './reply.js';
   const MAX_CHUNKS = 64, TUNING = { draftMatch: 2, draftStart: 4, guessDrafts: 0 };
   const DRAFTS = 7, GUESS_MIN_HITS = 0.6, GUESS_WINDOW = 16;
   // (Text prompts: the image steps pass the prompt through; image-input.test.ts covers them.)
@@ -1564,13 +1564,40 @@ test("LFM2's answer text that only looks like a tag's start is posted as the sto
     { reply: [id("Hello"), id("</thi"), id("nk>")], stop: "/thin", posted: "Hello<" },
     // In a thought, a close cut by a stop sequence is no piece of the reply; past it, a second one is text.
     { reply: [THINK, id("a"), id("</thi"), id("nk>")], stop: "/thin", posted: "<think>a" },
-    { reply: [THINK, id("a"), THINK_END, id("Hello"), id("</thi"), id("nk>")], stop: "o</thin", posted: "<think>a</think>Hell" }
+    { reply: [THINK, id("a"), THINK_END, id("Hello"), id("</thi"), id("nk>")], stop: "o</thin", posted: "<think>a</think>Hell" },
+    // The tag as one token, in the answer: text to the reader as when it's spelled.
+    { reply: [id("Hello"), THINK_END], stop: "ink", posted: "Hello</th" },
+    { reply: [id("Hello"), id("</thi"), id("nk>")], stop: "ink", posted: "Hello</th" },
+    { reply: [THINK, id("a"), THINK_END, id("Hello"), THINK_END], stop: "ink>H", posted: "<think>a" },
+    { reply: [THINK, id("a"), THINK_END, id("Hello"), THINK_END], stop: "o</thi", posted: "<think>a</think>Hell" }
   ])
     for (const path of PATHS)
       for (const speculative of [false, true]) {
         const label = `${JSON.stringify(c.reply.map((t) => TEXT[t]))} stop ${JSON.stringify(c.stop)}, ${path.label}, speculative ${speculative}`
         const s = scripted([], { ranked: [...c.reply.map((t) => [t]), [EOS]], prompt: [2, 20, 21, ...c.reply, 2, 20, 21], drafting: speculative })
         await s.generate(request({ model: LFM2_MODEL, thinking: true, stop: [c.stop], speculative, ...path.extra }))
+        assert.equal(s.messages.find((m) => m.type === "error"), undefined, label)
+        assert.equal(text(s.messages), c.posted, label)
+      }
+})
+
+test("the XML format's tag tokens are cut by a stop sequence only where its reader reads them as tags: <think> first, the close of that thought, call markers in the answer where calls are read; elsewhere they're text; on every sampling path, speculative or not", async () => {
+  for (const c of [
+    // A </think> or <think> token in the answer is text.
+    { reply: [id("Hello"), THINK_END], stop: "ink", tools: false, posted: "Hello</th" },
+    { reply: [id("Hello"), THINK], stop: "ink", tools: false, posted: "Hello<th" },
+    // The thought's own tags are tags.
+    { reply: [THINK, id("a"), THINK_END, id("Hello")], stop: "ink>H", tools: false, posted: "<think>a" },
+    { reply: [THINK, id("a"), THINK_END, id("Hello")], stop: "hin", tools: false, posted: "" },
+    // A call marker is a tag where calls are read, text where they aren't.
+    { reply: [id("Hello"), TOOL_CALL], stop: "ool", tools: true, posted: "Hello" },
+    { reply: [id("Hello"), TOOL_CALL], stop: "ool", tools: false, posted: "Hello<t" }
+  ])
+    for (const path of PATHS)
+      for (const speculative of [false, true]) {
+        const label = `${JSON.stringify(c.reply.map((t) => TEXT[t]))} stop ${JSON.stringify(c.stop)} tools ${c.tools}, ${path.label}, speculative ${speculative}`
+        const s = scripted([], { ranked: [...c.reply.map((t) => [t]), [EOS]], prompt: [2, 20, 21, ...c.reply, 2, 20, 21], drafting: speculative })
+        await s.generate(request({ thinking: undefined, stop: [c.stop], ...(c.tools && { tools: [weather] }), speculative, ...path.extra }))
         assert.equal(s.messages.find((m) => m.type === "error"), undefined, label)
         assert.equal(text(s.messages), c.posted, label)
       }
