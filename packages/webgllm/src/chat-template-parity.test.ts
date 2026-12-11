@@ -62,26 +62,31 @@ test("LFM3: a turn that only calls tools is written with a space before the call
   for (const format of ["lfm2", "qwen3.5"] as const) assert.equal(withSpaceBeforeCalls(chat, format), chat)
 })
 
-test("a last assistant message is continued as llama.cpp continues it", () => {
+test("a last assistant message is continued as llama.cpp master's handler for the template continues it", () => {
   const hi: ChatMessage = { role: "user", content: "Hi" }
+  const hel: ChatMessage = { role: "assistant", content: "Hel" }
+  const hmm: ChatMessage = { role: "assistant", content: "", reasoning_content: "Hmm" }
+  // LFM3 (Qwen3-Coder's handler, compact: its prompt with thinking off ends in <think></think>).
   const lfm3 = withTemplate(TEMPLATES.lfm3)
-  const asked = lfm3.applyChatTemplate([hi], { addGenerationPrompt: true })
-  // Text: the generation prompt cut where it opens a thought, the thought closed, then the text.
-  const text = lfm3.applyChatTemplate([hi, { role: "assistant", content: "Hel" }], { continueFinalMessage: true })
-  assert.equal(text, asked.slice(0, asked.lastIndexOf("<think>")) + "<think></think>Hel")
+  const closed = lfm3.applyChatTemplate([hi])
+  assert.equal(lfm3.applyChatTemplate([hi, hel], { continueFinalMessage: true }), closed + "<|im_start|>assistant\n<think></think>Hel")
+  assert.equal(lfm3.applyChatTemplate([hi, { ...hel, reasoning_content: "Hmm" }], { continueFinalMessage: true }), closed + "<|im_start|>assistant\n<think>Hmm</think>Hel")
   // Thinking and no text yet: the thought stays open.
-  const thinking = lfm3.applyChatTemplate([hi, { role: "assistant", content: "", reasoning_content: "Hmm" }], { continueFinalMessage: true })
-  assert.ok(thinking.endsWith("<|im_start|>assistant\n<think>Hmm"), JSON.stringify(thinking.slice(-40)))
-  // Qwen3.5 with thinking off writes `<think>\n\n</think>\n\n`; a continuation writes its own thought instead.
+  assert.equal(lfm3.applyChatTemplate([hi, hmm], { continueFinalMessage: true }), closed + "<|im_start|>assistant\n<think>Hmm")
+  assert.equal(lfm3.applyChatTemplate([hi, hmm], { continueFinalMessage: "content" }), closed + "<|im_start|>assistant\n<think>Hmm</think>")
+  // Qwen3.5 (Qwen3-Coder's handler): newlines around the thought.
   const qwen = withTemplate(TEMPLATES.qwen)
-  const continued = qwen.applyChatTemplate([hi, { role: "assistant", content: "Hel" }], { continueFinalMessage: true })
-  assert.ok(continued.endsWith("<|im_start|>assistant\n<think></think>Hel"), JSON.stringify(continued.slice(-40)))
-  // A template without thinking tags: the generation prompt, then the text.
+  assert.equal(qwen.applyChatTemplate([hi, hel], { continueFinalMessage: true }), qwen.applyChatTemplate([hi]) + "<|im_start|>assistant\n<think>\n\n</think>\n\nHel")
+  assert.equal(qwen.applyChatTemplate([hi, hmm], { continueFinalMessage: true }), qwen.applyChatTemplate([hi]) + "<|im_start|>assistant\n<think>\nHmm")
+  // LFM2.5 (LFM2's handler): think tags even where the template has none, as there.
   const onnx = withTemplate(TEMPLATES.lfm25Onnx)
-  assert.equal(
-    onnx.applyChatTemplate([hi, { role: "assistant", content: "Hel" }], { continueFinalMessage: true }),
-    onnx.applyChatTemplate([hi], { addGenerationPrompt: true }) + "Hel"
-  )
+  assert.equal(onnx.applyChatTemplate([hi, hel], { continueFinalMessage: true }), onnx.applyChatTemplate([hi]) + "<|im_start|>assistant\n<think></think>Hel")
+  // Text parts join with "\n\n".
+  const parts: ChatMessage = { role: "assistant", content: [{ type: "text", text: "A" }, { type: "text", text: "B" }] }
+  assert.ok(lfm3.applyChatTemplate([hi, parts], { continueFinalMessage: true }).endsWith("<think></think>A\n\nB"))
+  // Another template (the generic handler): its generation prompt, then the text.
+  const plain = withSource("{% for m in messages %}[{{ m.role }}:{{ m.content }}]{% endfor %}{% if add_generation_prompt %}[assistant:{% endif %}")
+  assert.equal(plain.applyChatTemplate([hi, hel], { continueFinalMessage: true }), "[user:Hi][assistant:Hel")
 })
 
 test("XML values read by their parameter's schema: a string stays the text written, as llama.cpp reads it", async () => {

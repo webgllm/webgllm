@@ -65,12 +65,13 @@ export type ChatTemplateOptions = {
   /** Keeps the thinking of earlier turns too (`preserve_thinking`). */
   preserveThinking?: boolean
   /**
-   * A last assistant message is continued, as llama.cpp's
-   * `continue_final_message` does: the chat before it, the assistant's turn
-   * opening, then its thinking (an open `<think>` where it has thinking and
-   * no text yet) and text, with nothing closing the turn.
+   * The last message is continued, as llama.cpp's `continue_final_message`
+   * does: the chat before it, then the generation prompt of the template's
+   * handler with the message's thinking and text ("content") or its thinking
+   * left open ("reasoning"). `true` picks "reasoning" for a message with
+   * thinking and no content, else "content".
    */
-  continueFinalMessage?: boolean
+  continueFinalMessage?: boolean | "content" | "reasoning"
   /** More template variables, by their names in the template. */
   [variable: string]: unknown
 }
@@ -344,35 +345,82 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
     }
   }
 
+  /*
+   * A continued last message, as llama.cpp master's handler for the template
+   * writes it: the chat before the message (no generation prompt), then the
+   * handler's own generation prompt with the message's thinking and text
+   * ("content"), or its thinking alone, left open ("reasoning"; what `true`
+   * picks when the message has thinking and no content). Text parts join
+   * with "\n\n" (common_chat_msg::render_content).
+   * - LFM2/LFM2.5 (common/parsers/lfm2.cpp): `<|im_start|>assistant\n<think>`
+   *   + thinking + `</think>` + text, think tags whatever the template.
+   * - Qwen3-Coder (common/parsers/qwen3-coder.cpp): `<|im_start|>assistant\n`,
+   *   then where the template thinks `<think>\n` + thinking + `\n</think>\n\n`
+   *   (Qwen3.5), or `<think>` + thinking + `</think>` where its generation
+   *   prompt with thinking off ends in `<think></think>` (LFM3), then text.
+   * - Others (common/chat-auto-parser-generator.cpp): the template's
+   *   generation prompt cut where it opens a thought, then `<think>` +
+   *   thinking + `</think>`, then text.
+   */
   const applyChatTemplate = (
     messages: Array<ChatMessage>,
     options: ChatTemplateOptions = {}
   ): string => {
     const { continueFinalMessage, ...rest } = options
     const final = messages[messages.length - 1]
-    if (continueFinalMessage && final?.role === "assistant") {
-      // As llama.cpp builds it: the chat before the message, the generation
-      // prompt (what add_generation_prompt adds), cut where it opens a
-      // thought, then the thought and the text.
-      const before = messages.slice(0, -1)
-      const closed = renderChat(before, { ...rest, addGenerationPrompt: false })
-      const opened = renderChat(before, { ...rest, addGenerationPrompt: true })
-      let n = 0
-      while (n < closed.length && n < opened.length && closed[n] === opened[n]) n++
-      let generation = opened.slice(n)
-      const text = typeof final.content === "string"
-        ? final.content
-        : final.content.map((part) => (part.type === "text" ? part.text : "")).join("\n")
-      const thinking = final.reasoning_content ?? ""
-      const inThinking = thinking !== "" && text === ""
+    if (!continueFinalMessage || !final) return renderChat(messages, rest)
+    const before = messages.slice(0, -1)
+    const closed = renderChat(before, { ...rest, addGenerationPrompt: false })
+    const text = typeof final.content === "string"
+      ? final.content
+      : final.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n\n")
+    const hasContent = typeof final.content === "string" ? final.content !== "" : final.content.length > 0
+    const reasoning = final.reasoning_content ?? ""
+    const mode = continueFinalMessage === true ? (reasoning !== "" && !hasContent ? "reasoning" : "content") : continueFinalMessage
+    const content = mode === "content"
+    let generation: string
+    if (handler === "lfm2") {
+      generation = "<|im_start|>assistant\n<think>" + reasoning + (content ? "</think>" + text : "")
+    } else if (handler === "qwen3-coder") {
+      generation = "<|im_start|>assistant\n"
+      if (thinks) {
+        const compact = compactThinking()
+        generation += (compact ? "<think>" : "<think>\n") + reasoning + (content ? (compact ? "</think>" : "\n</think>\n\n") : "")
+      }
+      if (content) generation += text
+    } else {
+      generation = generationPrompt(before, rest)
       if (thinks) {
         const at = generation.indexOf("<think>")
         if (at >= 0) generation = generation.slice(0, at)
-        generation += "<think>" + thinking + (inThinking ? "" : "</think>")
+        generation += "<think>" + reasoning + (content ? "</think>" : "")
       }
-      return closed + generation + (inThinking ? "" : text)
+      if (content) generation += text
     }
-    return renderChat(messages, rest)
+    return closed + generation
+  }
+
+  /** What add_generation_prompt adds after `messages` (common_chat_template_generation_prompt). */
+  const generationPrompt = (messages: Array<ChatMessage>, options: ChatTemplateOptions) => {
+    const closed = renderChat(messages, { ...options, addGenerationPrompt: false })
+    const opened = renderChat(messages, { ...options, addGenerationPrompt: true })
+    let n = 0
+    while (n < closed.length && n < opened.length && closed[n] === opened[n]) n++
+    return opened.slice(n)
+  }
+
+  // Whether the template writes thinking compactly: its generation prompt with thinking off ends in `<think></think>`.
+  let compact: boolean | undefined
+  const compactThinking = () => {
+    if (compact === undefined) {
+      try {
+        compact = generationPrompt([{ role: "user", content: "x" }], { enableThinking: false }).endsWith("<think></think>")
+      } catch {
+        // A template that can't render without thinking keeps the default layout.
+        compact = false
+      }
+    }
+    return compact
   }
 
   /*
