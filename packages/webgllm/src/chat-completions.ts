@@ -27,7 +27,7 @@ import type {
 } from "./openai.js"
 import type { FinishReason as WorkerFinishReason, RunTimings, TokenLogprob, ToolChoice, WorkerRequest } from "./protocol.js"
 import { createThinkingSplitter } from "./reply.js"
-import type { Sampling } from "./sampler.js"
+import type { SamplingSettings } from "./sampler.js"
 import type { ChatContentPart, ChatMessage, ChatTool } from "./tokenizer.js"
 import { createToolCallStreamer } from "./tool-call-stream.js"
 import { createToolCallSplitter, parseToolCalls } from "./tool-calls.js"
@@ -294,25 +294,29 @@ function thinkingFor(effort: unknown, meta: WebGlModelMeta): boolean | undefined
   return true
 }
 
-/** Unset fields from the model card (its thinking sampling when thinking is on). */
-function samplingFor(body: Record<string, unknown>, meta: WebGlModelMeta, thinking: boolean | undefined): Sampling {
-  const base = thinking ? (meta.thinkingSampling ?? meta.sampling) : meta.sampling
-  const top_p = numberField(body, "top_p", { min: 0, max: 1 }) ?? base.top_p
-  const min_p = numberField(body, "min_p", { min: 0, max: 1 }) ?? base.min_p
-  const presence_penalty = numberField(body, "presence_penalty", { min: -2, max: 2 }) ?? base.presence_penalty
-  const frequency_penalty = numberField(body, "frequency_penalty", { min: -2, max: 2 })
-  // llama.cpp's name: how many of the last tokens the penalties look at (64 by default, -1 for all).
-  const repeat_last_n = numberField(body, "repeat_last_n", { min: -1, integer: true })
-  return {
-    temperature: numberField(body, "temperature", { min: 0, max: 2 }) ?? base.temperature,
-    top_k: numberField(body, "top_k", { min: 0, integer: true }) ?? base.top_k,
-    repetition_penalty: numberField(body, "repetition_penalty", { positive: true }) ?? base.repetition_penalty,
-    ...(top_p !== undefined && { top_p }),
-    ...(min_p !== undefined && { min_p }),
-    ...(presence_penalty !== undefined && { presence_penalty }),
-    ...(frequency_penalty !== undefined && frequency_penalty !== 0 && { frequency_penalty }),
-    ...(repeat_last_n !== undefined && { repeat_last_n })
+/**
+ * The sampling the request sets, over the model's table (its thinking
+ * table when thinking is on): what neither sets, the worker takes from the
+ * model's own config and llama.cpp's defaults (see model-sampling.ts).
+ */
+function samplingFor(body: Record<string, unknown>, meta: WebGlModelMeta, thinking: boolean | undefined): SamplingSettings {
+  const table = (thinking ? (meta.thinkingSampling ?? meta.sampling) : meta.sampling) ?? {}
+  const requested: SamplingSettings = {
+    temperature: numberField(body, "temperature", { min: 0, max: 2 }),
+    top_k: numberField(body, "top_k", { min: 0, integer: true }),
+    top_p: numberField(body, "top_p", { min: 0, max: 1 }),
+    min_p: numberField(body, "min_p", { min: 0, max: 1 }),
+    repetition_penalty: numberField(body, "repetition_penalty", { positive: true }),
+    presence_penalty: numberField(body, "presence_penalty", { min: -2, max: 2 }),
+    frequency_penalty: numberField(body, "frequency_penalty", { min: -2, max: 2 }),
+    // llama.cpp's name: how many of the last tokens the penalties look at (-1 for all).
+    repeat_last_n: numberField(body, "repeat_last_n", { min: -1, integer: true })
   }
+  const sampling: SamplingSettings = { ...table }
+  for (const [field, value] of Object.entries(requested) as Array<[keyof SamplingSettings, number | undefined]>) {
+    if (value !== undefined) sampling[field] = value
+  }
+  return sampling
 }
 
 function outputSchemaFor(format: unknown): object | undefined {

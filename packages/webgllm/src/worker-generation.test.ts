@@ -12,6 +12,7 @@ import type { WorkerRequest, WorkerResponse } from "./protocol.js"
 import type { Constraint } from "./constraint/index.js"
 import { PrefixStore } from "./prefix-store.js"
 import { splitThinking } from "./reply.js"
+import { resolveSampling } from "./model-sampling.js"
 
 const require = createRequire(join(process.cwd(), "package.json"))
 const { build } = await import(pathToFileURL(require.resolve("esbuild")).href) as typeof import("esbuild")
@@ -41,6 +42,7 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
   import { seededUniforms } from './seeded-random.js';
   import { CodedError } from './worker-errors.js';
   import { createSampler, draw, drawAt, logprobsOf, verify, verifyAt } from './sampler.js';
+  import { resolveSampling } from './model-sampling.js';
   import { DraftPolicy, draftTimes, lookupDraft } from './draft.js';
   import { closesWithText, createThinkingSplitter, createThinkingTracker, THINK_OPEN } from './reply.js';
   const MAX_CHUNKS = 64, TUNING = { draftMatch: 2, draftStart: 4, guessDrafts: 0 };
@@ -517,6 +519,18 @@ test("the penalties apply inside a constrained answer too, as llama.cpp's do", a
   assert.equal(text(s.messages), "<think> hm</think>{\"city\":\"Oslo\"}")
   // Thinking and the answer alike: the request's penalties (the grammar keeps the JSON valid).
   assert.deepEqual(new Set(s.penalties.map(String)), new Set(["1.1,1.5"]))
+})
+
+test("the request's sampling goes over the model's own, which goes over llama.cpp's defaults", async () => {
+  const s = scripted([id("Oslo")])
+  // As the load leaves it: the model's own config (a GGUF's general.sampling.* keys) over llama.cpp's defaults.
+  Object.assign(s.model, { sampling: resolveSampling({ repetition_penalty: 1.3, presence_penalty: 0.5 }) })
+  await s.generate(request({ sampling: { temperature: 0, top_k: 1, presence_penalty: 1.5 } }))
+  assert.deepEqual(new Set(s.penalties.map(String)), new Set(["1.3,1.5"]))
+  // Neither sets them: llama.cpp's repetition penalty (1, off) and presence penalty (0).
+  const d = scripted([id("Oslo")])
+  await d.generate(request({ sampling: { temperature: 0, top_k: 1 } }))
+  assert.deepEqual(new Set(d.penalties.map(String)), new Set(["1,0"]))
 })
 
 test("with thinking switched off, the reply may still write the thinking markers, as llama.cpp's may", async () => {

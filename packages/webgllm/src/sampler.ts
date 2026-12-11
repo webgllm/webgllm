@@ -2,24 +2,46 @@
 
 import { DEFAULT_REPEAT_LAST_N, PenaltyWindow } from "./penalty-window.js"
 
-/** Sampling settings, from the model card unless the caller overrides them. */
+/** The sampling a reply is drawn with, every field resolved (see resolveSampling in model-sampling.ts). */
 export type Sampling = {
   temperature: number
   top_k: number
   repetition_penalty: number
-  /** Nucleus sampling: the likeliest tokens up to this probability. */
-  top_p?: number
+  /** Nucleus sampling: the likeliest tokens up to this probability; 1 disables it. */
+  top_p: number
   /** Minimum probability relative to the most likely token; zero disables it. */
-  min_p?: number
+  min_p: number
   /** Subtracted once from each token in the window (see repeat_last_n). */
-  presence_penalty?: number
+  presence_penalty: number
   /** Subtracted from each token in the window once for each time it's there, as llama.cpp's penalty_freq. */
-  frequency_penalty?: number
+  frequency_penalty: number
   /**
    * How many of the last tokens the penalties look at, prompt included
-   * (llama.cpp's repeat_last_n): 64 by default, 0 for none, -1 for all.
+   * (llama.cpp's repeat_last_n): 0 for none, -1 for all.
    */
-  repeat_last_n?: number
+  repeat_last_n: number
+}
+
+/**
+ * Some of a Sampling's fields: what a request sets, or a model's table
+ * (model-meta.ts), or a model's own config (model-sampling.ts). What none
+ * of them set is llama.cpp's default (LLAMA_SAMPLING).
+ */
+export type SamplingSettings = Partial<Sampling>
+
+/**
+ * llama.cpp's built-in defaults: common_params_sampling in common/common.h
+ * (llama.cpp master 62e9a6c), for the samplers webgllm has.
+ */
+export const LLAMA_SAMPLING: Readonly<Sampling> = {
+  temperature: 0.8,
+  top_k: 40,
+  top_p: 0.95,
+  min_p: 0.05,
+  repetition_penalty: 1,
+  presence_penalty: 0,
+  frequency_penalty: 0,
+  repeat_last_n: DEFAULT_REPEAT_LAST_N
 }
 
 /**
@@ -32,11 +54,11 @@ export function createSampler({
   temperature,
   top_k,
   repetition_penalty,
-  top_p = 1,
-  min_p = 0,
-  presence_penalty = 0,
-  frequency_penalty = 0,
-  repeat_last_n = DEFAULT_REPEAT_LAST_N
+  top_p,
+  min_p,
+  presence_penalty,
+  frequency_penalty,
+  repeat_last_n
 }: Sampling) {
   const window = new PenaltyWindow(repeat_last_n)
   return {

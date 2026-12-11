@@ -32,9 +32,10 @@
  *   when the template reads a message's `thinking`, else Qwen3.5's); any
  *   other template takes LFM2's Pythonic calls. Tools are offered when the
  *   template reads `tools`.
- * - Sampling: what Transformers' generate() does with the repository's
- *   generation_config.json: sampling with its fields (and Transformers'
- *   defaults for the rest) when it sets do_sample, else greedy decoding.
+ * - Sampling: no table (a model outside the catalog has none). A GGUF's
+ *   own sampling is its `general.sampling.*` keys; an ONNX model's, the
+ *   repository's generation_config.json (else the tokenizer's repository's),
+ *   listed among its files and read when it loads (see model-sampling.ts).
  * - Size: the name's parameter count ("1.2B", "350M"), else the Hub's.
  *
  * A model can also be given by URL: its `.gguf` file, or its ONNX graph
@@ -50,7 +51,6 @@ import { planVision } from "./load-vision.js"
 import { planVisionGguf } from "./load-vision-gguf.js"
 import { fileUrl, inputsOf, knownModelMeta, rememberModel } from "./model-meta.js"
 import type { ModelFile, ModelReasoning, VisionFiles, WebGlModelMeta } from "./model-meta.js"
-import type { Sampling } from "./sampler.js"
 import { readManifest, saveManifest } from "./storage.js"
 import type { ToolFormat } from "./tool-calls.js"
 import type { ByteSource } from "./weights.js"
@@ -465,24 +465,6 @@ export function toolFormatFrom(template: string): ToolFormat {
   return /\bmessage\.thinking\b|message\[["']thinking["']\]/.test(template) ? "lfm3" : "qwen3.5"
 }
 
-/** Sampling as Transformers' generate() reads generation_config.json. */
-export function samplingFrom(config: Record<string, unknown> | undefined): Sampling {
-  const num = (key: string) => (typeof config?.[key] === "number" ? (config[key] as number) : undefined)
-  const repetition_penalty = num("repetition_penalty") ?? 1
-  if (config?.do_sample !== true) return { temperature: 0, top_k: 1, repetition_penalty }
-  const top_p = num("top_p")
-  const min_p = num("min_p")
-  const presence_penalty = num("presence_penalty")
-  return {
-    temperature: num("temperature") ?? 1,
-    top_k: num("top_k") ?? 50,
-    repetition_penalty,
-    ...(top_p !== undefined && { top_p }),
-    ...(min_p !== undefined && { min_p }),
-    ...(presence_penalty !== undefined && { presence_penalty })
-  }
-}
-
 /** "1.2b" or "350m": the name's parameter count, else the Hub's; "" if neither says. */
 export function sizeFrom(name: string, parameters: number | undefined): string {
   const named = /(?:^|[-_])(\d+(?:\.\d+)?)([bm])(?=$|[-_])/i.exec(name.split("/").pop() ?? "")
@@ -561,11 +543,13 @@ export async function hubModelMeta(repo: string): Promise<WebGlModelMeta> {
     config: at("tokenizer_config.json"),
     ...(source.files.has(`${source.prefix}chat_template.jinja`) && { chatTemplate: at("chat_template.jinja") })
   }
+  // An ONNX model's own sampling (a GGUF's is in its metadata).
   const generation = files.has("generation_config.json")
     ? { repo, path: "generation_config.json" }
     : source.files.has(`${source.prefix}generation_config.json`)
       ? at("generation_config.json")
       : undefined
+  if (weights.kind === "onnx" && generation) weights = { ...weights, generation }
   const base = info.cardData?.base_model
   return metaFrom({
     visionChecked,
@@ -573,7 +557,6 @@ export async function hubModelMeta(repo: string): Promise<WebGlModelMeta> {
     name: repo,
     weights,
     listed,
-    generation,
     labels: [repo, ...(Array.isArray(base) ? base : base ? [base] : []), ...(info.tags ?? [])],
     parameters: info.gguf?.total ?? info.safetensors?.total
   })
@@ -609,12 +592,14 @@ export async function urlModelMeta(url: string): Promise<WebGlModelMeta> {
     if (!dataFiles.length) throw notSupported(`${url} keeps its weights in the graph itself; webgllm reads them from its data file.`)
     const look = await lookForVision(() => visionFilesFor(here, file, config, async (path) => (await fileResponse(here(path), "HEAD")) !== undefined))
     visionChecked = look.checked
+    const generation = (await fileResponse(here("generation_config.json"), "HEAD")) !== undefined
     weights = {
       kind: "onnx",
       graph: here(file),
       data: here(dataFiles[0]!),
       ...(dataFiles.length > 1 && { moreData: dataFiles.slice(1).map(here) }),
       config: here("config.json"),
+      ...(generation && { generation: here("generation_config.json") }),
       ...(look.vision && { vision: look.vision })
     }
   }
@@ -625,13 +610,12 @@ export async function urlModelMeta(url: string): Promise<WebGlModelMeta> {
     name: url,
     weights,
     listed: { tokenizer: here("tokenizer.json"), config: here("tokenizer_config.json"), chatTemplate: here("chat_template.jinja") },
-    generation: here("generation_config.json"),
     labels: [url],
     parameters: undefined
   })
 }
 
-/** A model's meta from its weights and tokenizer files: its template, thinking, tools and sampling. */
+/** A model's meta from its weights and tokenizer files: its template, thinking and tools. */
 async function metaFrom(model: {
   /** Whether the look for a vision encoder got an answer (see lookForVision). */
   visionChecked: boolean
@@ -640,14 +624,10 @@ async function metaFrom(model: {
   name: string
   weights: WebGlModelMeta["files"]
   listed: WebGlModelMeta["tokenizer"]
-  generation: ModelFile | undefined
   labels: Array<string>
   parameters: number | undefined
 }): Promise<WebGlModelMeta> {
-  const [{ template, tokenizer }, generationConfig] = await Promise.all([
-    templateOf(model.listed),
-    model.generation ? fileJson(model.generation) : Promise.resolve(undefined)
-  ])
+  const { template, tokenizer } = await templateOf(model.listed)
   if (template === undefined) throw notSupported(`${model.name} has no chat template (chat_template.jinja or tokenizer_config.json's).`)
   const reasoning = reasoningFrom(template, model.labels)
   const tools = /\btools\b/.test(template)
@@ -660,7 +640,6 @@ async function metaFrom(model: {
     supports: { input: inputsOf(model.weights), output: ["text"], capabilities },
     size: sizeFrom(model.name, model.parameters),
     ...(reasoning && { reasoning }),
-    sampling: samplingFrom(generationConfig),
     toolFormat: toolFormatFrom(template),
     ...(model.weights.kind === "onnx" ? { visionChecked: model.visionChecked } : { projectorChecked: model.projectorChecked })
   }

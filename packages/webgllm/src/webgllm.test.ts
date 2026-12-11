@@ -493,8 +493,8 @@ test("any Hugging Face model: resolved from the Hub, its meta sent to the worker
   const load = workers.of(name)!.sent.find((m) => m.type === "load")
   assert.ok(load?.type === "load" && load.meta?.name === name)
   assert.deepEqual(load.meta.files, { kind: "gguf", model: { repo: name, path: "LFM2-350M-Q4_0.gguf" } })
-  // Greedy, as its generation_config.json says nothing about sampling.
-  assert.equal(workers.of(name)!.generations()[0]!.sampling.temperature, 0)
+  // No table: the worker takes its GGUF's own sampling, over llama.cpp's defaults.
+  assert.deepEqual(workers.of(name)!.generations()[0]!.sampling, {})
   const listed = (await client.models.list()).find((m) => m.id === name)
   assert.equal(listed?.loaded, true)
   assert.equal(listed?.format, "gguf")

@@ -24,7 +24,8 @@ import type { ModelFile } from "./model-meta.js"
 import { WEBGLLM } from "./protocol.js"
 import type { FinishReason, RunTimings, TokenLogprob, WorkerRequest, WorkerResponse } from "./protocol.js"
 import { DraftPolicy, draftTimes, lookupDraft, type DraftTimes } from "./draft.js"
-import { createSampler, draw, drawAt, logprobsOf, verify, verifyAt } from "./sampler.js"
+import { createSampler, draw, drawAt, logprobsOf, verify, verifyAt, type Sampling } from "./sampler.js"
+import { resolveSampling, samplingFromGenerationConfig, samplingFromGgufKeys } from "./model-sampling.js"
 import { download, incumbentGpuTuning, previousGpuTuning, readGpuNotes, saveManifest, sharedGpuTuning, storedFile, writeGpuNote } from "./storage.js"
 import { loadTokenizer } from "./tokenizer.js"
 import type { Tokenizer } from "./tokenizer.js"
@@ -206,6 +207,8 @@ type Loaded = {
   contextLength: number | undefined
   engine: Engine
   tokenizer: Tokenizer
+  /** The model's own sampling over llama.cpp's defaults: what a request and the model's table don't set. */
+  sampling: Sampling
   /**
    * What the engine's cache holds, in order: token ids, and for an image's
    * rows its key (see prompt-images.ts), so another image doesn't match.
@@ -436,6 +439,8 @@ async function fetchFiles(model: string, signal: AbortSignal, share = 0.9) {
   const failures = settled.filter((r): r is PromiseRejectedResult => r.status === "rejected").map((r) => r.reason as unknown)
   if (failures.length) throw downloadError(signal.aborted ? failures[0] : own.signal.reason ?? failures[0], signal)
   const files = settled.map((r) => (r as PromiseFulfilledResult<File>).value)
+  // An ONNX model's own sampling, where it has a generation_config.json: none when it can't be had.
+  const generationFile = meta.files.kind === "onnx" && meta.files.generation ? await modelFile(meta.files.generation, signal).catch(() => undefined) : undefined
   // Every file is stored: a model outside the catalog keeps its meta beside them.
   await saveManifest(meta)
   const [tokenizerFile, tokenizerConfigFile, ...rest] = files
@@ -447,6 +452,7 @@ async function fetchFiles(model: string, signal: AbortSignal, share = 0.9) {
     tokenizerFile,
     tokenizerConfigFile,
     templateFile,
+    generationFile,
     weightFiles: rest
   }
 }
@@ -511,6 +517,7 @@ async function load(
       tokenizerFile,
       tokenizerConfigFile,
       templateFile,
+      generationFile,
       weightFiles
     } = await fetchFiles(model, signal)
     lap("files")
@@ -532,6 +539,10 @@ async function load(
     const weightSources = stored.sources
     // (The header is read once: the load below takes it too.)
     let ggufHeader = meta.files.kind === "gguf" ? await readGgufHeader(weightSources[0]) : undefined
+    // The model's own sampling over llama.cpp's defaults (see model-sampling.ts).
+    const sampling = resolveSampling(
+      ggufHeader ? samplingFromGgufKeys(ggufHeader.metadata) : samplingFromGenerationConfig(await generationConfigOf(generationFile))
+    )
     if (signal.aborted) throw new Superseded()
     await claimMemory(model, loadEstimate(weightBytes, ggufHeader), signal)
     if (signal.aborted) throw new Superseded()
@@ -762,6 +773,7 @@ async function load(
       contextLength,
       engine,
       tokenizer,
+      sampling,
       cached: [],
       images: new ImageCache(),
       prefixes: new PrefixStore<SavedPrefix>((saved) => engine.freePrefix(saved)),
@@ -961,6 +973,17 @@ const errorMessage = (error: unknown) =>
     : error instanceof Error
       ? error.message
       : String(error)
+
+/** A generation_config.json's fields; undefined when there's none or it isn't a JSON object. */
+async function generationConfigOf(file: File | undefined): Promise<Record<string, unknown> | undefined> {
+  if (!file) return undefined
+  try {
+    const config: unknown = JSON.parse(await file.text())
+    return config && typeof config === "object" && !Array.isArray(config) ? (config as Record<string, unknown>) : undefined
+  } catch {
+    return undefined
+  }
+}
 
 /** One of a model's files: stored, or downloaded now. */
 async function modelFile(file: ModelFile, signal?: AbortSignal): Promise<File> {
@@ -1433,7 +1456,7 @@ async function generate(request: GenerateRequest) {
     return post({ type: "done", id, stats, finishReason: maxTokens <= 0 && !stopped.has(id) ? "length" : "stop" })
   }
 
-  const { sampling } = request
+  const sampling = resolveSampling(model.sampling, request.sampling)
   // With top-k sampling (LFM3's card: 50), the GPU applies the repetition
   // penalty and picks the candidates, and only those are read back. Ids
   // past the tokenizer's vocabulary are padding rows, never drawn.
@@ -2049,7 +2072,7 @@ async function forwardTokens(request: Extract<WorkerRequest, { type: "forward" }
   const processor = logitProcessors?.get(request.model)
   if (processor) logits = processor.processLogits(logits)
   // The penalties look at the last tokens the cache holds, as a reply's look at its prompt's.
-  const sampler = createSampler(request.sampling)
+  const sampler = createSampler(resolveSampling(model.sampling, request.sampling))
   sampler.see(model.cached)
   const token = draw(sampler.distribution(logits))
   processor?.processSampledToken(token)

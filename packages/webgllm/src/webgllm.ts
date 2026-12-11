@@ -332,7 +332,7 @@ export class WebGLLM {
       // In a worker of the caller's (one model): its turn, as a completion's, from its load on.
       const end = await this.pool.turn()
       try {
-        return await this.pool.forward(model, inputIds, modelMeta(model).sampling, { contextLength: this.options.contextLength, since })
+        return await this.pool.forward(model, inputIds, modelMeta(model).sampling ?? {}, { contextLength: this.options.contextLength, since })
       } finally {
         end()
       }

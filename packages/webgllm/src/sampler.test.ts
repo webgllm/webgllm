@@ -1,6 +1,10 @@
 import assert from "node:assert/strict"
 import { describe, test } from "node:test"
-import { createSampler, draw, verify, logprobsOf } from "./sampler.js"
+import { createSampler as createFullSampler, draw, verify, logprobsOf, type Sampling } from "./sampler.js"
+
+/** A sampler with only the given samplers on: no top-p, min-p or penalties unless set. */
+const createSampler = (s: Pick<Sampling, "temperature" | "top_k" | "repetition_penalty"> & Partial<Sampling>) =>
+  createFullSampler({ top_p: 1, min_p: 0, presence_penalty: 0, frequency_penalty: 0, repeat_last_n: 64, ...s })
 
 /** A seeded uniform random number generator in [0, 1). */
 function rng(seed: number) {

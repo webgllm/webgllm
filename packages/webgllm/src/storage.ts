@@ -97,18 +97,21 @@ function isMeta(value: unknown, model?: string): value is WebGlModelMeta {
   return (
     !!m && typeof m === "object" && typeof m.name === "string" && (model === undefined || m.name === model) &&
     (m.files?.kind === "gguf" ? file(m.files.model) : m.files?.kind === "onnx" && file(m.files.graph) && file(m.files.data) && file(m.files.config)) &&
-    file(m.tokenizer?.tokenizer) && file(m.tokenizer?.config) && !!m.supports && !!m.sampling
+    file(m.tokenizer?.tokenizer) && file(m.tokenizer?.config) && !!m.supports
   )
 }
 
 /**
- * Whether a stored manifest is from before 0.2.0, whose reasoning levels held
- * the chat template's values ("false", "true"): it's deleted, and the model
- * resolves again (its downloaded files stay, and are reused).
+ * Whether a stored manifest is from an older version: it's deleted, and the
+ * model resolves again (its downloaded files stay, and are reused). One
+ * from before 0.2.0 has reasoning levels that held the chat template's
+ * values ("false", "true"); one with `sampling` held the sampling read from
+ * generation_config.json, which a model outside the catalog no longer has
+ * (its own config is read when it loads: see model-sampling.ts).
  */
 const isStale = (meta: WebGlModelMeta) => {
   const levels = meta.reasoning?.levels as Record<string, string> | undefined
-  return !!levels && (levels.off === "false" || levels.high === "true")
+  return (!!levels && (levels.off === "false" || levels.high === "true")) || meta.sampling !== undefined
 }
 
 /** `model`'s stored manifest, or undefined (none, unreadable, or no storage here). */

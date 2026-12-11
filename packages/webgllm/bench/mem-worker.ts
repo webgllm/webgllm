@@ -18,6 +18,7 @@ import { loadGguf } from "../src/load-gguf.js"
 import { loadOnnx } from "../src/load-onnx.js"
 import { fileUrl, modelMeta, onnxDataSources, type WebGlTextModel } from "../src/model-meta.js"
 import { resolveModel } from "../src/resolve-model.js"
+import { resolveSampling } from "../src/model-sampling.js"
 import { anchorFor, readPrompt, systemPrefixFor } from "../src/prompt.js"
 import { download } from "../src/storage.js"
 import { checkPrefixCache } from "./prefix-cache-check.js"
@@ -370,7 +371,7 @@ async function chat(params: Params, got: Awaited<ReturnType<typeof files>>) {
   const turns = params.target > 0 ? 1000 : params.turns
   for (let n = 1; n <= turns; n++) {
     phase = `turn ${n}`
-    const t = await turn(engine, tokenizer, messages, cached, params, meta.sampling.top_k || 20, meta.sampling.repetition_penalty ?? 1)
+    const t = await turn(engine, tokenizer, messages, cached, params, resolveSampling(meta.sampling).top_k, resolveSampling(meta.sampling).repetition_penalty)
     log(`TURN ${n}: ${describe(t)}; cache ${engine.position}`)
     status({ turn: n, position: engine.position, promptTps: (t.read / t.promptMs) * 1000, writeTps: ((t.reply - 1) / t.writeMs) * 1000, read: t.read })
     await checkpoint(engine, params, `turn ${n}, cache ${engine.position} tokens`)
@@ -407,8 +408,8 @@ async function ab(params: Params, got: Awaited<ReturnType<typeof files>>) {
       phase = `${v} chat`
       // A short turn first (the GPU's clocks up, programs compiled), then the timed one.
       const cached: Array<number> = []
-      await turn(engine, tokenizer, [{ role: "user", content: "Hi" }], cached, { ...params, reply: 8 }, meta.sampling.top_k || 20, 1)
-      const t = await turn(engine, tokenizer, [{ role: "user", content: `Round ${round + 1}.\n\n${content}` }], cached, params, meta.sampling.top_k || 20, meta.sampling.repetition_penalty ?? 1)
+      await turn(engine, tokenizer, [{ role: "user", content: "Hi" }], cached, { ...params, reply: 8 }, resolveSampling(meta.sampling).top_k, 1)
+      const t = await turn(engine, tokenizer, [{ role: "user", content: `Round ${round + 1}.\n\n${content}` }], cached, params, resolveSampling(meta.sampling).top_k, resolveSampling(meta.sampling).repetition_penalty)
       await engine.gpu.finish()
       const r = { ...t, textures: loaded, peak }
       results.set(v, [...(results.get(v) ?? []), r])

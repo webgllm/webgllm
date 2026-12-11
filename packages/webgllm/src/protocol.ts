@@ -7,7 +7,7 @@
  */
 export const WEBGLLM = "webgllm"
 import type { WebGlModelMeta } from "./model-meta.js"
-import type { Sampling } from "./sampler.js"
+import type { SamplingSettings } from "./sampler.js"
 import type { ChatMessage, ChatTool } from "./tokenizer.js"
 
 export type GenerationPhase = "processing" | "generating"
@@ -165,7 +165,8 @@ export type WorkerRequest =
       thinkingBudgetTokens?: number
       /** JSON Schema enforced during answer token selection. */
       outputSchema?: object
-      sampling: Sampling
+      /** What the request and the model's table set: the worker resolves the rest (see model-sampling.ts). */
+      sampling: SamplingSettings
       /** Most tokens to generate; EOS or remaining model context when left out. */
       maxTokens?: number
       /**
@@ -191,7 +192,7 @@ export type WorkerRequest =
    * after what it holds, and sample the next token ("forwarded"). In the
    * queue with the generations; the model loads first if it isn't loaded.
    */
-  | { type: "forward"; id: string; model: string; contextLength?: number; inputIds: Array<number>; sampling: Sampling }
+  | { type: "forward"; id: string; model: string; contextLength?: number; inputIds: Array<number>; sampling: SamplingSettings }
   /** WebLLM's resetChat: forget the model's cache ("reset-done"). */
   | { type: "reset"; id: string; model: string }
   /** Stops generation `id`, or download `id`. */

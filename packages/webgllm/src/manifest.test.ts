@@ -20,7 +20,6 @@ const ggufModel = (name: string): WebGlModelMeta => ({
   },
   supports: { input: ["text"], output: ["text"], capabilities: ["tools"] },
   size: "350m",
-  sampling: { temperature: 0, top_k: 1, repetition_penalty: 1 },
   toolFormat: "lfm2",
   // (As the resolver stores one: it looked for a vision projector.)
   projectorChecked: true
@@ -98,12 +97,16 @@ test("models.downloaded for a model with no stored meta reads storage only", asy
   assert.equal(asked, 0)
 })
 
-test("a manifest stored before 0.2.0 is deleted, and the model resolves again", async (t) => {
+test("a manifest stored before 0.2.0 or with a sampling table is deleted, and the model resolves again", async (t) => {
   useFolder(t)
   // 0.1.9 stored the chat template's enable_thinking values.
   const old = { ...ggufModel("someone/Thinks-GGUF"), reasoning: { levels: { off: "false", high: "true" }, budget: true } }
   await saveManifest(old as unknown as WebGlModelMeta)
   assert.equal((await storedManifests()).some((m) => m.name === old.name), false, "not listed, and deleted")
+  // Before llama.cpp's sampling rules, a manifest held the sampling read from generation_config.json.
+  const sampled = { ...ggufModel("someone/Sampled-GGUF"), sampling: { temperature: 0, top_k: 1, repetition_penalty: 1 } }
+  await saveManifest(sampled)
+  assert.equal((await storedManifests()).some((m) => m.name === sampled.name), false, "not listed, and deleted")
   await saveManifest(old as unknown as WebGlModelMeta)
   forgetResolvedModels()
   const asked: Array<string> = []

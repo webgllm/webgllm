@@ -9,7 +9,7 @@ import { MIN_TEXTURE_SIZE } from "./limits.js"
 import { isCatalogModel, knownModelMeta } from "./model-meta.js"
 import { WEBGLLM } from "./protocol.js"
 import type { FinishReason, RunTimings, TokenLogprob, WorkerRequest, WorkerResponse } from "./protocol.js"
-import type { Sampling } from "./sampler.js"
+import type { SamplingSettings } from "./sampler.js"
 
 /** What a worker sends that the pool acts on. */
 export type WorkerEvents = {
@@ -267,7 +267,7 @@ export class ModelWorker {
   }
 
   /** WebLLM's forwardTokensAndSample: reads `inputIds` after what the cache holds; the next token sampled. */
-  forward(id: string, inputIds: Array<number>, sampling: Sampling): Promise<number> {
+  forward(id: string, inputIds: Array<number>, sampling: SamplingSettings): Promise<number> {
     if (this.gone) return Promise.reject(this.gone)
     const answer = this.call(id)
     this.post({

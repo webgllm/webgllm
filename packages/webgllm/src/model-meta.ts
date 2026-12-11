@@ -9,10 +9,11 @@
  * the Transformers.js package runs, Qwen3.5 2B (unsloth's Q4_0 GGUF and onnx-community's
  * q4f16 ONNX), and Liquid AI's vision-language models (LFM3-VL 2B and
  * LFM2.5-VL 3B, 1.6B and 450M, each in its GGUF and its ONNX build), each
- * with its files (at their latest version) and the sampling from its card.
+ * with its files (at their latest version), and the sampling its card
+ * recommends where its own config doesn't give it (see model-sampling.ts).
  */
 
-import type { Sampling } from "./sampler.js"
+import type { SamplingSettings } from "./sampler.js"
 import type { ToolFormat } from "./tool-calls.js"
 
 /** A file of a model: its repository and path, at its latest version (main). */
@@ -88,6 +89,12 @@ export type WebGlModelMeta = {
         moreData?: ReadonlyArray<ModelFile>
         config: ModelFile
         /**
+         * generation_config.json, the model's own sampling (see
+         * model-sampling.ts), where the repository has one: read when the
+         * model loads, and left out when it can't be had.
+         */
+        generation?: ModelFile
+        /**
          * The vision encoder (the graph beside the decoder, such as
          * `onnx/vision_encoder_q4.onnx`, and its data), for models that
          * read images: loaded only for a request with images (see
@@ -111,9 +118,16 @@ export type WebGlModelMeta = {
   size: string
   /** Thinking levels, each with its `reasoning_effort` value, and whether a budget applies. */
   reasoning?: ModelReasoning
-  sampling: Sampling
-  /** Recommended text sampling when the chat template enables thinking. */
-  thinkingSampling?: Sampling
+  /**
+   * The model card's sampling, for a catalog model whose card recommends
+   * values its own config (a GGUF's `general.sampling.*` keys, an ONNX
+   * model's generation_config.json) and llama.cpp's defaults don't give:
+   * only the fields the card names. Above the model's own config, below
+   * the request (see model-sampling.ts).
+   */
+  sampling?: SamplingSettings
+  /** The same, the card's values for when the chat template thinks (in place of `sampling`). */
+  thinkingSampling?: SamplingSettings
   /** How the model writes tool calls: LFM3's when left out. */
   toolFormat?: ToolFormat
   /**
@@ -154,24 +168,33 @@ const TOOLS = {
 /** LFM2.5 Thinking always thinks: its template takes no switch. */
 const ALWAYS_THINKS = { levels: { high: "high" }, budget: true } as const
 
-/** LFM2.5's card: temperature 0.1, top-k 50, repetition penalty 1.05. */
+/**
+ * LFM2.5's card: temperature 0.1, top-k 50, repetition penalty 1.05. Its
+ * GGUFs have no sampling keys and its ONNX builds' generation_config.json
+ * no sampling fields.
+ */
 const LFM2_5_SAMPLING = {
   temperature: 0.1,
   top_k: 50,
   repetition_penalty: 1.05
-} as const satisfies Sampling
+} as const satisfies SamplingSettings
+/** LFM2.5 Thinking's card: temperature 0.05, top-k 50, repetition penalty 1.05. */
 const LFM2_5_THINKING_SAMPLING = {
   temperature: 0.05,
   top_k: 50,
   repetition_penalty: 1.05
-} as const satisfies Sampling
+} as const satisfies SamplingSettings
 
-/** LFM3's card, "General": temperature 0.1, top-k 50, repetition penalty 1.1. */
+/**
+ * LFM3's card, "General": temperature 0.1, top-k 50, repetition penalty
+ * 1.1. The GGUF's sampling keys say the same (so it has no table); the
+ * onnx-community build's generation_config.json has no sampling fields.
+ */
 const LFM3_SAMPLING = {
   temperature: 0.1,
   top_k: 50,
   repetition_penalty: 1.1
-} as const satisfies Sampling
+} as const satisfies SamplingSettings
 
 const LFM3_REPO = {
   repo: "LiquidAI/LFM3-1.7B"
@@ -201,7 +224,6 @@ const LFM3_1_7B_GGUF = {
   supports: TOOLS_AND_THINKING,
   size: "1.7b",
   reasoning: THINKING_SWITCH,
-  sampling: LFM3_SAMPLING,
   toolFormat: "lfm3"
 } as const satisfies WebGlModelMeta
 
@@ -225,7 +247,8 @@ const LFM3_1_7B_ONNX = {
       ...LFM3_ONNX_REPO,
       path: "onnx/model_q4f16.onnx_data"
     },
-    config: { ...LFM3_ONNX_REPO, path: "config.json" }
+    config: { ...LFM3_ONNX_REPO, path: "config.json" },
+    generation: { ...LFM3_ONNX_REPO, path: "generation_config.json" }
   },
   tokenizer: {
     tokenizer: { ...LFM3_ONNX_REPO, path: "tokenizer.json" },
@@ -261,7 +284,8 @@ function lfm2Onnx<const Name extends string, const Thinking extends boolean>(o: 
       kind: "onnx",
       graph: { ...repo, path: "onnx/model_q4f16.onnx" },
       data: { ...repo, path: "onnx/model_q4f16.onnx_data" },
-      config: { ...repo, path: "config.json" }
+      config: { ...repo, path: "config.json" },
+      generation: { ...repo, path: "generation_config.json" }
     },
     tokenizer: {
       tokenizer: { ...repo, path: "tokenizer.json" },
@@ -324,7 +348,12 @@ const LFM2_5_1_2B_THINKING_GGUF = lfm2Gguf({
   tokenizerRepo: "LiquidAI/LFM2.5-1.2B-Thinking"
 })
 
-/** Qwen3.5-2B model card: non-thinking text recommendations (all our inputs are text). */
+/**
+ * Qwen3.5-2B model card: non-thinking text recommendations (its VL
+ * values aren't used). The GGUF has no sampling keys; the ONNX build's
+ * generation_config.json (temperature 0.6, top-k 20, top-p 0.95) isn't
+ * what the card recommends.
+ */
 const QWEN_3_5_SAMPLING = {
   temperature: 1,
   top_k: 20,
@@ -332,13 +361,13 @@ const QWEN_3_5_SAMPLING = {
   min_p: 0,
   presence_penalty: 2,
   repetition_penalty: 1
-} as const satisfies Sampling
+} as const satisfies SamplingSettings
 /** The same card's thinking text recommendations. */
 const QWEN_3_5_THINKING_SAMPLING = {
   ...QWEN_3_5_SAMPLING,
   top_p: 0.95,
   presence_penalty: 1.5
-} as const satisfies Sampling
+} as const satisfies SamplingSettings
 
 const QWEN_3_5_2B_REPO = { repo: "Qwen/Qwen3.5-2B" }
 
@@ -391,6 +420,7 @@ const QWEN_3_5_2B_ONNX_FILES = {
     path: "onnx/decoder_model_merged_q4f16.onnx_data"
   },
   config: { ...QWEN_3_5_2B_ONNX_REPO, path: "config.json" },
+  generation: { ...QWEN_3_5_2B_ONNX_REPO, path: "generation_config.json" },
   vision: {
     graph: { ...QWEN_3_5_2B_ONNX_REPO, path: "onnx/vision_encoder_q4f16.onnx" },
     data: { ...QWEN_3_5_2B_ONNX_REPO, path: "onnx/vision_encoder_q4f16.onnx_data" },
@@ -422,8 +452,8 @@ const LFM2_5_350M = lfm2Onnx({
   thinking: false
 })
 
-/** LFM2 1.2B Tool's card: greedy decoding (temperature 0). */
-const GREEDY = { temperature: 0, top_k: 1, repetition_penalty: 1 } as const satisfies Sampling
+/** LFM2 1.2B Tool's card: greedy decoding (temperature 0). Its GGUF and ONNX build set no sampling. */
+const GREEDY = { temperature: 0 } as const satisfies SamplingSettings
 
 const LFM2_1_2B_TOOL_REPO = { repo: "LiquidAI/LFM2-1.2B-Tool" }
 
@@ -458,7 +488,8 @@ const LFM2_1_2B_TOOL_ONNX = {
     kind: "onnx",
     graph: { ...LFM2_1_2B_TOOL_ONNX_REPO, path: "onnx/model_q4f16.onnx" },
     data: { ...LFM2_1_2B_TOOL_ONNX_REPO, path: "onnx/model_q4f16.onnx_data" },
-    config: { ...LFM2_1_2B_TOOL_ONNX_REPO, path: "config.json" }
+    config: { ...LFM2_1_2B_TOOL_ONNX_REPO, path: "config.json" },
+    generation: { ...LFM2_1_2B_TOOL_ONNX_REPO, path: "generation_config.json" }
   },
   tokenizer: {
     tokenizer: { ...LFM2_1_2B_TOOL_ONNX_REPO, path: "tokenizer.json" },
@@ -472,20 +503,30 @@ const LFM2_1_2B_TOOL_ONNX = {
   toolFormat: "lfm2"
 } as const satisfies WebGlModelMeta
 
-/** LFM2.5-VL 450M's and 1.6B's cards, for text: temperature 0.1, min-p 0.15, repetition penalty 1.05 (Transformers' top-k, 50). */
+/**
+ * LFM2.5-VL 450M's and 1.6B's cards, for text: temperature 0.1, min-p
+ * 0.15, repetition penalty 1.05 (no top-k: llama.cpp's). Their GGUFs and
+ * ONNX builds set no sampling.
+ */
 const LFM2_5_VL_SAMPLING = {
   temperature: 0.1,
-  top_k: 50,
   min_p: 0.15,
   repetition_penalty: 1.05
-} as const satisfies Sampling
+} as const satisfies SamplingSettings
 
-/** LFM2.5-VL 3B's card: temperature 0.2, top-k 50, repetition penalty 1.0. */
-const LFM2_5_VL_3B_SAMPLING = {
-  temperature: 0.2,
+/**
+ * LFM3-VL 2B's card: temperature 0.1, top-p 1.0, top-k 50, min-p 0.0,
+ * repetition penalty 1.1. Its ONNX build's generation_config.json says the
+ * same (so it has no table); its GGUF's sampling keys leave out top-p and
+ * min-p.
+ */
+const LFM3_VL_SAMPLING = {
+  temperature: 0.1,
+  top_p: 1,
   top_k: 50,
-  repetition_penalty: 1
-} as const satisfies Sampling
+  min_p: 0,
+  repetition_penalty: 1.1
+} as const satisfies SamplingSettings
 
 const IMAGES_AND_TOOLS = { input: ["text", "image"], output: ["text"], capabilities: ["tools"] } as const
 const IMAGES = { input: ["text", "image"], output: ["text"], capabilities: [] } as const
@@ -506,7 +547,7 @@ function vlGguf<const Name extends string, const Supports extends WebGlModelMeta
   projector: string
   size: string
   supports: Supports
-  sampling: Sampling
+  sampling?: SamplingSettings
   toolFormat: ToolFormat
 }) {
   const repo = { repo: o.name }
@@ -527,7 +568,7 @@ function vlGguf<const Name extends string, const Supports extends WebGlModelMeta
     supports: o.supports,
     size: o.size,
     reasoning: undefined,
-    sampling: o.sampling,
+    ...(o.sampling && { sampling: o.sampling }),
     toolFormat: o.toolFormat
   } as const satisfies WebGlModelMeta
 }
@@ -551,7 +592,7 @@ function vlOnnx<const Name extends string, const Supports extends WebGlModelMeta
   preprocessor: string
   size: string
   supports: Supports
-  sampling: Sampling
+  sampling?: SamplingSettings
   toolFormat: ToolFormat
 }) {
   const repo = { repo: o.name }
@@ -565,6 +606,7 @@ function vlOnnx<const Name extends string, const Supports extends WebGlModelMeta
       data: { ...repo, path: `onnx/${data}` },
       ...(more.length > 0 && { moreData: more.map((path) => ({ ...repo, path: `onnx/${path}` })) }),
       config: { ...repo, path: "config.json" },
+      generation: { ...repo, path: "generation_config.json" },
       vision: {
         graph: { ...repo, path: `onnx/${o.encoder}.onnx` },
         data: { ...repo, path: `onnx/${o.encoder}.onnx_data` },
@@ -579,12 +621,12 @@ function vlOnnx<const Name extends string, const Supports extends WebGlModelMeta
     supports: o.supports,
     size: o.size,
     reasoning: undefined,
-    sampling: o.sampling,
+    ...(o.sampling && { sampling: o.sampling }),
     toolFormat: o.toolFormat
   } as const satisfies WebGlModelMeta
 }
 
-/** LFM3-VL 2B: LFM3 with a vision tower of its own; thinks unless turned off. Its card's sampling is LFM3's. */
+/** LFM3-VL 2B: LFM3 with a vision tower of its own; thinks unless turned off. */
 const LFM3_VL_2B_GGUF = {
   ...vlGguf({
     name: "LiquidAI/LFM3-VL-2B-GGUF",
@@ -593,7 +635,7 @@ const LFM3_VL_2B_GGUF = {
     projector: "mmproj-LFM3-VL-2B-Q8_0.gguf",
     size: "2b",
     supports: IMAGES_TOOLS_AND_THINKING,
-    sampling: LFM3_SAMPLING,
+    sampling: LFM3_VL_SAMPLING,
     toolFormat: "lfm3"
   }),
   reasoning: THINKING_SWITCH
@@ -609,7 +651,6 @@ const LFM3_VL_2B_ONNX = {
     preprocessor: "processor_config.json",
     size: "2b",
     supports: IMAGES_TOOLS_AND_THINKING,
-    sampling: LFM3_SAMPLING,
     toolFormat: "lfm3"
   }),
   reasoning: THINKING_SWITCH
@@ -623,7 +664,6 @@ const LFM2_5_VL_3B_GGUF = vlGguf({
   projector: "mmproj-LFM2.5-VL-3B-Q8_0.gguf",
   size: "3b",
   supports: IMAGES_AND_TOOLS,
-  sampling: LFM2_5_VL_3B_SAMPLING,
   toolFormat: "lfm2"
 })
 
@@ -641,7 +681,6 @@ const LFM2_5_VL_3B_ONNX = vlOnnx({
   preprocessor: "preprocessor_config.json",
   size: "3b",
   supports: IMAGES_AND_TOOLS,
-  sampling: LFM2_5_VL_3B_SAMPLING,
   toolFormat: "lfm2"
 })
 

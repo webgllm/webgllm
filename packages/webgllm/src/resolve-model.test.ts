@@ -4,7 +4,7 @@ import { WebGLLMError } from "./errors.js"
 import { api, asRepo, code, fakeHub, recorded } from "./fake-hub.test.js"
 import { fileUrl, modelMeta, WEBGL_MODEL_META, WEBGL_TEXT_MODELS } from "./model-meta.js"
 import type { WebGlModelMeta } from "./model-meta.js"
-import { hub, hubModelMeta, onnxCandidates, pickGguf, resolveModel, samplingFrom, sizeFrom } from "./resolve-model.js"
+import { hub, hubModelMeta, onnxCandidates, pickGguf, resolveModel, sizeFrom } from "./resolve-model.js"
 
 test("the resolver agrees with the catalog on every catalog model", async () => {
   fakeHub()
@@ -37,7 +37,7 @@ test("a catalog model resolves to its catalog entry without asking the Hub", asy
   assert.equal(calls.length, 0)
 })
 
-test("an uncataloged GGUF: its Q4_0 file, the base model's tokenizer, greedy sampling", async () => {
+test("an uncataloged GGUF: its Q4_0 file, the base model's tokenizer, no sampling table", async () => {
   const calls = fakeHub()
   const name = "LiquidAI/LFM2-350M-GGUF"
   assert.throws(() => modelMeta(name))
@@ -52,8 +52,8 @@ test("an uncataloged GGUF: its Q4_0 file, the base model's tokenizer, greedy sam
   assert.equal(meta.toolFormat, "lfm2")
   assert.deepEqual(meta.supports.capabilities, ["tools"])
   assert.equal(meta.size, "350m")
-  // Its generation_config.json sets no sampling: greedy, as Transformers decodes it.
-  assert.deepEqual(meta.sampling, { temperature: 0, top_k: 1, repetition_penalty: 1 })
+  // No table: its own sampling is its GGUF's metadata, read when it loads.
+  assert.equal(meta.sampling, undefined)
   // Kept: the sync lookup has it, and resolving again asks the Hub nothing.
   assert.equal(modelMeta(name), meta)
   const asked = calls.length
@@ -70,8 +70,11 @@ test("an uncataloged ONNX build: its q4f16 graph, one data file, the repository'
     kind: "onnx",
     graph: { repo: name, path: "onnx/model_q4f16.onnx" },
     data: { repo: name, path: "onnx/model_q4f16.onnx_data" },
-    config: { repo: name, path: "config.json" }
+    config: { repo: name, path: "config.json" },
+    // Its own sampling, read when it loads.
+    generation: { repo: name, path: "generation_config.json" }
   })
+  assert.equal(meta.sampling, undefined)
   assert.equal(meta.tokenizer.tokenizer.repo, name)
   assert.equal(meta.toolFormat, "lfm2")
 })
@@ -108,7 +111,8 @@ test("a model by URL: an .onnx graph with its config.json and data file beside i
     kind: "onnx",
     graph: { repo: folder, path: "model_q4f16.onnx" },
     data: { repo: folder, path: "model_q4f16.onnx_data" },
-    config: { repo: folder, path: "config.json" }
+    config: { repo: folder, path: "config.json" },
+    generation: { repo: folder, path: "generation_config.json" }
   })
 })
 
@@ -277,11 +281,7 @@ test("ONNX graphs to try: q4f16, then q4, then the rest; decoders first", () => 
   ])
 })
 
-test("sampling as Transformers reads generation_config.json; size from the name, else the Hub", () => {
-  assert.deepEqual(samplingFrom(undefined), { temperature: 0, top_k: 1, repetition_penalty: 1 })
-  assert.deepEqual(samplingFrom({ temperature: 0.1, repetition_penalty: 1.1 }), { temperature: 0, top_k: 1, repetition_penalty: 1.1 })
-  assert.deepEqual(samplingFrom({ do_sample: true, temperature: 0.6, top_k: 20, top_p: 0.95 }), { temperature: 0.6, top_k: 20, repetition_penalty: 1, top_p: 0.95 })
-  assert.deepEqual(samplingFrom({ do_sample: true }), { temperature: 1, top_k: 50, repetition_penalty: 1 })
+test("size from the name, else the Hub", () => {
   assert.equal(sizeFrom("LiquidAI/LFM2-1.2B-Tool-GGUF", 1170340608), "1.2b")
   assert.equal(sizeFrom("Qwen/Qwen3.5-2B", 2274069824), "2b")
   assert.equal(sizeFrom("someone/tiny", 354483968), "354m")

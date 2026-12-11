@@ -38,15 +38,28 @@ function code(fn: () => unknown): string | undefined {
   return undefined
 }
 
-test("a plain request takes the model card's sampling and nothing else", () => {
+test("a plain request sends the model's table and nothing else: none where its own config has the card's values", () => {
+  // LFM3's GGUF holds its card's sampling in its metadata: no table, the worker reads it.
   const plan = planCompletion({ model: LFM3, messages: hi })
   assert.equal(plan.stream, false)
   assert.deepEqual(plan.generate, {
     chat: [{ role: "user", content: "hi" }],
     tools: [],
-    sampling: { temperature: 0.1, top_k: 50, repetition_penalty: 1.1 }
+    sampling: {}
   })
   assert.equal(plan.parseTools, false)
+  // LFM2.5's GGUF has no sampling keys: its card's values, those it names only.
+  assert.deepEqual(planCompletion({ model: LFM2, messages: hi }).generate.sampling, { temperature: 0.1, top_k: 50, repetition_penalty: 1.05 })
+})
+
+test("the request's fields go over the model's table, field by field", () => {
+  assert.deepEqual(planCompletion({ model: LFM2, messages: hi, temperature: 0.7, top_p: 0.5 }).generate.sampling, {
+    temperature: 0.7,
+    top_k: 50,
+    repetition_penalty: 1.05,
+    top_p: 0.5
+  })
+  assert.deepEqual(planCompletion({ model: LFM3, messages: hi, repeat_last_n: -1 }).generate.sampling, { repeat_last_n: -1 })
 })
 
 test("request fields map onto the generate request", () => {
@@ -83,7 +96,8 @@ test("request fields map onto the generate request", () => {
     repetition_penalty: 1.2,
     top_p: 0.9,
     min_p: 0.05,
-    presence_penalty: 0
+    presence_penalty: 0,
+    frequency_penalty: 0
   })
 })
 
@@ -541,7 +555,7 @@ test("a Completions request: a raw prompt, no chat, the card's sampling", () => 
   assert.deepEqual(plan.generate.stop, ["\n"])
   assert.equal(plan.echo, "Once upon a time")
   assert.equal(plan.generate.topLogprobs, 1)
-  assert.equal(typeof plan.generate.sampling.temperature, "number")
+  assert.deepEqual(plan.generate.sampling, {})
   assert.equal(planTextCompletion({ model: LFM3, prompt: "x" }).echo, undefined)
   assert.equal(code(() => planTextCompletion({ model: LFM3 } as never)), "TypeError")
   assert.equal(code(() => planTextCompletion({ model: LFM3, prompt: ["a"] } as never)), "TypeError")
@@ -565,8 +579,8 @@ test("a last assistant message is continued: one, without tool calls, as llama.c
   )
 })
 
-test("frequency_penalty goes to the sampler, as llama.cpp's penalty_freq; 0 is left out", () => {
+test("frequency_penalty goes to the sampler, as llama.cpp's penalty_freq", () => {
   assert.equal(planCompletion({ model: LFM3, messages: hi, frequency_penalty: 0.5 }).generate.sampling.frequency_penalty, 0.5)
-  assert.equal("frequency_penalty" in planCompletion({ model: LFM3, messages: hi, frequency_penalty: 0 }).generate.sampling, false)
+  assert.equal(planCompletion({ model: LFM3, messages: hi, frequency_penalty: 0 }).generate.sampling.frequency_penalty, 0)
   assert.equal(code(() => planCompletion({ model: LFM3, messages: hi, frequency_penalty: 3 })), "RangeError")
 })

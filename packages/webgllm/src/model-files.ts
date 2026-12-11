@@ -24,13 +24,16 @@ export function modelFiles(meta: WebGlModelMeta): Array<ModelFile> {
 }
 
 /**
- * Every file of a model webgllm may store: modelFiles, plus the vision
- * encoder's (downloaded with the first request that has an image). What
- * deleting a model removes, and what another model's files keep.
+ * Every file of a model webgllm may store: modelFiles, plus an ONNX model's
+ * generation_config.json (fetched with them where it can be: see
+ * model-sampling.ts) and the vision encoder's (downloaded with the first
+ * request that has an image). What deleting a model removes, and what
+ * another model's files keep.
  */
 export function storedModelFiles(meta: WebGlModelMeta): Array<ModelFile> {
   const { vision } = meta.files
-  return [...modelFiles(meta), ...(vision ? visionFileList(vision) : [])]
+  const generation = meta.files.kind === "onnx" ? meta.files.generation : undefined
+  return [...modelFiles(meta), ...(generation ? [generation] : []), ...(vision ? visionFileList(vision) : [])]
 }
 
 /** The storage questions the pool asks (a fake one in tests). */
