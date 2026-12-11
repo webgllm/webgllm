@@ -1317,6 +1317,8 @@ async function generate(request: GenerateRequest) {
       // A required call: the reply can't end before it; in the XML format, a short line at most before it.
       required: toolPlan.mode === "required",
       opensThinking: !startsInThinking && think !== null && (request.thinking === true || mandatoryThinking),
+      // (Where the template writes `<think>`, its preserved tokens hold it: llama.cpp's supports_reasoning.)
+      thinks: thinkTag !== null && tokenizer.preservedTokens.has(thinkTag),
       json: (schema) => createConstraint({ schema, tokenizer: tokenizer.constraintTokenizer })
     })
     : undefined

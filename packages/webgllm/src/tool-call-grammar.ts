@@ -789,6 +789,12 @@ export type ToolCallGrammarOptions = {
   required?: boolean
   /** Whether the reply may open a thought itself first (a model that writes its own `<think>`), where it doesn't start in one. */
   opensThinking?: boolean
+  /**
+   * Whether the chat template writes thoughts in `<think>` tags (llama.cpp's
+   * supports_reasoning in its qwen3-coder handler): a required call's grammar
+   * then holds the reasoning before the call, and names its tags (see opaque).
+   */
+  thinks?: boolean
   /** A JSON constraint for a value's schema (the worker's createConstraint). */
   json: (schema: object) => Promise<Constraint>
 }
@@ -825,9 +831,13 @@ export class ToolCallGrammar {
   private readonly tools: Array<Tool>
   /**
    * The tokens the call's grammar names, matched by id alone, never as text,
-   * in a JSON value too (see opaqueVocab): in the XML format, its markers, as
-   * llama.cpp's qwen3-coder grammar names them with `p.token`; none in LFM2's,
-   * whose grammar writes its markers as text (`p.literal`).
+   * in a JSON value too (see opaqueVocab). In the XML format, as llama.cpp's
+   * qwen3-coder grammar names them with `p.token`: its markers; and with a
+   * required call, where the template thinks, the reasoning's `<think>` and
+   * `</think>` too (that grammar isn't lazy: it holds the whole reply, its
+   * reasoning included, common_peg_arena::build_grammar; an automatic call's
+   * holds only what follows `<tool_call>`). None in LFM2's, whose grammar
+   * writes its markers and tags as text (`p.literal`).
    */
   private readonly opaque: ReadonlyArray<number>
   /** The vocabulary the call is matched over: the tokenizer's, those tokens opaque. */
@@ -844,7 +854,8 @@ export class ToolCallGrammar {
     // (Its tags are special tokens alone there, matched by id as llama.cpp's p.token matches them; LFM2's are text.)
     this.thinking = createThinkingTracker({ startsInThinking: o.startsInThinking, ...(o.format !== "lfm2" && { callOpens: "<tool_call>", tags: "token" as const }) })
     this.tools = o.tools.map(toolSchema)
-    this.opaque = o.format === "lfm2" ? [] : [o.start, o.end]
+    const reasoning = o.required && o.thinks ? [o.think, o.thinkEnd].filter((t): t is number => t !== null) : []
+    this.opaque = o.format === "lfm2" ? [] : [o.start, o.end, ...reasoning]
     this.vocab = opaqueVocab(o.vocab, this.opaque)
     this.notInValue = [...o.eog, ...this.opaque]
     if (!o.startsInThinking) this.pre = this.freshPreamble()
