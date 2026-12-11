@@ -49,7 +49,7 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
   import { createSampler, draw, drawAt, grammarMixture, logprobsOf, verify, verifyAt } from './sampler.js';
   import { resolveSampling } from './model-sampling.js';
   import { DraftPolicy, draftTimes, lookupDraft } from './draft.js';
-  import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, outsideTags, placeTokens, THINK_CLOSE, THINK_OPEN, thoughtTokens } from './reply.js';
+  import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, outsideTags, placeTokens, THINK_OPEN, thoughtTokens } from './reply.js';
   const MAX_CHUNKS = 64, TUNING = { draftMatch: 2, draftStart: 4, guessDrafts: 0 };
   const DRAFTS = 7, GUESS_MIN_HITS = 0.6, GUESS_WINDOW = 16;
   // (Text prompts: the image steps pass the prompt through; image-input.test.ts covers them.)
@@ -1529,12 +1529,32 @@ test("property: a thought of characters of one to four bytes, whitespace and non
   }
 })
 
+test("LFM2's answer text that only looks like a tag's start is posted as the stop filter cuts it: the reader reads <think> only at the reply's start and </think> only in a thought; on every sampling path, speculative or not", async () => {
+  for (const c of [
+    { reply: [id("Hello"), id("</"), id("a"), id(">")], stop: "/", posted: "Hello<" },
+    { reply: [id("Hello"), id("<"), id("thi"), id("nk>")], stop: "hi", posted: "Hello<t" },
+    { reply: [id("Hello"), id("</thi"), id("nk>")], stop: "/thin", posted: "Hello<" },
+    // In a thought, a close cut by a stop sequence is no piece of the reply; past it, a second one is text.
+    { reply: [THINK, id("a"), id("</thi"), id("nk>")], stop: "/thin", posted: "<think>a" },
+    { reply: [THINK, id("a"), THINK_END, id("Hello"), id("</thi"), id("nk>")], stop: "o</thin", posted: "<think>a</think>Hell" }
+  ])
+    for (const path of PATHS)
+      for (const speculative of [false, true]) {
+        const label = `${JSON.stringify(c.reply.map((t) => TEXT[t]))} stop ${JSON.stringify(c.stop)}, ${path.label}, speculative ${speculative}`
+        const s = scripted([], { ranked: [...c.reply.map((t) => [t]), [EOS]], prompt: [2, 20, 21, ...c.reply, 2, 20, 21], drafting: speculative })
+        await s.generate(request({ model: LFM2_MODEL, thinking: true, stop: [c.stop], speculative, ...path.extra }))
+        assert.equal(s.messages.find((m) => m.type === "error"), undefined, label)
+        assert.equal(text(s.messages), c.posted, label)
+      }
+})
+
 test("property: LFM2's tags written at any token splits (one token spanning two tags too), a thought of text, whitespace alone or nothing, thinking off or a budget, a thought begun in the prompt or not, message or none, the reply ended anywhere (mid-tag too) by its end, the output limit, a stop sequence or a cancel, on every sampling path, speculative or not: the thinking tokens counted are the tokens of the thought the reader streams, with the prompt's within the budget; reasoning holds no part of a tag but an unfinished close at its end; nothing forced lands in a tag or after the close; thinking off streams no reasoning", async () => {
   const random = seededUniforms(11)
   const FREE = 10 + words.length
   // (Whitespace alone, or nothing, is no thought to the reader: none shown, none counted.)
   const thoughts = ["ab", " c", "d.", "b c", "", " ", "\n", " \n "]
-  const answers = ["Hello", " world", "{\"x\"}"]
+  // (Answers with text that looks like a tag's start, or a whole tag: past the thought, the reader reads it as text.)
+  const answers = ["Hello", " world", "{\"x\"}", "a<b", "x</y>", "Hi <th", "a</thi", "x<think", "</think>z"]
   for (let run = 0; run < 240; run++) {
     let n = 0
     const r = () => random(run * 4096 + n++)
@@ -1624,7 +1644,14 @@ test("property: LFM2's tags written at any token splits (one token spanning two 
         const tags = [...all.matchAll(/<\/?think>/g)].map((m) => [m.index, m.index + m[0].length])
         for (let k = Math.min(7, all.length); k > 0; k--)
           if (["<think>", "</think>"].some((tag) => tag.length > k && tag.startsWith(all.slice(-k)))) { tags.push([all.length - k, all.length + 1]); break }
-        for (const [from, to] of tags) assert.ok(!(from! < posted.length && posted.length < to!), `${label}: ${JSON.stringify(posted)} of ${JSON.stringify(all)} ends in a tag ${from} ${to}`)
+        // (Tags the reader reads: <think> at the start, and the close of that thought.)
+        const reads = tags.filter(([from]) => from === 0 ? all.startsWith("<think>") || "<think>".startsWith(all) : all.startsWith("<think>") && from === tags.find(([f]) => f! >= 7)?.[0])
+        for (const [from, to] of reads) assert.ok(!(from! < posted.length && posted.length < to!), `${label}: ${JSON.stringify(posted)} of ${JSON.stringify(all)} ends in a tag ${from} ${to}`)
+        // Past the thought, the stop sequence alone cuts the text.
+        // (A reply that ends in an unfinished <think> may be its opening: no answer yet.)
+        const thoughtEnd = all.startsWith("<think>") ? (reads.find(([f]) => f! >= 7)?.[1] ?? Infinity) : "<think>".startsWith(all) ? Infinity : 0
+        const cut = all.indexOf(stop)
+        if (cut >= thoughtEnd) assert.equal(posted, all.slice(0, cut), `${label}: the answer as the stop sequence cuts it`)
       }
       const opened = posted.startsWith("<think>")
       const closeAt = opened ? posted.indexOf("</think>", 7) : -1

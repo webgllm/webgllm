@@ -30,7 +30,7 @@ import { download, incumbentGpuTuning, previousGpuTuning, readGpuNotes, saveMani
 import { loadTokenizer } from "./tokenizer.js"
 import { ggufVocabIds } from "./end-of-generation.js"
 import type { Tokenizer } from "./tokenizer.js"
-import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, outsideTags, placeTokens, THINK_CLOSE, THINK_OPEN, thoughtTokens } from "./reply.js"
+import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, outsideTags, placeTokens, THINK_OPEN, thoughtTokens } from "./reply.js"
 import { withSpaceBeforeCalls } from "./tool-calls.js"
 import { callVocab, ToolCallGrammar } from "./tool-call-grammar.js"
 import { createThinkingBudget, generationPromptTokens } from "./thinking-budget.js"
@@ -1876,8 +1876,8 @@ async function generate(request: GenerateRequest) {
   const textReply = { text: "", specials: [] as Array<[number, number]>, tokens: [] as Array<{ from: number; to: number; forced: boolean }> }
   // Tokens whose bytes no text has shown yet, with their places and byte counts (see placeTokens).
   const undecoded: Array<{ place: { from: number; to: number }; bytes: number }> = []
-  // (Where the tags are text, LFM2's: the tags that may be written in any tokens.)
-  const textTags = callOpens === undefined ? [THINK_OPEN, THINK_CLOSE] : []
+  // (Where the tags are text, LFM2's, written in any tokens.)
+  const textTags = callOpens === undefined
   // How much of the reply the stop filter has let through.
   let released = 0
   /** Sends reply text (`special`: the special token's text it ends with); false once a stop sequence ended the reply. */

@@ -476,10 +476,19 @@ export function placeTokens(text: string, at: number, parts: ReadonlyArray<{ pla
 }
 
 /**
- * The last place at or before `end` in a reply's `text` that isn't inside a tag: a special token's text (`specials`,
- * in order), or a tag written as text (`textTags`, LFM2's), one the text ends partway through included.
+ * The last place at or before `end` in a reply's `text` that isn't inside a tag its reader would read: a special token's
+ * text (`specials`, in order), anywhere; where the tags are text (`textTags`, LFM2's), `<think>` as the reply's first
+ * text and the `</think>` that ends that thought, one the text ends partway through included (the reader reads no
+ * other tag there: elsewhere, those characters are text).
  */
-export function outsideTags(text: string, end: number, specials: ReadonlyArray<readonly [number, number]>, textTags: ReadonlyArray<string>): number {
+export function outsideTags(text: string, end: number, specials: ReadonlyArray<readonly [number, number]>, textTags: boolean): number {
+  /** Where a tag starts at `from` or later, whole or the text's unfinished end. */
+  const tagAt = (tag: string, from: number) => {
+    const whole = text.indexOf(tag, from)
+    if (whole >= 0) return whole
+    for (let k = Math.min(tag.length - 1, text.length - from); k > 0; k--) if (tag.startsWith(text.slice(-k))) return text.length - k
+    return -1
+  }
   let at = end
   for (let moved = true; moved;) {
     moved = false
@@ -491,15 +500,18 @@ export function outsideTags(text: string, end: number, specials: ReadonlyArray<r
         moved = true
       }
     }
-    for (const tag of textTags)
-      for (let i = Math.max(0, at - tag.length + 1); i < at; i++) {
-        const piece = text.slice(i, i + tag.length)
-        if (piece === tag || (i + piece.length === text.length && tag.startsWith(piece))) {
-          at = i
-          moved = true
-          break
-        }
-      }
+    if (!textTags || at === 0) continue
+    if (tagAt(THINK_OPEN, 0) !== 0) continue
+    if (at < THINK_OPEN.length) {
+      at = 0
+      moved = true
+      continue
+    }
+    const close = tagAt(THINK_CLOSE, THINK_OPEN.length)
+    if (close >= 0 && close < at && at < close + THINK_CLOSE.length) {
+      at = close
+      moved = true
+    }
   }
   return at
 }
