@@ -92,11 +92,24 @@ describe("thinking budget, as llama.cpp's reasoning-budget sampler", () => {
     assert.deepEqual(b.stats, { thinkingTokens: 0, thinkingBudgetTokens: 0, thinkingBudgetExhausted: true })
   })
 
-  test("zero after a prompt ending in <think>\\n forces nothing: the newline used the forcing (Qwen3.5, as llama.cpp)", () => {
+  test("zero after a prompt ending in <think>\\n forces </think> at the first token: the newline isn't the close (Qwen3.5; llama.cpp master forces its \"\\n</think>\" there, the newline its first piece)", () => {
     const b = budget(0, [1, 2, THINK, NL])
-    assert.equal(b.forcedToken, null)
-    b.observe(65)
-    assert.equal(b.forcedToken, null)
+    assert.deepEqual(drain(b), [THINK_END])
+    assert.equal(b.ended, true)
+  })
+
+  test("zero after a continued message's open thought: its text doesn't take the close's place, the close is still forced (llama.cpp master's sampler counts any prompt token as forced, and the thought goes on)", () => {
+    const b = budget(0, [1, THINK, 65, 66])
+    assert.equal(b.ended, false)
+    assert.deepEqual(drain(b), [THINK_END])
+    assert.equal(b.ended, true)
+    assert.equal(b.stats.thinkingTokens, 0)
+    // A prompt that holds the forced tokens themselves has written them: a message's, then the close.
+    const message = createThinkingBudget(0, markers, () => [THINK, 77], bytesOf, [77, 78])!
+    assert.deepEqual(drain(message), [78, THINK_END])
+    const closed = createThinkingBudget(0, markers, () => [THINK, 65, THINK_END], bytesOf, [77, 78])!
+    assert.equal(closed.ended, true)
+    assert.equal(closed.forcedToken, null)
   })
 
   test("the generation prompt's tokens after <think> spend the budget", () => {
@@ -134,9 +147,10 @@ describe("thinking budget, as llama.cpp's reasoning-budget sampler", () => {
     // Zero after <think>: the message at the first token.
     const zero = createThinkingBudget(0, markers, () => [1, THINK], bytesOf, message)!
     assert.deepEqual(drain(zero), [77, 78, THINK_END])
-    // After Qwen3.5's <think>\n the newline takes the first forced place, as in llama.cpp (force_pos counts it).
+    // After Qwen3.5's <think>\n the whole message: the newline isn't its first token. (llama.cpp master counts the
+    // newline as the first forced token, so its message loses its first token there.)
     const qwen = createThinkingBudget(0, markers, () => [1, THINK, NL], bytesOf, message)!
-    assert.deepEqual(drain(qwen), [78, THINK_END])
+    assert.deepEqual(drain(qwen), [77, 78, THINK_END])
     // An end tag in the message ends the forcing there.
     const tagged = createThinkingBudget(0, markers, () => [THINK], bytesOf, [77, THINK_END])!
     assert.deepEqual(drain(tagged), [77, THINK_END])

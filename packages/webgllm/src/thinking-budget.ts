@@ -66,9 +66,20 @@ export class ThinkingBudget {
    * the reply (common/sampling.cpp, common_sampler_init): a template that
    * opens the thought starts it counting, and what it writes after the
    * opening counts too (Qwen3.5's "\n" after `<think>`).
+   *
+   * Once it's forcing, a prompt token takes a forced place only if it's the
+   * token forced there (or ends the thought, as "<think></think>" does): the
+   * thought's text a continued message left open (LFM3's `<think>Test` with
+   * a budget of 0) leaves the close still to force. A deliberate deviation
+   * from llama.cpp master, whose sampler counts any token as a forced one
+   * while forcing (common/reasoning-budget.cpp, REASONING_BUDGET_FORCING),
+   * so there "Test" took the close's place and the thought went on unbounded.
    */
   prefill(tokens: Iterable<number>) {
-    for (const token of tokens) this.accept(token)
+    for (const token of tokens) {
+      if (this.state === "forcing" && !this.ends(token) && token !== this.forced[this.at]) continue
+      this.accept(token)
+    }
   }
 
   /** A token of the reply. Only emitted tokens count; rejected drafts and pipeline guesses never do. */

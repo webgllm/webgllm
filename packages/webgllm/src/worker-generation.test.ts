@@ -511,14 +511,14 @@ test("once a budget's thought has ended, <think> is refused for the rest of the 
   assert.equal(open.refused.size, 0)
 })
 
-test("Qwen3.5's generation prompt ends <think>\\n: the newline spends a token, and a zero budget forces nothing, as llama.cpp's", async () => {
+test("Qwen3.5's generation prompt ends <think>\\n: the newline spends a token, and a zero budget forces </think> at once, as llama.cpp master's \"\\n</think>\" does", async () => {
   const NL = id("\n\n")
   const one = scripted([], { ranked: [[id("a")], [id("b")], [id("Hello")]], prompt: [2, 20, THINK, NL] })
   await one.generate(request({ thinking: true, thinkingBudgetTokens: 2 }))
   assert.equal(text(one.messages), "<think>a</think>Hello")
-  const zero = scripted([id("a"), THINK_END, id("Hello")], { prompt: [2, 20, THINK, NL] })
+  const zero = scripted([], { ranked: [[id("a")], [id("Hello")]], prompt: [2, 20, THINK, NL] })
   await zero.generate(request({ thinking: true, thinkingBudgetTokens: 0 }))
-  assert.equal(text(zero.messages), "<think>a</think>Hello")
+  assert.equal(text(zero.messages), "<think></think>Hello")
 })
 
 test("with thinking off, a thought the model opens itself never reaches the reply, whatever budget the request names (a deliberate deviation from llama.cpp)", async () => {
@@ -1199,4 +1199,25 @@ test("in the XML format a call's opening marker ends the budget's thought, as ll
           assert.equal(done(s.messages).stats.thinkingTokens, 0, label)
           assert.equal(done(s.messages).stats.thinkingBudgetExhausted, false, label)
         }
+})
+
+test("continuing an open thought with thinking off: the prompt's reasoning text doesn't stand in for the close, so </think> is forced first; no reasoning streamed, on every sampling path, speculative or not", async () => {
+  // LFM3's template continuing an assistant message whose reasoning is "a" ends the prompt `<think>a`. The zero budget
+  // starts forcing at `<think>`; "a" isn't the close, so the close is still to force. (llama.cpp master's sampler counts
+  // any prompt token as a forced one, common/reasoning-budget.cpp, REASONING_BUDGET_FORCING: there the thought stays open.)
+  const chat = [{ role: "user" as const, content: "Hi" }, { role: "assistant" as const, content: "", reasoning_content: "a" }]
+  for (const path of PATHS)
+    for (const speculative of [false, true]) {
+      const label = `${path.label}, speculative ${speculative}`
+      const s = scripted([], { ranked: [[id("b")], [id("Hello")], [id(" world")]], prompt: [2, 20, 2, 20, THINK, id("a")], drafting: speculative })
+      await s.generate(request({ chat, thinking: false, speculative, ...path.extra }))
+      assert.equal(s.messages.find((m) => m.type === "error"), undefined, label)
+      assert.equal(text(s.messages), "<think></think>Hello world", label)
+      const reader = createReplyReader({ format: "lfm3", parseTools: false, streamToolCalls: false })
+      const deltas = s.messages.flatMap((m) => (m.type === "token" ? reader.push(m.text, m.special) : []))
+      const all = [...deltas, ...reader.finish({ finishReason: "stop" }).deltas]
+      assert.equal(all.map((d) => ("reasoning_content" in d ? d.reasoning_content : "")).join(""), "", label)
+      assert.equal(all.map((d) => ("content" in d ? d.content : "")).join(""), "Hello world", label)
+      assert.equal(done(s.messages).stats.thinkingTokens, 0, label)
+    }
 })
