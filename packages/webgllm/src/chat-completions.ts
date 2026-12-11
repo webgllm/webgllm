@@ -283,10 +283,12 @@ function budgetOf(body: Record<string, unknown>): number | undefined {
 /**
  * llama.cpp's `reasoning_budget_message`: written before the closing tag
  * when the budget runs out (tools/server/server-schema.cpp); empty is none.
+ * Unset, the model's own (`budgetMessage`, webgllm's), only for a budget
+ * above 0: a budget of 0 cuts no thought.
  */
-function budgetMessageOf(body: Record<string, unknown>): string | undefined {
+function budgetMessageOf(body: Record<string, unknown>, meta: WebGlModelMeta, budget: number | undefined): string | undefined {
   const message = body.reasoning_budget_message
-  if (message === undefined || message === null) return undefined
+  if (message === undefined || message === null) return budget ? meta.budgetMessage : undefined
   if (typeof message !== "string") throw new TypeError("reasoning_budget_message must be a string.")
   return message || undefined
 }
@@ -429,7 +431,6 @@ export function planCompletion(params: ChatCompletionCreateParams): CompletionPl
 
   const effort = effortOf(body)
   const budgetTokens = budgetOf(body)
-  const budgetMessage = budgetMessageOf(body)
   const kwargs = templateKwargsOf(body)
   // As llama-server sets enable_thinking: the kwargs' (llama.cpp's
   // --reasoning default aside), which effort "none" or "off" turns off,
@@ -441,6 +442,7 @@ export function planCompletion(params: ChatCompletionCreateParams): CompletionPl
   const templateVariables = kwargs.variables
   // A budget for a model that doesn't think is skipped, as llama.cpp skips it for a template without thinking tags.
   const budget = meta.reasoning ? budgetTokens : undefined
+  const budgetMessage = budgetMessageOf(body, meta, budget)
 
   const maxTokens =
     numberField(body, "max_completion_tokens", { min: 0, integer: true }) ??

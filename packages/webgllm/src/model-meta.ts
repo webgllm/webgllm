@@ -131,6 +131,14 @@ export type WebGlModelMeta = {
   /** How the model writes tool calls: LFM3's when left out. */
   toolFormat?: ToolFormat
   /**
+   * The model's own `reasoning_budget_message` (webgllm's; llama.cpp has no
+   * per-model default): written before the forced `</think>` when a
+   * request's budget above 0 cuts a thought the model was writing. Not at a
+   * budget of 0, nor with thinking off. The request's own message wins, and
+   * `""` there turns it off.
+   */
+  budgetMessage?: string
+  /**
    * Whether the resolver looked for an ONNX model's vision encoder
    * (`files.vision`): a stored meta from before it did, or whose look
    * failed, is looked at again when the Hub can be reached.
@@ -196,6 +204,15 @@ const LFM3_SAMPLING = {
   repetition_penalty: 1.1
 } as const satisfies SamplingSettings
 
+/**
+ * LFM3's budget message (see `budgetMessage`). Cut off mid-thought without
+ * one, LFM3 often went on reasoning in its answer (DeckGen threads at a
+ * budget of 128: 11 of 20 replies, 0 with it), or went on to a tool call it
+ * didn't need (the tool-calling eval's MCP tools at 128: 67 of 80 cases
+ * passed without it, 114 of 120 with it; Lofi Agent's tools 52 of 52 both).
+ */
+export const LFM3_BUDGET_MESSAGE = "\n\nTime to answer now.\n"
+
 const LFM3_REPO = {
   repo: "LiquidAI/LFM3-1.7B"
 }
@@ -224,7 +241,8 @@ const LFM3_1_7B_GGUF = {
   supports: TOOLS_AND_THINKING,
   size: "1.7b",
   reasoning: THINKING_SWITCH,
-  toolFormat: "lfm3"
+  toolFormat: "lfm3",
+  budgetMessage: LFM3_BUDGET_MESSAGE
 } as const satisfies WebGlModelMeta
 
 
@@ -258,7 +276,8 @@ const LFM3_1_7B_ONNX = {
   size: "1.7b",
   reasoning: THINKING_SWITCH,
   sampling: LFM3_SAMPLING,
-  toolFormat: "lfm3"
+  toolFormat: "lfm3",
+  budgetMessage: LFM3_BUDGET_MESSAGE
 } as const satisfies WebGlModelMeta
 
 /**

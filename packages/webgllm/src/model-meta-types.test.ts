@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { WEBGL_MODEL_META, WEBGL_TEXT_MODELS } from "./model-meta.js"
+import { LFM3_BUDGET_MESSAGE, WEBGL_MODEL_META, WEBGL_TEXT_MODELS } from "./model-meta.js"
 import type { WebGlModelReasoning, WebGlTextModel } from "./model-meta.js"
 
 // Compile-time checks: typecheck fails if the catalog's types widen again.
@@ -24,4 +24,10 @@ test("the catalog's runtime reasoning matches its types", () => {
     else if (/LFM2[.-]/.test(model)) assert.equal(reasoning, undefined)
     else assert.deepEqual(reasoning, { levels: { off: "none", high: "high" }, budget: true })
   }
+})
+
+test("a budget message of the model's own: LFM3's text builds only (its VL model wasn't measured with one)", () => {
+  const withMessage = WEBGL_TEXT_MODELS.filter((model) => "budgetMessage" in WEBGL_MODEL_META[model])
+  assert.deepEqual(withMessage, ["LiquidAI/LFM3-1.7B-GGUF", "onnx-community/LFM3-1.7B-ONNX"])
+  for (const model of withMessage) assert.equal((WEBGL_MODEL_META[model] as { budgetMessage?: string }).budgetMessage, LFM3_BUDGET_MESSAGE)
 })

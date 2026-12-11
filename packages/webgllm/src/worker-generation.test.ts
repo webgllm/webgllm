@@ -13,7 +13,8 @@ import type { Constraint } from "./constraint/index.js"
 import { PrefixStore } from "./prefix-store.js"
 import { splitThinking } from "./reply.js"
 import { loadTokenizer } from "./tokenizer.js"
-import { createReplyReader } from "./chat-completions.js"
+import { createReplyReader, planCompletion } from "./chat-completions.js"
+import { LFM3_BUDGET_MESSAGE } from "./model-meta.js"
 import { resolveSampling } from "./model-sampling.js"
 import { seededUniforms } from "./seeded-random.js"
 
@@ -1169,4 +1170,33 @@ test("reasoning_budget_message: at the budget its tokens are forced, then </thin
   const off = scripted([], { ranked: [[THINK], [id("a")], [id("Hello")]], prompt: [2, 20, 21] })
   await off.generate(request({ thinking: false, thinkingBudgetMessage: "\n\nd" }))
   assert.equal(text(off.messages), "<think></think>Hello")
+})
+
+test("LFM3's own budget message, through chat completions to the worker: forced before </think> when a budget above 0 cuts the thought; at a budget of 0, without a budget and with thinking off, the close alone or nothing; a request's message replaces it and \"\" turns it off", async () => {
+  const MESSAGE = [id("\n\n"), id("d")]
+  const run = async (fields: Record<string, unknown>, ranked: Array<number[]>, prompt = [2, 20, THINK]) => {
+    const { generate } = planCompletion({ model: "LiquidAI/LFM3-1.7B-GGUF", messages: [{ role: "user", content: "Hi" }], ...fields })
+    const s = scripted([], { ranked, prompt })
+    const encode = s.model.tokenizer.encode
+    s.model.tokenizer.encode = ((text: string) =>
+      text === LFM3_BUDGET_MESSAGE ? MESSAGE : text === "Go." ? [id("c")] : encode(text)) as typeof encode
+    await s.generate(request({
+      ...(generate.thinking !== undefined && { thinking: generate.thinking }),
+      ...(generate.thinking === undefined && { thinking: true }),
+      ...(generate.thinkingBudgetTokens !== undefined && { thinkingBudgetTokens: generate.thinkingBudgetTokens }),
+      ...(generate.thinkingBudgetMessage !== undefined && { thinkingBudgetMessage: generate.thinkingBudgetMessage })
+    }))
+    return text(s.messages)
+  }
+  // Two thought tokens, then a place for each forced token, then the answer.
+  const thought = (forced: number) => [[id("a")], [id("b")], ...Array.from({ length: forced }, () => [id("c")]), [id("Hello")], [id(" world")]]
+  assert.equal(await run({ reasoning_budget_tokens: 2 }, thought(3)), "<think>ab\n\nd</think>Hello world")
+  assert.equal(await run({ reasoning_budget_tokens: 2, reasoning_budget_message: "Go." }, thought(2)), "<think>abc</think>Hello world")
+  assert.equal(await run({ reasoning_budget_tokens: 2, reasoning_budget_message: "" }, thought(1)), "<think>ab</think>Hello world")
+  // A budget of 0 cuts no thought: the close alone.
+  assert.equal(await run({ reasoning_budget_tokens: 0 }, [[id("c")], [id("Hello")], [id(" world")]]), "<think></think>Hello world")
+  // No budget: the model closes its own thought, nothing forced.
+  assert.equal(await run({}, [[id("a")], [THINK_END], [id("Hello")], [id(" world")]]), "<think>a</think>Hello world")
+  // Thinking off: its budget of 0 is webgllm's own, and takes no message.
+  assert.equal(await run({ reasoning_effort: "none", reasoning_budget_tokens: 2 }, [[THINK], [id("a")], [id("Hello")]], [2, 20, 21]), "<think></think>Hello")
 })
