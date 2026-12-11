@@ -533,6 +533,31 @@ test("planRepairs: valid calls pass; bad arguments, unknown tools and unparsed m
   assert.deepEqual(await planRepairs([{ name: "odd", args: { a: 1 } }], undefined, [odd]), [])
 })
 
+test("planRepairs keeps a named choice's or allowed_tools' callable tools", async () => {
+  const time = { type: "function" as const, function: { name: "get_time", parameters: { type: "object", properties: {} } } }
+  const news = { type: "function" as const, function: { name: "get_news", parameters: { type: "object", properties: {} } } }
+  const tools = [weatherTool, time, news]
+  const timeCall = { name: "get_time", args: {} }
+  // A call to an offered tool the request didn't allow is repaired, held to the allowed ones; markup too.
+  for (const choice of [{ name: "get_weather" }, { mode: "auto" as const, names: ["get_weather"] }, { mode: "required" as const, names: ["get_weather"] }]) {
+    assert.deepEqual(await planRepairs([timeCall], undefined, tools, "stop", choice), [{ index: 0, problem: "unknown-tool", choice: { name: "get_weather" }, draft: timeCall }])
+    assert.deepEqual((await planRepairs([], "junk", tools, "stop", choice))[0]?.choice, { name: "get_weather" })
+  }
+  const two = { mode: "auto" as const, names: ["get_weather", "get_news"] }
+  assert.deepEqual((await planRepairs([timeCall], undefined, tools, "stop", two))[0]?.choice, { mode: "required", names: ["get_weather", "get_news"] })
+  assert.deepEqual(await planRepairs([{ name: "get_news", args: {} }], undefined, tools, "stop", two), [])
+  // Unrestricted choices repair over every tool.
+  for (const choice of ["auto" as const, "required" as const, undefined]) {
+    assert.deepEqual(await planRepairs([timeCall], undefined, tools, "stop", choice), [])
+    assert.equal((await planRepairs([], "junk", tools, "stop", choice))[0]?.choice, "any")
+  }
+  // The note names only the callable tools; every tool stays in the prompt.
+  const plan = planCompletion({ model: "unsloth/Qwen3.5-2B-GGUF", messages: hi, tools: [weatherTool, time], tool_choice: { type: "function", function: { name: "get_weather" } } })
+  const request = repairRequest(plan, { index: 0, problem: "unknown-tool", choice: { name: "get_weather" }, draft: timeCall })
+  assert.deepEqual(request.tools.map((t) => t.function.name), ["get_weather", "get_time"])
+  assert.equal(request.chat.at(-1)?.content, "get_time can't be called here. Call one of these instead: get_weather.")
+})
+
 test("repairRequest appends the failed call and a note, keeps stop strings and closes thinking", () => {
   const qwen = planCompletion({ model: "unsloth/Qwen3.5-2B-GGUF", messages: hi, tools: [weatherTool], stop: ["END"], chat_template_kwargs: { enable_thinking: true }, reasoning_budget_tokens: 300 })
   const draft = { name: "get_weather", args: { town: "Paris" } }

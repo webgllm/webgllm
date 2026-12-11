@@ -669,24 +669,45 @@ export type ToolRepair =
 const EMPTY_ARGUMENTS = { type: "object", properties: {}, additionalProperties: false }
 
 /**
+ * The tools a request's calls may name: all of them, or those its named
+ * choice or allowed_tools lists (the rest stay in the prompt only).
+ */
+export function callableTools(tools: ReadonlyArray<ChatTool>, choice: ToolChoice | undefined): ReadonlyArray<ChatTool> {
+  if (typeof choice !== "object") return tools
+  const names = "name" in choice ? [choice.name] : choice.names
+  return tools.filter((t) => names.includes(t.function.name))
+}
+
+/** A repair's choice of a call to any of the callable tools, held to them as the request was. */
+function anyOf(tools: ReadonlyArray<ChatTool>, callable: ReadonlyArray<ChatTool>): ToolChoice {
+  if (callable.length === tools.length) return "any"
+  const names = callable.map((t) => t.function.name)
+  return names.length === 1 ? { name: names[0]! } : { mode: "required", names }
+}
+
+/**
  * Which of an automatic reply's tool calls need generating again: a call
- * to a tool that wasn't offered (any offered tool will do), arguments that
- * fail their tool's schema (that tool), or call markup that didn't parse
- * as any call (any tool). A schema the validator can't check passes.
+ * to a tool the request doesn't let it call (any callable tool will do),
+ * arguments that fail their tool's schema (that tool), or call markup
+ * that didn't parse as any call (any callable tool). `choice` is the
+ * request's tool_choice: a named tool or allowed_tools keeps repairs to
+ * those. A schema the validator can't check passes.
  */
 export async function planRepairs(
   calls: ReadonlyArray<ParsedToolCall>,
   malformed: string | undefined,
   tools: ReadonlyArray<ChatTool>,
-  finishReason?: WorkerFinishReason
+  finishReason?: WorkerFinishReason,
+  choice?: ToolChoice
 ): Promise<Array<ToolRepair>> {
   const repairs: Array<ToolRepair> = []
   // A reply cut off by its token limit is sent as written (see finishReasonOf): nothing in it is repaired.
   if (finishReason === "length") return repairs
+  const callable = callableTools(tools, choice)
   for (const [index, call] of calls.entries()) {
-    const tool = tools.find((t) => t.function.name === call.name)
+    const tool = callable.find((t) => t.function.name === call.name)
     if (!tool) {
-      repairs.push({ index, problem: "unknown-tool", choice: "any", draft: call })
+      repairs.push({ index, problem: "unknown-tool", choice: anyOf(tools, callable), draft: call })
       continue
     }
     let valid = true
@@ -697,8 +718,8 @@ export async function planRepairs(
     }
     if (!valid) repairs.push({ index, problem: "invalid-arguments", choice: { name: call.name }, draft: call })
   }
-  if (malformed !== undefined && calls.length === 0 && tools.length > 0) {
-    repairs.push({ index: 0, problem: "malformed", choice: "any", markup: malformed })
+  if (malformed !== undefined && calls.length === 0 && callable.length > 0) {
+    repairs.push({ index: 0, problem: "malformed", choice: anyOf(tools, callable), markup: malformed })
   }
   return repairs
 }
@@ -716,7 +737,8 @@ export async function planRepairs(
 export function repairRequest(plan: CompletionPlan, repair: ToolRepair): GenerateFields {
   const { thinkingBudgetTokens: _budget, ...rest } = plan.generate
   const meta = modelMeta(plan.model)
-  const names = plan.generate.tools.map((t) => t.function.name).join(", ")
+  // Every tool stays in the prompt, as in the request; the note names only those the repair may call.
+  const names = callableTools(plan.generate.tools, plan.generate.toolChoice).map((t) => t.function.name).join(", ")
   const attempt: ChatMessage =
     repair.problem === "malformed"
       ? { role: "assistant", content: repair.markup }
@@ -725,7 +747,9 @@ export function repairRequest(plan: CompletionPlan, repair: ToolRepair): Generat
     repair.problem === "invalid-arguments"
       ? `The arguments of that ${repair.draft.name} call don't match its parameters. Call ${repair.draft.name} again with arguments that do.`
       : repair.problem === "unknown-tool"
-        ? `There's no tool named ${repair.draft.name}. Call one of these instead: ${names}.`
+        ? plan.generate.tools.some((t) => t.function.name === repair.draft.name)
+          ? `${repair.draft.name} can't be called here. Call one of these instead: ${names}.`
+          : `There's no tool named ${repair.draft.name}. Call one of these instead: ${names}.`
         : `That tool call couldn't be read. Call one of these tools again: ${names}.`
   const budget = plan.generate.thinking !== false && meta.reasoning?.budget
   return {

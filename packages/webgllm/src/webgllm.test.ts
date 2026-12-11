@@ -383,6 +383,44 @@ test("tool-call repair: unknown tools and unparsed markup are called again with 
   assert.equal(c.choices[0]?.message.tool_calls?.[0]?.function.arguments, '{"town":"Paris"}')
 })
 
+const timeTool = {
+  type: "function" as const,
+  function: { name: "get_time", parameters: { type: "object", properties: { zone: { type: "string" } }, required: ["zone"] } }
+}
+const timeCall = "<tool_call>\n<function=get_time>\n<parameter=zone>\nUTC\n</parameter>\n</function>\n</tool_call>"
+
+test("tool-call repair keeps the request's callable tools: allowed_tools and a named choice", async () => {
+  const choices = [
+    { type: "allowed_tools" as const, allowed_tools: { mode: "auto" as const, tools: [{ type: "function" as const, function: { name: "get_weather" } }] } },
+    { type: "allowed_tools" as const, allowed_tools: { mode: "required" as const, tools: [{ type: "function" as const, function: { name: "get_weather" } }] } },
+    { type: "function" as const, function: { name: "get_weather" } }
+  ]
+  for (const tool_choice of choices) {
+    // The first reply is markup that doesn't parse; the repair (the fake worker holds nothing to the grammar) calls get_time.
+    const { llm: client, workers } = llm({ reply: (r) => ({ tokens: [r.chat.length > 1 ? timeCall : "<tool_call>\nnot a call\n</tool_call>"] }) })
+    const completion = await client.chat.completions.create({ model: QWEN, messages: hi, tools: [weatherTool, timeTool], tool_choice, repair_tool_calls: true })
+    const [first, repair] = workers.of(QWEN)!.generations()
+    // Both tools stay in the prompt; only get_weather may be called.
+    assert.deepEqual(repair!.tools.map((t) => t.function.name), ["get_weather", "get_time"])
+    assert.deepEqual(repair!.toolChoice, { name: "get_weather" })
+    assert.match(String(repair!.chat.at(-1)!.content), /get_weather/)
+    assert.doesNotMatch(String(repair!.chat.at(-1)!.content), /get_time/)
+    assert.equal(first!.chat.length, 1)
+    // A repair calling a tool the request didn't allow doesn't take the call's place.
+    assert.equal(completion.choices[0]?.message.tool_calls, undefined)
+  }
+})
+
+test("tool-call repair: a call to an offered tool the request didn't allow is called again with the allowed ones", async () => {
+  const allowed = { type: "allowed_tools" as const, allowed_tools: { mode: "auto" as const, tools: [{ type: "function" as const, function: { name: "get_weather" } }, { type: "function" as const, function: { name: "get_news" } }] } }
+  const newsTool = { type: "function" as const, function: { name: "get_news", parameters: { type: "object", properties: {} } } }
+  const { llm: client, workers } = llm({ reply: (r) => ({ tokens: [r.chat.length > 1 ? qwenCall("<parameter=city>\nRome\n</parameter>") : timeCall] }) })
+  const completion = await client.chat.completions.create({ model: QWEN, messages: hi, tools: [weatherTool, timeTool, newsTool], tool_choice: allowed, repair_tool_calls: true })
+  const repair = workers.of(QWEN)!.generations()[1]!
+  assert.deepEqual(repair.toolChoice, { mode: "required", names: ["get_weather", "get_news"] })
+  assert.equal(completion.choices[0]?.message.tool_calls?.[0]?.function.name, "get_weather")
+})
+
 test("tool-call repair runs before a stream's tool calls, and valid calls aren't repeated", async () => {
   const { llm: client, workers } = llm({
     reply: (request) =>
