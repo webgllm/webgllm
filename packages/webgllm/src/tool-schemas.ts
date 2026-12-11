@@ -125,8 +125,7 @@ export function mayBeString(tool: ToolSchema, schema: unknown, path: ReadonlySet
   return true
 }
 
-/** Whether a parameter is declared a string, its references followed (llama.cpp's Python-style check: quoted only then). */
-export function isString(tool: ToolSchema, schema: unknown): boolean {
-  const node = followed(tool.root, schema)
-  return isObject(node) && node.type === "string"
+/** Whether a parameter is declared `"type": "string"`, as llama.cpp's Python-style grammar checks it (quoted only then). */
+export function isString(_tool: ToolSchema, schema: unknown): boolean {
+  return isObject(schema) && schema.type === "string"
 }

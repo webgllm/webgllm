@@ -290,18 +290,43 @@ test("the vocabulary is read once per tokenizer", () => {
   assert.ok(vocab.whitespace.includes(10))
 })
 
-test("Python style: the call can't close before its required arguments, written before or after an optional one", async () => {
+test("Python style, as llama.cpp's python_style_tool_calls: any order, repeats, none required, values any Python or JSON value", async () => {
   const g = grammar("lfm2")
   g.observe(START)
   await write(g, ["[", "get_weather", "("])
   await g.ready()
-  assert.ok(!allowed(g.mask(), idOf(")")), "city is required")
-  await write(g, ["days", "=", "12"])
-  await g.ready()
-  assert.ok(!allowed(g.mask(), idOf(")")), "still no city")
-  await write(g, [", ", "city", "=", "'", "Oslo", "'"])
-  await g.ready()
+  // A tool with parameters takes at least one; none is required (the undeclared form still takes `get_weather()`).
   assert.ok(allowed(g.mask(), idOf(")")))
+  await write(g, ["days", "=", "'", "Oslo", "'", ", ", "days", "=", "[", "]"])
+  await g.ready()
+  assert.ok(allowed(g.mask(), idOf(")")), "days repeated, held to no schema")
+  await write(g, [", ", "city", "=", "'", "Oslo", "'", ")", "]", END])
+  // A string parameter is quoted; True, None and JSON literals go elsewhere.
+  const h = grammar("lfm2")
+  h.observe(START)
+  await write(h, ["[", "get_weather", "(", "days", "=", "True", ",", " ", "days", "=", "null", ")", "]", END])
+  // (Checked restricted to the offered tools: the undeclared form takes any value.)
+  const quotedOnly = new ToolCallGrammar({
+    format: "lfm2", tools: [weather], restricted: true, parallel: true, vocab: callVocab(tokenizer), start: START, end: END, eos: EOS, think: THINK, thinkEnd: THINK_END,
+    startsInThinking: false, json: async () => digits()
+  })
+  quotedOnly.observe(START)
+  await write(quotedOnly, ["[", "get_weather", "(", "city", "="])
+  await quotedOnly.ready()
+  assert.ok(!allowed(quotedOnly.mask(), "1".charCodeAt(0)), "city is a string: quoted")
+  assert.ok(allowed(quotedOnly.mask(), "'".charCodeAt(0)) && allowed(quotedOnly.mask(), '"'.charCodeAt(0)))
+  // A tool that wasn't offered may be called (llama.cpp's undeclared calls), unless the call is restricted to named tools.
+  const any = grammar("lfm2")
+  any.observe(START)
+  await write(any, ["[", "o", "t", "h", "e", "r", "(", "x", "=", "12", ")", "]", END])
+  const named = new ToolCallGrammar({
+    format: "lfm2", tools: [time], restricted: true, parallel: true, vocab: callVocab(tokenizer), start: START, end: END, eos: EOS, think: THINK, thinkEnd: THINK_END,
+    startsInThinking: false, json: async () => digits()
+  })
+  named.observe(START)
+  await write(named, ["["])
+  await named.ready()
+  assert.ok(!allowed(named.mask(), "o".charCodeAt(0)) && allowed(named.mask(), idOf("get_time")))
 })
 
 test("a parameter's references resolve against the whole tool, and a root $ref is followed to its object", async () => {
@@ -371,10 +396,10 @@ const realPieces = [
   "\"}]\n", "\"}]", "\"},", "\"},\n", "\"}", "\"}\n", "}]\n", "}]", "},", "}", "1", "1)", "1\n", "\"}])", "}])", "\"}]\n</parameter>", "\"}\n</",
   "[", "(", ")", "=", "]", ", ", "edit_cards(",
   "reply", "data", "patterned", "{\"", "message", "\":\"", "Done", ".\"}\n", ".\"", "[\"", "ab", "\"]\n", "\"]",
-  "=[{\"", "=[", "={\"", "=1", ">\n[{\"", ">\n[", "reply(", "=[],", "=1)", "other(", "f(", "f"
+  "=[{\"", "=[", "={\"", "=1", ">\n[{\"", ">\n[", "reply(", "=[],", "=1)", "other(", "f(", "f", ">\n{\""
 ]
 /** Pieces tokenize() writes only when asked (`extra`): one runs past the value into the next tag, as a BPE may have learned. */
-const longPieces = new Set(["\"}]\n</parameter>", "\"}\n</", "=[{\"", "=[", "={\"", "=1", ">\n[{\"", ">\n[", "=[],", "=1)"])
+const longPieces = new Set(["\"}]\n</parameter>", "\"}\n</", "=[{\"", "=[", "={\"", "=1", ">\n[{\"", ">\n[", "=[],", "=1)", ">\n{\""])
 const R_START = 400, R_END = 401, R_EOS = 402
 const realBytes: Array<Uint8Array> = []
 for (let b = 0; b < 256; b++) realBytes.push(Uint8Array.of(b))
@@ -547,7 +572,7 @@ test("a token may run from the call's text into a JSON value (`=[{\"`, `={\"`, `
   await writeCall(realGrammar("lfm3"), xmlCall, into)
 })
 
-test("a token runs into a JSON value only where the value may start with the rest of it", async () => {
+test("Python style: a value isn't held to its schema, so a token runs into any value (`={\"`, `=[`, `=1`)", async () => {
   const g = realGrammar("lfm2", [reply])
   g.observe(R_START)
   for (const id of tokenize("[reply(data")) {
@@ -556,9 +581,7 @@ test("a token runs into a JSON value only where the value may start with the res
   }
   await g.ready()
   const mask = g.mask()
-  assert.ok(allowed(mask, tokenize("={\"", ["={\""])[0]!), "data is an object")
-  assert.ok(!allowed(mask, tokenize("=[", ["=["])[0]!), "data is no array")
-  assert.ok(!allowed(mask, tokenize("=1", ["=1"])[0]!), "data is no number")
+  for (const piece of ["={\"", "=[", "=1"]) assert.ok(allowed(mask, tokenize(piece, [piece])[0]!), piece)
   g.dispose()
 })
 
@@ -575,10 +598,10 @@ test("a schema the constraint can't compile only fails once its value is written
     type: "function",
     function: { name: "other", description: "", parameters: { type: "object", required: ["data"], properties: { data: { type: "object", properties: { a: { type: "string" } }, unevaluatedProperties: false } } } }
   }
-  await writeCall(realGrammar("lfm2", [f, other]), `[f()]`)
-  const g = realGrammar("lfm2", [f, other])
+  await writeCall(realGrammar("lfm3", [f, other]), `\n<function=f>\n</function>\n`)
+  const g = realGrammar("lfm3", [f, other])
   g.observe(R_START)
-  for (const id of tokenize("[other(data=")) {
+  for (const id of tokenize("\n<function=other>\n<parameter=data>\n")) {
     await g.ready()
     g.observe(id)
   }
@@ -601,16 +624,16 @@ test("a value's schema is readied only where a token of the vocabulary goes into
   await writeCall(grammar("lfm3", [noop, ...others]), `\n<function=noop>\n</function>\n`)
   await writeCall(grammar("lfm2", [noop, ...others]), `[noop()]`)
   assert.deepEqual(compiled, [], "no token spans the call's text into another tool's parameter")
-  // Where one does (`={"` after `reply(data`), that value's schema alone is readied, before its value starts.
-  const g = grammar("lfm2", [reply, ...others])
+  // Where one does (`>\n{"` after `<parameter=data`), that value's schema alone is readied, before its value starts.
+  const g = grammar("lfm3", [reply, ...others])
   g.observe(R_START)
-  for (const id of tokenize("[reply(data")) {
+  for (const id of tokenize("\n<function=reply>\n<parameter=data")) {
     await g.ready()
     g.observe(id)
   }
   await g.ready()
   assert.equal(compiled.length, 1)
   assert.match(compiled[0]!, /message/)
-  assert.ok(allowed(g.mask(), tokenize("={\"", ["={\""])[0]!))
+  assert.ok(allowed(g.mask(), tokenize(">\n{\"", [">\n{\""])[0]!))
   g.dispose()
 })
