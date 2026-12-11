@@ -68,15 +68,17 @@ export function closesWithText(key: object, size: number, bytesOf: (id: number) 
 }
 
 /** By vocabulary: the tokens with a `>` (the only ones that can end an open) and their bytes, and the answers by `held`. */
-const openingRefused = new WeakMap<object, { candidates: Array<[number, Uint8Array]>; refused: Array<Array<number>> }>()
+const openingRefused = new WeakMap<object, { candidates: Array<[number, Uint8Array]>; refused: Array<Array<number>>; trailing: Array<Array<number>> }>()
 
 /**
  * The tokens that, after a reply whose text so far is the first `held`
  * bytes of a `<think>` written as text, would complete it: what LFM2's
  * reply reader opens a thought at (see createThinkingTracker's `opening`).
- * The vocabulary (`key`) is read once, for its tokens with a `>`.
+ * With `trailing`, only those with bytes after the tag: a thought's text in
+ * the token that opens it. The vocabulary (`key`) is read once, for its
+ * tokens with a `>`.
  */
-export function opensWithText(key: object, size: number, bytesOf: (id: number) => Uint8Array | undefined, held: number): Array<number> {
+export function opensWithText(key: object, size: number, bytesOf: (id: number) => Uint8Array | undefined, held: number, trailing = false): Array<number> {
   let known = openingRefused.get(key)
   if (!known) {
     const candidates: Array<[number, Uint8Array]> = []
@@ -84,14 +86,15 @@ export function opensWithText(key: object, size: number, bytesOf: (id: number) =
       const b = bytesOf(id)
       if (b?.includes(0x3e)) candidates.push([id, b])
     }
-    openingRefused.set(key, (known = { candidates, refused: [] }))
+    openingRefused.set(key, (known = { candidates, refused: [], trailing: [] }))
   }
-  const found = known.refused[held]
+  const answers = trailing ? known.trailing : known.refused
+  const found = answers[held]
   if (found) return found
   const rest = OPEN_BYTES.subarray(held)
   const refused: Array<number> = []
-  for (const [id, b] of known.candidates) if (b.length >= rest.length && rest.every((c, j) => b[j] === c)) refused.push(id)
-  return (known.refused[held] = refused)
+  for (const [id, b] of known.candidates) if (b.length >= rest.length + (trailing ? 1 : 0) && rest.every((c, j) => b[j] === c)) refused.push(id)
+  return (answers[held] = refused)
 }
 
 function partialBytes(bytes: Uint8Array, needle: Uint8Array) {

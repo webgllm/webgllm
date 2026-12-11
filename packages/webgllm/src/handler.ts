@@ -1632,7 +1632,7 @@ async function generate(request: GenerateRequest) {
   const untilCallEnd = (drafts: Array<number>) => {
     // (Nor where a structured answer's reasoning ends in the start of a close written as text: checked token by token.)
     // (Nor while a refused thought could still open in text: each token's mask takes out what would complete it.)
-    if (grammar?.holding || (structured && !structured.answering && thought.closing > 0) || (thinkRefused && thought.opening !== null)) return []
+    if (grammar?.holding || (structured && !structured.answering && thought.closing > 0) || openingRefusal() !== null) return []
     const opens = grammar ? drafts.indexOf(callStart as number) : -1
     if (opens >= 0) drafts = drafts.slice(0, opens)
     if (called) return drafts
@@ -1713,17 +1713,26 @@ async function generate(request: GenerateRequest) {
   // (p.until(think_end | p.token("<tool_call>"))), so only `</think>` closes it. (Its `</think>` is its token alone.)
   const callMarker = callOpens && tokenizer.specialTokens.toolCall !== null ? [tokenizer.specialTokens.toolCall] : []
   const closingRefused = () => callOpens ? callMarker : closesWithText(tokenizer, vocab, (t) => tokenizer.isSpecial(t) ? undefined : tokenizer.tokenBytes(t), thought.closing)
-  // Once `<think>` is refused (see refuseThinkOnceEnded), a reply that can still open a thought in text (LFM2's tags
-  // are text, read at the reply's start in any tokens) can't complete a `<think>` there either: the tokens with
-  // which the tracker, as the reply reader, would open one are taken out of the mask.
-  let unopened: { held: number; from: Uint32Array | null; mask: Uint32Array } | undefined
+  // While a reply can still open a thought in text (LFM2's tags are text, read at the reply's start in any tokens),
+  // the tokens with which the tracker, as the reply reader, would open one the budget can't take are taken out of
+  // the mask. Once `<think>` is refused (see refuseThinkOnceEnded): every token that completes a `<think>`. With a
+  // budget of 0 not yet ended (thinking off, a template that leaves the thought out): those with text after the tag,
+  // a thought's text the budget would have to close before it (the tag alone is closed at once, as its token is).
+  const openingRefusal = () => {
+    const held = thought.opening
+    if (held === null || !thinkingBudget) return null
+    if (thinkRefused) return { held, trailing: false }
+    return thinkingBudget.limit === 0 && !thinkingBudget.ended ? { held, trailing: true } : null
+  }
+  let unopened: { held: number; trailing: boolean; from: Uint32Array | null; mask: Uint32Array } | undefined
   const withoutOpening = (mask: Uint32Array | null) => {
-    const held = thinkRefused ? thought.opening : null
-    if (held === null) return mask
-    if (unopened?.held !== held || unopened.from !== mask) {
+    const refusal = openingRefusal()
+    if (refusal === null) return mask
+    const { held, trailing } = refusal
+    if (unopened?.held !== held || unopened.trailing !== trailing || unopened.from !== mask) {
       const out = mask ? mask.slice() : new Uint32Array(Math.ceil(vocab / 32)).fill(0xffffffff)
-      for (const t of opensWithText(tokenizer, vocab, (t) => tokenizer.isSpecial(t) ? undefined : tokenizer.tokenBytes(t), held)) out[t >>> 5] &= ~(1 << (t & 31))
-      unopened = { held, from: mask, mask: out }
+      for (const t of opensWithText(tokenizer, vocab, (t) => tokenizer.isSpecial(t) ? undefined : tokenizer.tokenBytes(t), held, trailing)) out[t >>> 5] &= ~(1 << (t & 31))
+      unopened = { held, trailing, from: mask, mask: out }
     }
     return unopened.mask
   }
