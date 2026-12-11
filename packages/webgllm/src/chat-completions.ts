@@ -687,12 +687,13 @@ export async function planRepairs(
  * a note on what was wrong, and a call required, held to the tools as it's
  * written (see tool-call-grammar.ts). The draft keeps what the model got
  * right (calling from the bare prompt loses it), and appending keeps the
- * prompt's cache. Stop strings don't
- * apply to a call, and thinking closes at once where the model takes a
- * budget: it already thought in the reply being repaired.
+ * prompt's cache. The caller's stop strings
+ * apply, as to any reply (llama.cpp's server applies them to all text), and
+ * thinking closes at once where the model takes a budget: it already
+ * thought in the reply being repaired.
  */
 export function repairRequest(plan: CompletionPlan, repair: ToolRepair): GenerateFields {
-  const { stop: _stop, thinkingBudgetTokens: _budget, ...rest } = plan.generate
+  const { thinkingBudgetTokens: _budget, ...rest } = plan.generate
   const meta = modelMeta(plan.model)
   const names = plan.generate.tools.map((t) => t.function.name).join(", ")
   const attempt: ChatMessage =

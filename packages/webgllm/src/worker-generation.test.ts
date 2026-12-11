@@ -222,10 +222,10 @@ test("a stop sequence ends the reply before it, and is never sent", async () => 
   assert.equal(text(s.messages), "Hello world")
   assert.equal(done(s.messages).finishReason, "stop")
   assert.equal(done(s.messages).stats.outputTokens, 3)
-  // Not in the thinking.
+  // In the thinking too, as llama.cpp's server matches all the text.
   const t = scripted([THINK, id(" STOP"), THINK_END, id("\n\n"), id("Hello"), id(" STOP"), id(" more")])
   await t.generate(request({ stop: [" STOP"], thinking: true }))
-  assert.equal(text(t.messages), "<think> STOP</think>\n\nHello")
+  assert.equal(text(t.messages), "<think>")
   // A held-back partial match that doesn't complete is sent at the end.
   const u = scripted([id("Hello"), id(" STOP")])
   await u.generate(request({ stop: [" STOPPED"] }))
@@ -486,20 +486,13 @@ test("a session too long for the model fails with context-length-exceeded", asyn
     (error as { code?: string }).code === "context-length-exceeded")
 })
 
-test("stop sequences don't apply inside a structured answer: it stays valid JSON", async () => {
+test("stop sequences apply inside a structured answer too, as llama.cpp's server applies them", async () => {
   const schema = { type: "object", properties: { city: { type: "string" } }, required: ["city"] }
-  for (const stop of [["{"], ["}"], ["Oslo"]]) {
-    const j = jsonConstraint(id("}"))
-    const s = scripted([...json], { constraint: () => j.constraint })
-    await s.generate(request({ outputSchema: schema, stop }))
-    assert.equal(text(s.messages), "{\"city\":\"Oslo\"}", `stop ${JSON.stringify(stop)}`)
-    assert.equal(done(s.messages).finishReason, "stop")
-  }
-  // Thinking before it is still sent as written.
   const j = jsonConstraint(id("}"))
-  const t = scripted([id(" hm"), THINK_END, ...json], { constraint: () => j.constraint })
-  await t.generate(request({ outputSchema: schema, stop: ["{"], thinking: true }))
-  assert.equal(text(t.messages), "<think> hm</think>{\"city\":\"Oslo\"}")
+  const s = scripted([...json], { constraint: () => j.constraint })
+  await s.generate(request({ outputSchema: schema, stop: ["\"Oslo\""] }))
+  assert.equal(text(s.messages), "{\"city\":")
+  assert.equal(done(s.messages).finishReason, "stop")
 })
 
 test("the repetition penalty counts the prompt's last tokens, as llama.cpp does", async () => {

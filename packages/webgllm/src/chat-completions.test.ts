@@ -469,7 +469,7 @@ test("planRepairs: valid calls pass; bad arguments, unknown tools and unparsed m
   assert.deepEqual(await planRepairs([{ name: "odd", args: { a: 1 } }], undefined, [odd]), [])
 })
 
-test("repairRequest appends the failed call and a note, drops stop strings and closes thinking", () => {
+test("repairRequest appends the failed call and a note, keeps stop strings and closes thinking", () => {
   const qwen = planCompletion({ model: "unsloth/Qwen3.5-2B-GGUF", messages: hi, tools: [weatherTool], stop: ["END"], reasoning: { effort: "high", max_tokens: 300 } })
   const draft = { name: "get_weather", args: { town: "Paris" } }
   const request = repairRequest(qwen, { index: 0, problem: "invalid-arguments", choice: { name: "get_weather" }, draft })
@@ -481,7 +481,7 @@ test("repairRequest appends the failed call and a note, drops stop strings and c
   assert.match(String(note?.content ?? ""), /get_weather/)
   assert.deepEqual(request.tools, qwen.generate.tools)
   assert.deepEqual(request.toolChoice, { name: "get_weather" })
-  assert.equal(request.stop, undefined)
+  assert.deepEqual(request.stop, ["END"], "the caller's stops apply, as llama.cpp applies them to all text")
   assert.equal(request.thinkingBudgetTokens, 0)
   assert.equal(request.thinking, true)
   // Thinking off stays off, with no budget.

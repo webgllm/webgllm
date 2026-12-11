@@ -1724,9 +1724,8 @@ async function generate(request: GenerateRequest) {
     })
   }
 
-  // Stop sequences end the answer (see stop-sequences.ts), but not inside a
-  // constrained answer: the schema ends it, and a stop string cut from it
-  // would leave JSON that fails the schema.
+  // Stop sequences end the reply wherever they appear (see stop-sequences.ts),
+  // in a constrained answer too, as llama.cpp's server applies them.
   const stopFilter = createStopFilter(request.stop)
   let stopHit = false
   let sawEos = false
@@ -1736,17 +1735,10 @@ async function generate(request: GenerateRequest) {
   let callTail = ""
   let callOpen = false
   const callReader = called ? undefined : createThinkingSplitter({ format })
-  let unfiltered = false
   /** Sends reply text; false once a stop sequence ended the reply. */
-  const send = (text: string, constrained = false) => {
-    if (constrained && stopFilter && !unfiltered) {
-      // What the filter holds back (whitespace after the thinking) first.
-      const held = stopFilter.flush()
-      if (held) postText(held)
-      unfiltered = true
-    }
+  const send = (text: string) => {
     track(text)
-    if (!stopFilter || unfiltered) {
+    if (!stopFilter) {
       postText(text)
       return true
     }
@@ -1779,8 +1771,6 @@ async function generate(request: GenerateRequest) {
   // Writes out a token of the reply; false once the reply is over.
   const emit = (t: number) => {
     stats.outputTokens++
-    // (Whether this token is the answer's, before it may close the thinking.)
-    const constrained = !!structured?.answering
     // (The token's text as the reply reader gets it, special tokens' included: the grammar reads thinking from it.)
     const text = t === eos ? "" : decoder.push(t)
     // The thinking as the reply reader reads it: where a close written in
@@ -1824,7 +1814,7 @@ async function generate(request: GenerateRequest) {
         callTail = callTail.slice(-32)
       }
     }
-    if (text && !send(text, constrained)) return false
+    if (text && !send(text)) return false
     return stats.outputTokens < maxTokens
   }
   let going = emit(token)
@@ -1949,8 +1939,8 @@ async function generate(request: GenerateRequest) {
   // A guess still pending is for a token that wasn't drawn.
   engine.dropGuess()
   const rest = decoder.flush()
-  if (rest && !stopHit) send(rest, !!structured?.answering)
-  const held = stopHit || unfiltered ? "" : stopFilter?.flush()
+  if (rest && !stopHit) send(rest)
+  const held = stopHit ? "" : stopFilter?.flush()
   if (held) postText(held)
   // What's left: tokens whose text never made a message (an unfinished
   // character's); after a stop sequence, nothing past it.
@@ -1983,7 +1973,8 @@ async function generate(request: GenerateRequest) {
     model.claimed = engine.gpu.bytes
     void claimMemory(model.model, model.claimed)
   }
-  if (structured && !stopped.has(id) && !structured.complete) {
+  // (A stop sequence the caller set may end it first, as in llama.cpp: the text is what it is.)
+  if (structured && !stopped.has(id) && !stopHit && !structured.complete) {
     throw new Error("Structured output was truncated before the JSON Schema was satisfied (output token or context limit).")
   }
   // "length": maxTokens or the context ended it, not its end-of-turn token,
