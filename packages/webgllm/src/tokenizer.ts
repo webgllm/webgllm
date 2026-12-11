@@ -442,6 +442,8 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
    * that takes only parts, as given for one that takes both), and a
    * template without a system role gets the first message, if it's a system
    * one, merged into the next with "\n", or dropped when it's the only one.
+   * Past calls' arguments are as the template reads them, and the LFM2
+   * handler's templates get the thinking as `thinking` too.
    */
   const prepare = (messages: Array<ChatMessage>): Array<ChatMessage> => {
     const { stringContent, typedContent, objectArguments } = caps()
@@ -453,6 +455,8 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
       }
       return m
     }).map((m): ChatMessage => {
+      // The LFM2/LFM2.5 handler copies the thinking to `thinking`, which LFM2.5's templates read (common/parsers/lfm2.cpp).
+      if (handler === "lfm2" && typeof m.reasoning_content === "string" && m.reasoning_content) m = { ...m, thinking: m.reasoning_content }
       if (!m.tool_calls?.length) return m
       // Arguments as the template reads them (func_args_not_string): parsed where it reads objects, else the JSON text.
       return {

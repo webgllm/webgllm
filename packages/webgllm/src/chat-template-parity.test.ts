@@ -199,3 +199,24 @@ test("past calls' arguments: parsed for templates that read objects, as text for
   assert.equal(plain.applyChatTemplate([user, turn('{"city": "Oslo"}')]), '[{"city": "Oslo"}]')
   assert.equal(plain.applyChatTemplate([user, turn({ city: "Oslo" })]), '[{"city":"Oslo"}]')
 })
+
+test("the LFM2/LFM2.5 handler's templates get the thinking as `thinking` too, as llama.cpp's handler copies it", () => {
+  const source = "{# List of tools: #}{% for m in messages %}[{{ m.thinking }}|{{ m.reasoning_content }}]{% endfor %}"
+  const chat: Array<ChatMessage> = [{ role: "user", content: "Hi" }, { role: "assistant", content: "Hello", reasoning_content: "Greet." }]
+  assert.equal(withSource(source).applyChatTemplate(chat), "[|][Greet.|Greet.]")
+  // Other handlers' templates get reasoning_content alone.
+  assert.equal(withSource(source.replace("List of tools: ", "")).applyChatTemplate(chat), "[|][|Greet.]")
+})
+
+test("the handler llama.cpp picks for each template", async () => {
+  const { templateHandlerOf } = await import("./tokenizer.js")
+  const source = (url: string) => (hub as Record<string, { body: unknown }>)[url]?.body as string
+  const lfm2 = "https://huggingface.co/LiquidAI/LFM2-1.2B-Tool/resolve/main/chat_template.jinja"
+  const vl = "https://huggingface.co/LiquidAI/LFM2.5-VL-1.6B-ONNX/resolve/main/chat_template.jinja"
+  assert.equal(templateHandlerOf(source(lfm2)), "lfm2")
+  assert.equal(templateHandlerOf(source(TEMPLATES.lfm25)), "lfm2")
+  assert.equal(templateHandlerOf(source(TEMPLATES.lfm25Onnx)), "lfm2")
+  assert.equal(templateHandlerOf(source(TEMPLATES.lfm3)), "qwen3-coder")
+  assert.equal(templateHandlerOf(source(TEMPLATES.qwen)), "qwen3-coder")
+  assert.equal(templateHandlerOf(source(vl)), "auto")
+})
