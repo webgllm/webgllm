@@ -5,7 +5,8 @@
  * - LFM3 and Qwen3.5: `<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n</tool_call>`
  */
 import type { ChatTool } from "./tokenizer.js"
-import { mayBeString, toolSchema } from "./tool-schemas.js"
+import { toolSchema, valueTypes } from "./tool-schemas.js"
+import type { ToolSchema, ValueType } from "./tool-schemas.js"
 
 /**
  * A call as parsed. `partial`: the call was cut off (the reply ran out of
@@ -98,13 +99,109 @@ export function parseValue(raw: string): unknown {
   return s
 }
 
-/** An LFM3 XML parameter's value: JSON if it parses, else the text as it is. */
-export function parseXmlValue(raw: string): unknown {
-  try {
-    return JSON.parse(raw)
-  } catch {
-    return raw
+/**
+ * A Python or JSON value's text as JSON, as llama.cpp's
+ * normalize_quotes_to_json (common/chat-peg-parser.cpp) writes a call's
+ * argument: single-quoted strings double-quoted, raw control characters in
+ * strings escaped, True / False / None as true / false / null outside
+ * strings (a prefix of one as the same prefix, for text still streaming);
+ * the rest, spacing included, as written.
+ */
+export function normalizeQuotesToJson(input: string) {
+  let out = ""
+  let single = false
+  let double = false
+  const word = (c: string | undefined) => !!c && /[A-Za-z0-9_]/.test(c)
+  for (let i = 0; i < input.length; i++) {
+    const c = input[i] as string
+    if (c === "\\" && i + 1 < input.length) {
+      const next = input[i + 1] as string
+      if (single && next === "'") out += "'"
+      else if (single && next === '"') out += '\\"'
+      else out += c + next
+      i++
+      continue
+    }
+    if ((single || double) && c.charCodeAt(0) < 0x20) {
+      out += JSON.stringify(c).slice(1, -1)
+      continue
+    }
+    if (c === '"') {
+      if (single) out += '\\"'
+      else {
+        double = !double
+        out += c
+      }
+    } else if (c === "'") {
+      if (double) out += c
+      else {
+        single = !single
+        out += '"'
+      }
+    } else if (!single && !double && (c === "T" || c === "F" || c === "N") && !word(input[i - 1])) {
+      let n = 0
+      while (i + n < input.length && word(input[i + n])) n++
+      const token = input.slice(i, i + n)
+      const literal = [["True", "true"], ["False", "false"], ["None", "null"]].find(([py]) => py!.slice(0, n) === token)
+      if (literal) {
+        out += literal[1]!.slice(0, n)
+        i += n - 1
+      } else out += c
+    } else out += c
   }
+  return out
+}
+
+/** What a JSON value (`JSON.parse`'s) of `types` may be. */
+function ofTypes(value: unknown, types: ReadonlySet<ValueType>) {
+  if (value === null) return types.has("null")
+  if (Array.isArray(value)) return types.has("array")
+  if (typeof value === "boolean") return types.has("boolean")
+  if (typeof value === "number") return types.has("number") || types.has("integer")
+  return typeof value === "object" && types.has("object")
+}
+
+/**
+ * An XML parameter's value, from its text between `<parameter=KEY>` and
+ * `\n</parameter>\n`, as llama.cpp's qwen3-coder parser
+ * (common/parsers/qwen3-coder.cpp) reads it by the parameter's types: none
+ * a string, a newline and then JSON; only a string, the text with one
+ * leading newline left out; a string or others, a newline and JSON of those
+ * others (no JSON string) where the text is that, otherwise the string.
+ * `json` is the value's JSON as the arguments write it: a JSON value as the
+ * model wrote it (quotes normalized), a string escaped.
+ */
+export function readXmlValue(raw: string, types: ReadonlySet<ValueType>): { value: unknown; json: string } {
+  const string = () => {
+    const value = raw.startsWith("\n") ? raw.slice(1) : raw
+    return { value, json: JSON.stringify(value) }
+  }
+  const json = raw.startsWith("\n") ? raw.slice(1) : raw
+  const others = new Set([...types].filter((t) => t !== "string"))
+  // (The JSON alternative is followed by the closing tag at once: no whitespace around it.)
+  if (others.size && raw.startsWith("\n") && json.trim() === json && json) {
+    try {
+      const value = JSON.parse(json)
+      if (!types.has("string") || ofTypes(value, others)) return { value, json: normalizeQuotesToJson(json) }
+    } catch {
+      // Not JSON: text.
+    }
+  }
+  if (!types.has("string")) {
+    // Held to its schema by the grammar; text the model wrote otherwise (an unconstrained reply).
+    try {
+      return { value: JSON.parse(json), json: normalizeQuotesToJson(json) }
+    } catch {
+      return { value: json, json: JSON.stringify(json) }
+    }
+  }
+  return string()
+}
+
+/** The types an XML parameter's value is read by: the declared parameter's, or any for one the tool doesn't declare. */
+export function xmlValueTypes(tool: ToolSchema | undefined, key: string): Set<ValueType> {
+  const declared = tool?.properties.find(([k]) => k === key)
+  return tool && declared ? valueTypes(tool, declared[1]) : valueTypes({ name: "", root: {}, properties: [], required: [] }, {})
 }
 
 /** After an argument's value: the next argument (`, name=`), or the call's end. */
@@ -255,17 +352,27 @@ export function firstOf(text: string, from: number, needles: ReadonlyArray<strin
  * → calls, and where the block ends (past `</tool_call>`, or the text's
  * end). Null where it isn't XML (no `<function=` before its end).
  *
- * A parameter's value runs to its `</parameter>`, so it may hold any other
- * tag, as the grammar lets it (one newline after the opening tag and one
- * before the closing one aren't the value's). A value whose parameter may
- * be a string is the text as written, as llama.cpp reads it (`123` stays
- * "123" for a string); any other is JSON where it parses. A reply that ends
- * inside a value: with `cut` (out of tokens), the call is the one it cut off
- * (see ParsedToolCall.partial); otherwise the value is what was written.
+ * A parameter's value runs to its `\n</parameter>\n`, as llama.cpp's
+ * parser reads it, so it may hold any other tag (an unconstrained value
+ * without that newline ends at its `</parameter>`). It's read by the
+ * parameter's types (see readXmlValue). A reply that ends inside a value:
+ * with `cut` (out of tokens), the call is the one it cut off (see
+ * ParsedToolCall.partial); otherwise the value is what was written.
  */
 const FUNCTION_TAG = /<function=([^>\n]+)>/y
-const PARAMETER_TAG = /<parameter=([^>\n]+)>\n?/y
+const PARAMETER_TAG = /<parameter=([^>\n]+)>/y
 const JSON_BLOCK = /\s*\{/y
+export const PARAMETER_CLOSE = "\n</parameter>\n"
+
+/** Where a parameter's value starting at `start` ends, and where the text after its closing tag starts; null where neither is written. */
+export function parameterEnd(text: string, start: number) {
+  const close = text.indexOf(PARAMETER_CLOSE, start)
+  if (close >= 0) return { end: close, after: close + PARAMETER_CLOSE.length }
+  const loose = text.indexOf("</parameter>", start)
+  if (loose < 0) return null
+  const end = text[loose - 1] === "\n" && loose > start ? loose - 1 : loose
+  return { end, after: loose + "</parameter>".length }
+}
 
 function readXmlBlock(text: string, from: number, cut: boolean, tools: ReadonlyArray<ChatTool>) {
   const calls: Array<ParsedToolCall> = []
@@ -287,10 +394,6 @@ function readXmlBlock(text: string, from: number, cut: boolean, tools: ReadonlyA
     const name = (tagMatch[1] as string).trim()
     const offered = tools.find((t) => t.function.name === name)
     const tool = offered && toolSchema(offered)
-    const valueOf = (key: string, raw: string) => {
-      const declared = tool?.properties.find(([k]) => k === key)
-      return tool && declared && mayBeString(tool, declared[1]) ? raw : parseXmlValue(raw)
-    }
     const args: Record<string, unknown> = {}
     const written: Array<string> = []
     let open: { key: string; raw: string } | null = null
@@ -316,28 +419,30 @@ function readXmlBlock(text: string, from: number, cut: boolean, tools: ReadonlyA
       }
       const key = param[1].trim()
       const start = part.at + param[0].length
-      const close = text.indexOf("</parameter>", start)
-      if (close < 0) {
+      const close = parameterEnd(text, start)
+      if (!close) {
         open = { key, raw: text.slice(start) }
         pos = text.length
         break
       }
-      const raw = text.slice(start, close)
-      const value = valueOf(key, raw.endsWith("\n") ? raw.slice(0, -1) : raw)
-      args[key] = value
-      written.push(`${JSON.stringify(key)}:${JSON.stringify(value)}`)
-      pos = close + "</parameter>".length
+      const read = readXmlValue(text.slice(start, close.end), xmlValueTypes(tool, key))
+      args[key] = read.value
+      written.push(`${JSON.stringify(key)}:${read.json}`)
+      pos = close.after
     }
     const call: ParsedToolCall = { name, args }
     if (!ended && cut) {
       // The parameter it was writing, if any: its value so far, as an open string.
-      if (open) written.push(`${JSON.stringify(open.key)}:${JSON.stringify(open.raw).slice(0, -1)}`)
+      if (open) {
+        const raw = open.raw.startsWith("\n") ? open.raw.slice(1) : open.raw
+        written.push(`${JSON.stringify(open.key)}:${JSON.stringify(raw).slice(0, -1)}`)
+      }
       call.partial = `{${written.join(",")}`
     } else {
       if (open) {
-        const value = valueOf(open.key, open.raw)
-        args[open.key] = value
-        written.push(`${JSON.stringify(open.key)}:${JSON.stringify(value)}`)
+        const read = readXmlValue(open.raw.endsWith("\n") ? open.raw.slice(0, -1) : open.raw, xmlValueTypes(tool, open.key))
+        args[open.key] = read.value
+        written.push(`${JSON.stringify(open.key)}:${read.json}`)
       }
       call.json = `{${written.join(",")}}`
     }

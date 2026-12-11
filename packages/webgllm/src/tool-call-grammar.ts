@@ -419,7 +419,9 @@ function xmlCall(tools: Array<Tool>, end: number): State {
         ? { k: "until", suffix: enc("\n</parameter>\n"), m: 0, next: after }
         : { k: "json", schema: jsonSchema(tool, schema), next: () => lit("\n</parameter>\n", after) }
     }
-    const open = ([name, schema]: [string, unknown]) => ({ text: `<parameter=${name}>\n`, next: () => value(name, schema) })
+    // A value that may be a string: raw text from the tag on (its leading newline optional, as llama.cpp's
+    // grammar writes it); any other: a newline, then JSON.
+    const open = ([name, schema]: [string, unknown]) => ({ text: mayBeString(tool, schema) ? `<parameter=${name}>` : `<parameter=${name}>\n`, next: () => value(name, schema) })
     const required = tool.required.find((r) => !used.includes(r))
     if (required !== undefined) return pick([open(tool.properties.find(([name]) => name === required)!)])
     return pick([

@@ -73,7 +73,7 @@ test("an XML call's string values go out as they're written, other values once w
   assert.deepEqual(r.live[0], { index: 0, id: "call_0", type: "function", function: { name: "write_note", arguments: "{" } })
   // The title arrives in many pieces, before the call ends.
   assert.ok(r.live.filter((p) => p.function.arguments && !p.id).length > 10)
-  assert.equal(r.live.map((p) => p.function.arguments).join(""), '{"title":"Say \\"hi\\" </b> \\\\ {x}","count":3,"tags":["a","b"],"body":"line one\\nline two\\n"}')
+  assert.equal(r.live.map((p) => p.function.arguments).join(""), '{"title":"Say \\"hi\\" </b> \\\\ {x}","count":3,"tags":["a", "b"],"body":"line one\\nline two\\n"}')
   assertSame(raw)
 })
 

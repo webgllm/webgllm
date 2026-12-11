@@ -252,6 +252,14 @@ test("XML: a call to an offered tool, required parameters first, strings raw, ot
   assert.ok(allowed(one.mask(), EOS) && !allowed(one.mask(), START), "one call only")
 })
 
+test("XML: a string value needn't start with a newline; a JSON value does (llama.cpp's grammar)", async () => {
+  const g = grammar("lfm3")
+  g.observe(START)
+  await write(g, ["\n<function=", "get_weather", ">\n", "<parameter=", "city", ">", "Oslo", "\n</parameter>\n", "<parameter=", "days", ">"])
+  await g.ready()
+  assert.ok(!allowed(g.mask(), "1".charCodeAt(0)) && allowed(g.mask(), 10))
+})
+
 test("XML: no tool that wasn't offered, no parameter it doesn't have", async () => {
   const g = grammar("lfm3", true, [time])
   g.observe(START)

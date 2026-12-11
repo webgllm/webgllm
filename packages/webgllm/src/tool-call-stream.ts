@@ -16,8 +16,8 @@
  */
 import type { ChatCompletionChunkToolCall } from "./openai.js"
 import type { ChatTool } from "./tokenizer.js"
-import { firstOf as first, parseValue, parseXmlValue } from "./tool-calls.js"
-import { mayBeString, toolSchema } from "./tool-schemas.js"
+import { firstOf as first, PARAMETER_CLOSE, parseValue, readXmlValue, xmlValueTypes } from "./tool-calls.js"
+import { toolSchema } from "./tool-schemas.js"
 
 /** A call as it has gone out so far. `closed`: all its arguments have. */
 export type StreamedCall = { id: string; name: string; arguments: string; closed: boolean }
@@ -27,7 +27,6 @@ const XML_END = "</tool_call>"
 const PY_START = "<|tool_call_start|>"
 const PY_END = "<|tool_call_end|>"
 const FUNCTION_END = "</function>"
-const PARAMETER_END = "</parameter>"
 
 /**
  * After a Python string's closing quote: the next argument, the call's end,
@@ -107,14 +106,11 @@ export function createToolCallStreamer(options: {
   }
   /** The text before this call's arguments: a comma after the first. */
   const comma = () => ((calls[calls.length - 1]?.arguments.length ?? 0) > 1 ? "," : "")
-  const isString = (key: string) => {
+  /** The types the open call's parameter `key` is read by (see readXmlValue). */
+  const typesOf = (key: string) => {
     const offered = options.tools.find((t) => t.function.name === calls[calls.length - 1]?.name)
-    if (!offered) return false
-    const tool = toolSchema(offered)
-    const declared = tool.properties.find(([name]) => name === key)
-    return declared !== undefined && mayBeString(tool, declared[1])
+    return xmlValueTypes(offered && toolSchema(offered), key)
   }
-
   /** One step of reading `m`; false when it needs more text. */
   const step = (): boolean => {
     switch (state.at) {
@@ -190,35 +186,35 @@ export function createToolCallStreamer(options: {
         // The value starts after one newline, if there is one.
         if (after >= m.length) return false
         const key = tag[1].trim()
-        const start = m[after] === "\n" ? after + 1 : after
-        const string = isString(key)
+        // Only a string goes out as it's written: a value that may be JSON is read once whole (see readXmlValue).
+        const types = typesOf(key)
+        const string = types.size === 1 && types.has("string")
+        const start = string && m[after] === "\n" ? after + 1 : after
         if (string) send(`${comma()}${JSON.stringify(key)}:"`)
         state = { at: "parameter", key, string, start, sent: start }
         pos = start
         return true
       }
       case "parameter": {
-        // The value runs to its closing tag: it may hold any other (see parseToolCalls).
-        const found = first(m, pos, [PARAMETER_END])
+        // The value runs to its `\n</parameter>\n`: it may hold any other tag (see parseToolCalls).
+        const found = first(m, pos, [PARAMETER_CLOSE])
         if (found) {
-          // One newline before the closing tag isn't the value's.
           const raw = valueParts.join("") + m.slice(state.start, found.at)
           valueParts = []
-          const value = raw.endsWith("\n") ? raw.slice(0, -1) : raw
-          if (state.string) send(`${escaped(value.slice(state.sent - state.start))}"`)
-          else send(`${comma()}${JSON.stringify(state.key)}:${JSON.stringify(parseXmlValue(value))}`)
-          pos = found.at + PARAMETER_END.length
+          if (state.string) send(`${escaped(raw.slice(state.sent - state.start))}"`)
+          else send(`${comma()}${JSON.stringify(state.key)}:${readXmlValue(raw, typesOf(state.key)).json}`)
+          pos = found.at + PARAMETER_CLOSE.length
           state = { at: "function" }
           return true
         }
         if (state.string) {
-          const end = whole(m, held(m, state.sent, [`\n${PARAMETER_END}`, PARAMETER_END]))
+          const end = whole(m, held(m, state.sent, [PARAMETER_CLOSE]))
           if (end > state.sent) {
             send(escaped(m.slice(state.sent, end)))
             state.sent = end
           }
         }
-        pos = Math.max(state.start, m.length - `\n${PARAMETER_END}`.length)
+        pos = Math.max(state.start, m.length - PARAMETER_CLOSE.length)
         return false
       }
 
