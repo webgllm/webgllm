@@ -82,7 +82,7 @@ export type RunTimings = {
   draftsKept?: number
   /** Thinking content tokens, excluding opening and closing markers. */
   thinkingTokens?: number
-  /** Requested thinking ceiling; omitted when generation is unbudgeted. */
+  /** Thinking ceiling (0 with thinking off, see `thinkingBudgetTokens` in the request); omitted when generation is unbudgeted. */
   thinkingBudgetTokens?: number
   thinkingBudgetExhausted?: boolean
 }
@@ -178,7 +178,7 @@ export type WorkerRequest =
        * it (see the tokenizer's `reasoningEffort` option).
        */
       reasoningEffort?: string
-      /** Close thinking at this many content tokens, then continue the answer. */
+      /** Close thinking at this many content tokens, then continue the answer. With `thinking: false`, 0 whatever is set. */
       thinkingBudgetTokens?: number
       /** JSON Schema enforced during answer token selection. */
       outputSchema?: object

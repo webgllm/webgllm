@@ -490,10 +490,31 @@ test("Qwen3.5's generation prompt ends <think>\\n: the newline spends a token, a
   assert.equal(text(zero.messages), "<think>a</think>Hello")
 })
 
-test("with thinking off, a thought the model opens itself is held to the budget", async () => {
-  const s = scripted([], { ranked: [[THINK], [id("a")], [id("b")], [id("Hello")]], prompt: [2, 20, THINK, THINK_END] })
-  await s.generate(request({ thinking: false, thinkingBudgetTokens: 1 }))
-  assert.equal(text(s.messages), "<think>a</think>Hello")
+test("with thinking off, a thought the model opens itself closes at once, whatever budget the request names (a deliberate deviation from llama.cpp)", async () => {
+  // LFM3 with thinking off: its template ends <think></think>, and it sometimes writes a <think> of its own.
+  // llama.cpp master runs no budget for it (none is asked for) and reads that thought into the answer; here off is off.
+  for (const thinkingBudgetTokens of [undefined, 1, 64])
+    for (const speculative of [false, true]) {
+      const label = `budget ${thinkingBudgetTokens}, speculative ${speculative}`
+      const s = scripted([], { ranked: [[THINK], [id("a")], [id("Hello")], [id(" world")]], prompt: [2, 20, THINK, THINK_END], drafting: speculative })
+      await s.generate(request({ thinking: false, speculative, ...(thinkingBudgetTokens !== undefined && { thinkingBudgetTokens }) }))
+      assert.equal(text(s.messages), "<think></think>Hello world", label)
+      const { stats } = done(s.messages)
+      assert.equal(stats.thinkingTokens, 0, label)
+      assert.equal(stats.thinkingBudgetTokens, 0, label)
+      assert.equal(stats.thinkingBudgetExhausted, true, label)
+    }
+  // A reply that opens no thought is as the model writes it: nothing is forced.
+  const plain = scripted([id("Hello"), id(" world")], { prompt: [2, 20, THINK, THINK_END] })
+  await plain.generate(request({ thinking: false }))
+  assert.equal(text(plain.messages), "Hello world")
+  assert.equal(done(plain.messages).stats.thinkingBudgetExhausted, false)
+  // Thinking unset (the template's default) or on, with no budget, a thought runs as the model writes it.
+  for (const thinking of [undefined, true]) {
+    const s = scripted([THINK, id("a"), THINK_END, id("Hello")], { prompt: [2, 20, THINK, THINK_END] })
+    await s.generate(request({ thinking }))
+    assert.equal(text(s.messages), "<think>a</think>Hello", `thinking ${thinking}`)
+  }
 })
 
 test("a zero budget with a required call: the call comes right after the close", async () => {
@@ -613,9 +634,10 @@ test("with thinking switched off, the reply may still write the thinking markers
 })
 
 test("the thinking's tokens are counted without a budget too, as the reply reader reads the thinking", async () => {
-  // Thinking off, a thought the reply opens itself at its start: one token of thinking.
+  // (Thinking off holds a thought to a budget of 0, which counts it: see above. Here thinking is unset, the template's default.)
+  // A thought the reply opens itself at its start: one token of thinking.
   const off = scripted([THINK, id(" hm"), THINK_END, id("Hello")])
-  await off.generate(request({ thinking: false }))
+  await off.generate(request({ thinking: undefined }))
   assert.equal(done(off.messages).stats.thinkingTokens, 1)
   // Thinking on, no budget.
   const on = scripted([THINK, id(" hm"), id(" hm"), THINK_END, id("Hello")])
@@ -623,18 +645,18 @@ test("the thinking's tokens are counted without a budget too, as the reply reade
   assert.equal(done(on.messages).stats.thinkingTokens, 2)
   // A closing tag written as ordinary tokens is the thought's text (llama.cpp matches the </think> token): the thought goes on.
   const split = scripted([THINK, id("</thi"), id("nk>"), id("Hello")])
-  await split.generate(request({ thinking: false }))
+  await split.generate(request({ thinking: undefined }))
   assert.equal(done(split.messages).stats.thinkingTokens, 3)
   const splitOne = scripted([THINK, id(" hm"), id("</thi"), id("nk>"), THINK_END, id("Hello")])
-  await splitOne.generate(request({ thinking: false }))
+  await splitOne.generate(request({ thinking: undefined }))
   assert.equal(done(splitOne.messages).stats.thinkingTokens, 3)
   // Text that only looked like the start of a close is thinking.
   const notClose = scripted([THINK, id("</thi"), id(" hm"), THINK_END, id("Hello")])
-  await notClose.generate(request({ thinking: false }))
+  await notClose.generate(request({ thinking: undefined }))
   assert.equal(done(notClose.messages).stats.thinkingTokens, 2)
   // A <think> after answer text is answer text: no thinking.
   const late = scripted([id("Hello"), THINK, id(" hm"), THINK_END])
-  await late.generate(request({ thinking: false }))
+  await late.generate(request({ thinking: undefined }))
   assert.equal(done(late.messages).stats.thinkingTokens, undefined)
 })
 
@@ -884,6 +906,36 @@ test("parallel calls with LFM3's tags as added tokens that aren't special: the s
       assert.deepEqual(read(s.messages), [["get_weather", { city: "Oslo" }], ["get_weather", { city: "Oslo" }]], label)
     }
   }
+})
+
+test("thinking off, no budget: a thought LFM3 opens itself reaches the page as no reasoning_content, streamed or not, an answer or a call after it", async () => {
+  const real = lfm3LikeTokenizer()
+  const read = (messages: WorkerResponse[], streamToolCalls: boolean) => {
+    const reader = createReplyReader({ format: "lfm3", parseTools: true, tools: [weather], streamToolCalls, newId: () => "c" })
+    const deltas = messages.flatMap((m) => (m.type === "token" ? reader.push(m.text, m.special) : []))
+    const end = reader.finish({ finishReason: "stop" })
+    const all = [...deltas, ...end.deltas]
+    return {
+      reasoningDeltas: all.filter((d) => "reasoning_content" in d).length,
+      content: all.map((d) => ("content" in d ? d.content : "")).join(""),
+      calls: end.calls.map((c) => [c.name, c.args])
+    }
+  }
+  // The model would think on (a, b) after its own <think>: the close comes at once and the reply goes on.
+  const cases = [
+    { label: "answer", after: [[id("Hello")], [id(" world")]], tools: false, toolChoice: undefined, want: { reasoningDeltas: 0, content: "Hello world", calls: [] } },
+    { label: "call", after: CALL.map((t) => [t]), tools: true, toolChoice: undefined, want: { reasoningDeltas: 0, content: "", calls: [["get_weather", { city: "Oslo" }]] } },
+    { label: "required call", after: CALL.map((t) => [t]), tools: true, toolChoice: "required" as const, want: { reasoningDeltas: 0, content: "", calls: [["get_weather", { city: "Oslo" }]] } }
+  ]
+  for (const c of cases)
+    for (const speculative of [false, true]) {
+      const label = `${c.label}, speculative ${speculative}`
+      const s = scripted([], { ranked: [[THINK], [id("a"), THINK_END], ...c.after], prompt: [2, 20, THINK, THINK_END], drafting: speculative })
+      s.model.tokenizer.createStreamDecoder = real.createStreamDecoder
+      await s.generate(request({ thinking: false, speculative, ...(c.tools && { tools: [weather] }), ...(c.toolChoice && { toolChoice: c.toolChoice }) }))
+      assert.equal(done(s.messages).stats.thinkingTokens, 0, label)
+      for (const stream of [false, true]) assert.deepEqual(read(s.messages, stream), c.want, `${label}, stream ${stream}`)
+    }
 })
 
 test("a structured answer's reasoning can't end in the XML format's call marker (llama.cpp's grammar excludes it): the answer is the JSON alone", async () => {
