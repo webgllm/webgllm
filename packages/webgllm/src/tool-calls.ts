@@ -489,17 +489,16 @@ export function pythonArgument(raw: string): { value: unknown; json: string } {
  * `[name(a="x", b=2), other()]` → calls. `block`: `body` is an LFM2 block's
  * text to the reply's end, and the block ends at the first end marker
  * outside its values (`end`, -1 for none: the reply ended in the block), so
- * a value may hold one, as the grammar lets it; a string the reply ends in
- * is its value as written. `complete`: the call's closing parenthesis was
- * written. A list or dict the body ends in ends the calls there (in a
- * block, the call is `partial`: its text so far, as it streamed). `cut`:
- * the reply ran out of tokens, and the call it ends in is `partial` as
- * llama.cpp master's mapper writes one (common/chat-peg-parser.cpp): its
- * finished arguments, then `"key":` once `key=` is written and the value's
- * text so far (a string as it streamed, open; anything else quotes
- * normalized, as written, an escape not yet whole held back), unclosed.
+ * a value may hold one, as the grammar lets it. `complete`: the call's
+ * closing parenthesis was written. A list or dict the body ends in ends the
+ * calls there. In a block, the call the reply ends in (out of tokens or at
+ * a stop string, which llama.cpp master reads alike) is `partial` as
+ * master's mapper writes one (common/chat-peg-parser.cpp): its finished
+ * arguments, then `"key":` once `key=` is written and the value's text so
+ * far (a string as it streamed, open; anything else quotes normalized, as
+ * written, an escape not yet whole held back), unclosed.
  */
-function parsePythonic(body: string, block = false, cut = false) {
+function parsePythonic(body: string, block = false) {
   const calls: Array<ParsedToolCall & { complete: boolean }> = []
   const callStart = /([A-Za-z_][\w.-]*)\(/g
   let m: RegExpExecArray | null
@@ -532,8 +531,8 @@ function parsePythonic(body: string, block = false, cut = false) {
       let end: number
       if (first === '"' || first === "'") {
         end = block ? stringEnd(body, i, BLOCK_VALUE_END, false) : stringEnd(body, i)
-        if (end < 0 && block && cut) {
-          // Out of tokens in it: open as it went out, or closed at a quote that may still close it (as master
+        if (end < 0 && block) {
+          // The reply ended in it: open as it went out, or closed at a quote that may still close it (as master
           // ends a string at its first unescaped quote).
           const read = readPythonString(body, i + 1, first)
           if (body[read.end] !== first) {
@@ -543,8 +542,6 @@ function parsePythonic(body: string, block = false, cut = false) {
           }
           end = read.end
         } else if (end < 0) {
-          // In a block: the reply ended in it.
-          if (block) set(key[1], stringText(body.slice(i) + first))
           i = body.length
           stop = true
           break
@@ -565,8 +562,8 @@ function parsePythonic(body: string, block = false, cut = false) {
         // In a block, a bare value ends at the block's end marker.
         if (block && rest.includes(PY_END)) rest = rest.slice(0, rest.indexOf(PY_END))
         end = i + rest.length - 1
-        if (block && cut && end + 1 === body.length) {
-          // Out of tokens in it (or before it): as far as it was written.
+        if (block && end + 1 === body.length) {
+          // The reply ended in it (or before it): as far as it was written.
           open = `${JSON.stringify(key[1])}:${normalizeQuotesToJson(rest.trimEnd())}`
           stop = true
           break
@@ -579,10 +576,9 @@ function parsePythonic(body: string, block = false, cut = false) {
       i += comma[0].length
     }
     const complete = !stop && /^\s*\)/.test(body.slice(i))
-    // (One the reply ended inside a list or dict of, or ran out of tokens in, stays as far as it was written,
-    // unclosed, as llama.cpp master sends it.)
+    // (One the reply ended in stays as far as it was written, unclosed, as llama.cpp master sends it.)
     if (open !== null) calls.push({ name: m[1], args, partial: `{${[...written, open].join(",")}`, complete })
-    else if (block && cut && !complete && body.indexOf(PY_END, i) < 0) calls.push({ name: m[1], args, partial: `{${written.join(",")}`, complete })
+    else if (block && !complete && body.indexOf(PY_END, i) < 0) calls.push({ name: m[1], args, partial: `{${written.join(",")}`, complete })
     else calls.push({ name: m[1], args, json: `{${written.join(",")}}`, complete })
     if (stop) return { calls, end: -1 }
     // The next call starts after this one's closing parenthesis, unless its block ends first.
@@ -762,7 +758,7 @@ export function parseToolCalls(text: string, cut = false, tools: ReadonlyArray<C
     if (!start) return calls
     const from = start.at + start.needle.length
     if (start.needle === "<|tool_call_start|>") {
-      const block = parsePythonic(text.slice(from), true, cut)
+      const block = parsePythonic(text.slice(from), true)
       pos = block.end < 0 ? text.length : from + block.end + PY_END.length
       for (const { complete: _, ...call } of block.calls) calls.push(call)
       continue

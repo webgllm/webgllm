@@ -175,13 +175,15 @@ test("a call block that isn't XML or Python style isn't streamed", () => {
   assert.deepEqual(r.joined.map((c) => [c.name, c.arguments]), [["write_note", '{"title":"J"}']])
 })
 
-test("a reply a stop string ends inside a value: the value is what was written, as it went out", () => {
+test("a reply a stop string ends inside a value: the value is what was written, as it went out (an LFM2 call as master reads it)", () => {
   const xmlRaw = "<tool_call>\n<function=write_note>\n<parameter=title>\nhello "
   assertSame(xmlRaw)
   assert.deepEqual(stream([...xmlRaw]).joined.map((c) => c.arguments), ['{"title":"hello "}'])
   const pyRaw = '<|tool_call_start|>[write_note(title="hello '
   assertSame(pyRaw, { format: "lfm2" })
-  assert.deepEqual(stream([...pyRaw], { format: "lfm2" }).joined.map((c) => c.arguments), ['{"title":"hello "}'])
+  // (An LFM2 call as llama.cpp master reads it there, as it reads one out of tokens: open.)
+  assert.deepEqual(stream([...pyRaw], { format: "lfm2" }).joined.map((c) => c.arguments), ['{"title":"hello '])
+  assert.deepEqual(stream([..."<|tool_call_start|>[write_note("], { format: "lfm2" }).joined.map((c) => c.arguments), ["{"])
 })
 
 test("a string value may hold any tag but its own closing one, as the grammar lets it", () => {
