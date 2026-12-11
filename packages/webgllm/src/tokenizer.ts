@@ -72,6 +72,15 @@ export type ChatTemplateOptions = {
    * thinking and no content, else "content".
    */
   continueFinalMessage?: boolean | "content" | "reasoning"
+  /**
+   * The request's `reasoning_effort`, as llama-server gives it to the
+   * template (oaicompat_chat_params_parse, tools/server/server-common.cpp):
+   * "none" or "off" as `reasoning_effort` only where the template renders
+   * that level (else any `reasoning_effort` variable is dropped), any other
+   * level as `reasoning_effort`, refused where the template raises on it.
+   * (Turning thinking off for "none" is `enableThinking`'s.)
+   */
+  reasoningEffort?: string
   /** More template variables, by their names in the template. */
   [variable: string]: unknown
 }
@@ -483,6 +492,41 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
   }
 
   /*
+   * The reasoning effort levels the template renders apart, lowest to
+   * highest, and those it raises on (caps_get's reasoning effort checks,
+   * common/jinja/caps.cpp): a level that renders as an unknown level does
+   * isn't one; levels that render alike are one, under the highest name; a
+   * level that raises is rejected ("none" aside, which turns thinking off),
+   * unless the template renders no level at all.
+   */
+  let efforts: { levels: Array<string>; rejected: Array<string> } | undefined
+  const effortLevels = () => {
+    if (efforts) return efforts
+    const render = (effort: string) =>
+      probe([{ role: "user", content: "User message" }], { enable_thinking: true, reasoning_effort: effort, reasoning_strength: effort })
+    const unknown = render("REASONING_EFFORT_UNKNOWN")
+    const levels: Array<string> = []
+    const renders: Array<string> = []
+    const rejected: Array<string> = []
+    for (const level of ["none", "minimal", "low", "medium", "high", "xhigh", "max"]) {
+      const rendered = render(level)
+      if (rendered === undefined) {
+        if (level !== "none") rejected.push(level)
+        continue
+      }
+      if (rendered === unknown) continue
+      const at = renders.indexOf(rendered)
+      if (at >= 0) levels[at] = level
+      else {
+        renders.push(rendered)
+        levels.push(level)
+      }
+    }
+    efforts = { levels, rejected: levels.length ? rejected : [] }
+    return efforts
+  }
+
+  /*
    * The messages as llama.cpp hands them to the template
    * (common_chat_templates_apply_jinja, common/chat.cpp): content as the
    * template takes it (messages_inp_normalizer: parts joined with "\n" for a
@@ -559,8 +603,21 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
       enableThinking,
       addGenerationPrompt,
       preserveThinking,
+      reasoningEffort,
       ...variables
     } = options
+    if (typeof reasoningEffort === "string") {
+      const { levels, rejected } = effortLevels()
+      if (reasoningEffort === "none" || reasoningEffort === "off") {
+        if (levels.includes(reasoningEffort)) variables.reasoning_effort = reasoningEffort
+        else delete variables.reasoning_effort
+      } else if (reasoningEffort) {
+        if (rejected.includes(reasoningEffort)) {
+          throw new TypeError(`reasoning_effort "${reasoningEffort}" is not supported by the chat template, supported levels: ${levels.join(", ")}`)
+        }
+        variables.reasoning_effort = reasoningEffort
+      }
+    }
     const inp: Record<string, unknown> = {
       messages: prepare(messages),
       bos_token: bosToken,

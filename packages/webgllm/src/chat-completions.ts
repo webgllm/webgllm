@@ -58,8 +58,6 @@ export type CompletionPlan = {
 
 const unsupported = (message: string) => new WebGLLMError("unsupported-parameter", message)
 
-const REASONING_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh"])
-
 /** A number field: unset (undefined or null), or a finite number in range. */
 function numberField(
   body: Record<string, unknown>,
@@ -227,65 +225,44 @@ function toToolChoice(choice: unknown, tools: Array<ChatTool>): ToolChoice {
 }
 
 /**
- * The reasoning effort and thinking budget: OpenRouter's `reasoning: {
- * effort, max_tokens }` or OpenAI's `reasoning_effort`, and llama.cpp's
- * `reasoning_budget_tokens` (or `thinking_budget_tokens`; -1 for none).
- * OpenRouter's budget without an effort turns thinking on; llama.cpp's is
- * a budget only, as there. `given` is the effort as the request wrote it.
+ * llama.cpp's thinking budget: `reasoning_budget_tokens`, else
+ * `thinking_budget_tokens` (-1 for none), as llama-server reads them
+ * (oaicompat_chat_params_parse, tools/server/server-common.cpp).
  */
-function reasoningOf(body: Record<string, unknown>): { effort: unknown; given: unknown; budget: number | undefined } {
-  const llamaBudget =
+function budgetOf(body: Record<string, unknown>): number | undefined {
+  const budget =
     numberField(body, "reasoning_budget_tokens", { min: -1, integer: true }) ??
     numberField(body, "thinking_budget_tokens", { min: -1, integer: true })
-  const llama = llamaBudget === -1 ? undefined : llamaBudget
-  const reasoning = body.reasoning
-  if (reasoning === undefined || reasoning === null) return { effort: body.reasoning_effort, given: body.reasoning_effort, budget: llama }
-  if (typeof reasoning !== "object" || Array.isArray(reasoning)) throw new TypeError("reasoning must be an object.")
-  const fields = reasoning as Record<string, unknown>
-  const other = Object.keys(fields).find((key) => key !== "effort" && key !== "max_tokens")
-  if (other !== undefined) throw unsupported(`reasoning.${other} isn't supported.`)
-  const own = fields.effort ?? undefined
-  const openai = body.reasoning_effort ?? undefined
-  if (own !== undefined && openai !== undefined && own !== openai) {
-    throw new TypeError("reasoning.effort and reasoning_effort disagree.")
-  }
-  const budget = numberField({ "reasoning.max_tokens": fields.max_tokens }, "reasoning.max_tokens", { min: 0, integer: true })
-  if (budget !== undefined && llama !== undefined && budget !== llama) {
-    throw new TypeError("reasoning.max_tokens and reasoning_budget_tokens disagree.")
-  }
-  const given = own ?? openai
-  return { effort: given ?? (budget !== undefined ? "high" : undefined), given, budget: budget ?? llama }
+  return budget === -1 ? undefined : budget
 }
 
 /**
- * llama.cpp's `chat_template_kwargs`: more chat template variables, and
- * its `enable_thinking` (a boolean) for thinking.
+ * OpenAI's `reasoning_effort`, as llama-server reads it: any string. "none"
+ * or "off" turns thinking off; the rest only go to the template (see the
+ * tokenizer's reasoningEffort).
+ */
+function effortOf(body: Record<string, unknown>): string | undefined {
+  const effort = body.reasoning_effort
+  if (effort === undefined || effort === null) return undefined
+  if (typeof effort !== "string") throw new TypeError("reasoning_effort must be a string.")
+  return effort
+}
+
+/**
+ * llama.cpp's `chat_template_kwargs`: more chat template variables, all of
+ * them going to the template, and its `enable_thinking` (a boolean) for
+ * thinking.
  */
 function templateKwargsOf(body: Record<string, unknown>): { variables: Record<string, unknown>; enableThinking: boolean | undefined } {
   const kwargs = body.chat_template_kwargs
   if (kwargs === undefined || kwargs === null) return { variables: {}, enableThinking: undefined }
   if (typeof kwargs !== "object" || Array.isArray(kwargs)) throw new TypeError("chat_template_kwargs must be an object.")
-  const { enable_thinking, ...variables } = kwargs as Record<string, unknown>
-  if (enable_thinking !== undefined && enable_thinking !== null && typeof enable_thinking !== "boolean") {
+  const variables = kwargs as Record<string, unknown>
+  const enable = variables.enable_thinking
+  if (enable !== undefined && enable !== null && typeof enable !== "boolean") {
     throw new TypeError("chat_template_kwargs.enable_thinking must be a boolean.")
   }
-  return { variables, enableThinking: enable_thinking ?? undefined }
-}
-
-/**
- * The template's `enable_thinking` for the reasoning effort: "none" turns
- * thinking off where the model can switch it off (a model that always
- * thinks ignores it: OpenAI treats effort as a hint), any other level turns
- * it on where the model thinks at all; unset leaves the template's default.
- */
-function thinkingFor(effort: unknown, meta: WebGlModelMeta): boolean | undefined {
-  if (effort === undefined || effort === null) return undefined
-  if (typeof effort !== "string" || !REASONING_EFFORTS.has(effort)) {
-    throw new TypeError(`The reasoning effort must be one of ${[...REASONING_EFFORTS].join(", ")}.`)
-  }
-  if (!meta.reasoning) return undefined
-  if (effort === "none") return meta.reasoning.levels.off ? false : undefined
-  return true
+  return { variables, enableThinking: enable ?? undefined }
 }
 
 /** Unset fields from the model card (its thinking sampling when thinking is on). */
@@ -377,18 +354,19 @@ export function planCompletion(params: ChatCompletionCreateParams): CompletionPl
   // "none" keeps the tools in the prompt, as llama.cpp does: only no call is constrained or read.
   const tools = offered
 
-  const { effort, given, budget } = reasoningOf(body)
+  const effort = effortOf(body)
+  const budgetTokens = budgetOf(body)
   const kwargs = templateKwargsOf(body)
-  // As llama.cpp reads them: the kwargs' enable_thinking, which effort "none" overrides.
-  const thinking = effort === "none" ? thinkingFor(effort, meta) : (kwargs.enableThinking ?? thinkingFor(effort, meta))
-  // The effort goes to the template too, under both names llama.cpp gives it ("none" doesn't).
-  const templateVariables = {
-    ...kwargs.variables,
-    ...(typeof given === "string" && given !== "none" && { reasoning_effort: given, reasoning_strength: given })
-  }
-  if (budget !== undefined && thinking !== false && !meta.reasoning?.budget) {
-    throw unsupported(`${model} doesn't take a thinking budget.`)
-  }
+  // As llama-server sets enable_thinking: the kwargs' (llama.cpp's
+  // --reasoning default aside), which effort "none" or "off" turns off,
+  // whatever the model. Unset, the template's default: whether its handler
+  // supports thinking (see the tokenizer), which for webgllm's models is
+  // whether the model thinks; the sampling table follows that value.
+  const thinking = effort === "none" || effort === "off" ? false : kwargs.enableThinking
+  const thinks = thinking ?? meta.reasoning !== undefined
+  const templateVariables = kwargs.variables
+  // A budget for a model that doesn't think is skipped, as llama.cpp skips it for a template without thinking tags.
+  const budget = meta.reasoning ? budgetTokens : undefined
 
   const maxTokens =
     numberField(body, "max_completion_tokens", { min: 0, integer: true }) ??
@@ -414,9 +392,10 @@ export function planCompletion(params: ChatCompletionCreateParams): CompletionPl
   const generate: GenerateFields = {
     chat,
     tools,
-    sampling: samplingFor(body, meta, thinking),
+    sampling: samplingFor(body, meta, thinks),
     ...(thinking !== undefined && { thinking }),
     ...(Object.keys(templateVariables).length && { templateVariables }),
+    ...(effort !== undefined && { reasoningEffort: effort }),
     // Thinking switched off ignores a budget.
     ...(budget !== undefined && thinking !== false && { thinkingBudgetTokens: budget }),
     ...(outputSchema && { outputSchema }),

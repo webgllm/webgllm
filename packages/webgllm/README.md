@@ -73,7 +73,8 @@ Aborting rejects with a `DOMException` named `AbortError` and stops the generati
 const stream = await webgllm.chat.completions.create({
   model: "unsloth/Qwen3.5-2B-GGUF",
   messages,
-  reasoning: { effort: "high", max_tokens: 512 },  // "none" turns it off; max_tokens is an optional cap
+  reasoning_effort: "high",        // "none" or "off" turns thinking off; other levels go to the chat template
+  reasoning_budget_tokens: 512,    // optional cap on thinking (llama.cpp's name)
   stream: true
 })
 for await (const chunk of stream) {
@@ -305,7 +306,7 @@ The catalog holds known defaults for the models webgllm is tuned and tested on, 
 | `LiquidAI/LFM3-VL-2B-GGUF`, `LiquidAI/LFM2.5-VL-3B-GGUF`, `LiquidAI/LFM2.5-VL-1.6B-GGUF`, `LiquidAI/LFM2.5-VL-450M-GGUF` | official Q4_0 (QAD for LFM3-VL) and Q8_0 vision projector (read images) |
 | `LiquidAI/LFM3-VL-2B-ONNX`, `LiquidAI/LFM2.5-VL-3B-ONNX`, `LiquidAI/LFM2.5-VL-1.6B-ONNX`, `LiquidAI/LFM2.5-VL-450M-ONNX` | Liquid AI's 4-bit decoders and 8-bit vision encoders (read images) |
 
-LFM3 thinks by default and Qwen3.5 doesn't; `reasoning.effort` (or OpenAI's `reasoning_effort`) switches it through the chat template's `enable_thinking`. Sampling defaults come from each model card. See [LFM2.5 GGUF validation](bench/LFM2-GGUF.md).
+As in llama.cpp, a model whose chat template supports thinking thinks by default (the template's `enable_thinking` is true: LFM3 and Qwen3.5 think unless asked not to); `reasoning_effort` "none" or "off", or `chat_template_kwargs: { enable_thinking: false }`, turns it off. Other effort levels only go to the template, as `reasoning_effort` and `reasoning_strength`. Sampling defaults come from each model card. See [LFM2.5 GGUF validation](bench/LFM2-GGUF.md).
 
 ## How it runs
 

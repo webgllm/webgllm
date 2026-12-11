@@ -1185,7 +1185,8 @@ async function generate(request: GenerateRequest) {
   const tokenizeAt = performance.now()
   // A raw prompt (OpenAI's Completions) is read as it is: no chat template, so nothing of a chat's framing to cache by.
   const raw = request.prompt !== undefined
-  const variables = request.templateVariables
+  // The request's reasoning effort goes to the template with its variables (see the tokenizer's reasoningEffort).
+  const variables = request.reasoningEffort === undefined ? request.templateVariables : { ...request.templateVariables, reasoningEffort: request.reasoningEffort }
   // Past calls as `tool_calls` (a template that doesn't write them drops them, as in llama.cpp),
   // and for LFM3 a space before calls with no text (see withSpaceBeforeCalls).
   const format = modelMeta(request.model).toolFormat ?? "lfm3"
@@ -1239,9 +1240,11 @@ async function generate(request: GenerateRequest) {
   // LFM2.5 Thinking writes its opening marker itself; its template ends at
   // assistant\n. Seed that expected marker so the answer grammar never suppresses reasoning.
   const reasoning = modelMeta(request.model).reasoning
+  // (A model that always thinks thinks whatever enable_thinking says: effort "none" gives its template false, as llama.cpp does,
+  // and its template ignores it; llama.cpp's grammar lets its thought come first either way.)
   const mandatoryThinking = !!reasoning && "levels" in reasoning && !("off" in reasoning.levels)
   const openThinking = answerSchema !== undefined && !startsInThinking && think !== null &&
-    (request.thinking === true || (request.thinking === undefined && mandatoryThinking))
+    (request.thinking === true || mandatoryThinking)
   const schemaAt = performance.now()
   const structured = answerSchema === undefined ? undefined : new StructuredGeneration(
     await createConstraint({ schema: answerSchema, tokenizer: tokenizer.constraintTokenizer }),
@@ -1273,7 +1276,7 @@ async function generate(request: GenerateRequest) {
       startsInThinking,
       // A required call is the reply: thinking first where the model thinks, then the call, no text before it.
       required: toolPlan.mode === "required",
-      opensThinking: !startsInThinking && think !== null && (request.thinking === true || (request.thinking === undefined && mandatoryThinking)),
+      opensThinking: !startsInThinking && think !== null && (request.thinking === true || mandatoryThinking),
       json: (schema) => createConstraint({ schema, tokenizer: tokenizer.constraintTokenizer })
     })
     : undefined
@@ -1360,7 +1363,7 @@ async function generate(request: GenerateRequest) {
     for (const size of engine.batchSizes(prompt.length - start)) { at += size; if (at > prefix) break; natural = at }
   }
   const framing = cacheEnabled && !raw && common > 0 && !whole
-    ? templateFramingFor(tokenizer, prompt, chat[0]?.role ?? "user", request.thinking, request.templateVariables) : 0
+    ? templateFramingFor(tokenizer, prompt, chat[0]?.role ?? "user", request.thinking, variables) : 0
   const plan = adaptivePrefixFor({ shared: common, declared: prefix, retained: engine.snapshotPosition("prefix"), previousShared: model.previousShared, natural, framing })
   if (!whole) model.previousShared = plan.previousShared
   const cacheRestoreMs = performance.now() - restoreAt

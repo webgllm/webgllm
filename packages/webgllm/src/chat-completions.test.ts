@@ -91,60 +91,50 @@ test("max_tokens alone is the limit", () => {
   assert.equal(planCompletion({ model: LFM3, messages: hi, max_tokens: 3 }).generate.maxTokens, 3)
 })
 
-test("reasoning_effort switches thinking and its sampling", () => {
-  const on = planCompletion({ model: QWEN, messages: hi, reasoning_effort: "high" })
-  assert.equal(on.generate.thinking, true)
-  assert.equal(on.generate.sampling.top_p, 0.95)
-  assert.equal(on.generate.sampling.presence_penalty, 1.5)
+test("reasoning_effort as llama.cpp reads it: \"none\" or \"off\" turns thinking off; other levels go to the template", () => {
   const off = planCompletion({ model: QWEN, messages: hi, reasoning_effort: "none" })
   assert.equal(off.generate.thinking, false)
-  assert.equal(off.generate.sampling.top_p, 1)
+  assert.equal(off.generate.reasoningEffort, "none")
+  assert.equal(off.generate.sampling.top_p, 1, "the sampling of thinking off")
+  assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning_effort: "off" }).generate.thinking, false)
+  // Whatever the model: one that always thinks gets enable_thinking false too, as llama.cpp gives it.
+  assert.equal(planCompletion({ model: LFM2_THINKING, messages: hi, reasoning_effort: "none" }).generate.thinking, false)
+  // Another level leaves thinking as it was (the template's default) and goes to the template.
+  const high = planCompletion({ model: QWEN, messages: hi, reasoning_effort: "high" })
+  assert.equal("thinking" in high.generate, false)
+  assert.equal(high.generate.reasoningEffort, "high")
+  assert.equal(high.generate.sampling.presence_penalty, 1.5, "a thinking model thinks by default: its thinking sampling")
+  assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning_effort: "max" }).generate.reasoningEffort, "max")
   assert.equal("thinking" in planCompletion({ model: QWEN, messages: hi }).generate, false)
-  // A model that always thinks ignores "none"; one that never thinks ignores any level.
-  assert.equal("thinking" in planCompletion({ model: LFM2_THINKING, messages: hi, reasoning_effort: "none" }).generate, false)
-  assert.equal("thinking" in planCompletion({ model: LFM2, messages: hi, reasoning_effort: "high" }).generate, false)
-  assert.equal(code(() => planCompletion({ model: QWEN, messages: hi, reasoning_effort: "max" as never })), "TypeError")
+  assert.equal(planCompletion({ model: QWEN, messages: hi }).generate.sampling.presence_penalty, 1.5)
+  assert.equal(code(() => planCompletion({ model: QWEN, messages: hi, reasoning_effort: 1 as never })), "TypeError")
 })
 
-test("a thinking budget (reasoning.max_tokens) needs a model that takes one, turns thinking on, and is dropped with thinking off", () => {
-  const budgeted = planCompletion({ model: QWEN, messages: hi, reasoning: { max_tokens: 64 } }).generate
-  assert.equal(budgeted.thinkingBudgetTokens, 64)
-  assert.equal(budgeted.thinking, true)
-  assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning: { effort: "high", max_tokens: 64 } }).generate.thinkingBudgetTokens, 64)
-  assert.equal(
-    "thinkingBudgetTokens" in planCompletion({ model: QWEN, messages: hi, reasoning: { effort: "none", max_tokens: 64 } }).generate,
-    false
-  )
-  assert.equal(code(() => planCompletion({ model: LFM2, messages: hi, reasoning: { max_tokens: 64 } })), "unsupported-parameter")
-  // llama.cpp's names: a budget only (thinking as it was), -1 for none, and they must agree with reasoning.max_tokens.
-  const llama = planCompletion({ model: QWEN, messages: hi, reasoning_effort: "high", reasoning_budget_tokens: 64 }).generate
-  assert.equal(llama.thinkingBudgetTokens, 64)
-  assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning_effort: "high", thinking_budget_tokens: 32 }).generate.thinkingBudgetTokens, 32)
-  assert.equal("thinking" in planCompletion({ model: QWEN, messages: hi, reasoning_budget_tokens: 64 }).generate, false)
+test("the thinking budget: llama.cpp's reasoning_budget_tokens or thinking_budget_tokens; skipped for a model that doesn't think", () => {
+  assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning_budget_tokens: 64 }).generate.thinkingBudgetTokens, 64)
+  assert.equal("thinking" in planCompletion({ model: QWEN, messages: hi, reasoning_budget_tokens: 64 }).generate, false, "a budget only")
+  assert.equal(planCompletion({ model: QWEN, messages: hi, thinking_budget_tokens: 32 }).generate.thinkingBudgetTokens, 32)
+  assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning_budget_tokens: 64, thinking_budget_tokens: 32 }).generate.thinkingBudgetTokens, 64)
   assert.equal("thinkingBudgetTokens" in planCompletion({ model: QWEN, messages: hi, reasoning_budget_tokens: -1 }).generate, false)
-  assert.equal(code(() => planCompletion({ model: QWEN, messages: hi, reasoning: { max_tokens: 64 }, reasoning_budget_tokens: 32 })), "TypeError")
+  assert.equal("thinkingBudgetTokens" in planCompletion({ model: LFM2, messages: hi, reasoning_budget_tokens: 64 }).generate, false)
+  // OpenRouter's reasoning object isn't llama.cpp's: ignored, as there.
+  const openrouter = planCompletion({ model: QWEN, messages: hi, reasoning: { effort: "none", max_tokens: 64 } } as never).generate
+  assert.equal("thinking" in openrouter, false)
+  assert.equal("thinkingBudgetTokens" in openrouter, false)
 })
 
-test("chat_template_kwargs and the effort go to the template, as llama.cpp passes them", () => {
+test("chat_template_kwargs go to the template, enable_thinking too, as llama.cpp passes them", () => {
   const kw = planCompletion({ model: QWEN, messages: hi, chat_template_kwargs: { enable_thinking: true, preserve_thinking: true } }).generate
   assert.equal(kw.thinking, true)
-  assert.deepEqual(kw.templateVariables, { preserve_thinking: true })
+  assert.deepEqual(kw.templateVariables, { enable_thinking: true, preserve_thinking: true })
   // reasoning_effort "none" wins over the kwargs' enable_thinking; another level leaves it be.
   assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning_effort: "none", chat_template_kwargs: { enable_thinking: true } }).generate.thinking, false)
-  assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning_effort: "low", chat_template_kwargs: { enable_thinking: false } }).generate.thinking, false)
-  assert.deepEqual(planCompletion({ model: QWEN, messages: hi, reasoning_effort: "low" }).generate.templateVariables, { reasoning_effort: "low", reasoning_strength: "low" })
-  assert.equal("templateVariables" in planCompletion({ model: QWEN, messages: hi, reasoning_effort: "none" }).generate, false)
+  const low = planCompletion({ model: QWEN, messages: hi, reasoning_effort: "low", chat_template_kwargs: { enable_thinking: false } }).generate
+  assert.equal(low.thinking, false)
+  assert.equal(low.sampling.top_p, 1, "the sampling of thinking off")
   assert.equal("templateVariables" in planCompletion({ model: QWEN, messages: hi }).generate, false)
   assert.equal(code(() => planCompletion({ model: QWEN, messages: hi, chat_template_kwargs: { enable_thinking: "yes" } })), "TypeError")
   assert.equal(code(() => planCompletion({ model: QWEN, messages: hi, chat_template_kwargs: [] as never })), "TypeError")
-})
-
-test("reasoning.effort works as reasoning_effort; the two must agree, and other reasoning fields are refused", () => {
-  assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning: { effort: "none" } }).generate.thinking, false)
-  assert.equal(planCompletion({ model: QWEN, messages: hi, reasoning_effort: "high", reasoning: { effort: "high" } }).generate.thinking, true)
-  assert.throws(() => planCompletion({ model: QWEN, messages: hi, reasoning_effort: "none", reasoning: { effort: "high" } }), TypeError)
-  assert.equal(code(() => planCompletion({ model: QWEN, messages: hi, reasoning: { exclude: true } as never })), "unsupported-parameter")
-  assert.throws(() => planCompletion({ model: QWEN, messages: hi, reasoning: "high" as never }), TypeError)
 })
 
 test("unsupported OpenAI fields throw unsupported-parameter", () => {
@@ -471,7 +461,7 @@ test("planRepairs: valid calls pass; bad arguments, unknown tools and unparsed m
 })
 
 test("repairRequest appends the failed call and a note, drops stop strings and closes thinking", () => {
-  const qwen = planCompletion({ model: "unsloth/Qwen3.5-2B-GGUF", messages: hi, tools: [weatherTool], stop: ["END"], reasoning: { effort: "high", max_tokens: 300 } })
+  const qwen = planCompletion({ model: "unsloth/Qwen3.5-2B-GGUF", messages: hi, tools: [weatherTool], stop: ["END"], chat_template_kwargs: { enable_thinking: true }, reasoning_budget_tokens: 300 })
   const draft = { name: "get_weather", args: { town: "Paris" } }
   const request = repairRequest(qwen, { index: 0, problem: "invalid-arguments", choice: { name: "get_weather" }, draft })
   // The prompt so far is kept as it was (the cache covers it).

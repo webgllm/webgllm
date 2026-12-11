@@ -158,9 +158,14 @@ export type WorkerRequest =
       thinking?: boolean
       /**
        * More chat template variables, by their names in the template:
-       * llama.cpp's `chat_template_kwargs` and its `reasoning_effort`.
+       * llama.cpp's `chat_template_kwargs`.
        */
       templateVariables?: Record<string, unknown>
+      /**
+       * The request's `reasoning_effort`, for the template as llama.cpp gives
+       * it (see the tokenizer's `reasoningEffort` option).
+       */
+      reasoningEffort?: string
       /** Close thinking at this many content tokens, then continue the answer. */
       thinkingBudgetTokens?: number
       /** JSON Schema enforced during answer token selection. */

@@ -225,3 +225,18 @@ test("the handler llama.cpp picks for each template", async () => {
   assert.equal(templateHandlerOf(source(TEMPLATES.qwen)), "qwen3-coder")
   assert.equal(templateHandlerOf(source(vl)), "auto")
 })
+
+test("reasoning_effort reaches the template as llama-server gives it, by the levels the template renders", () => {
+  const hi: Array<ChatMessage> = [{ role: "user", content: "Hi" }]
+  const picky = withSource("{% if reasoning_effort is defined and reasoning_effort not in ['low', 'high'] %}{{ raise_exception('bad effort') }}{% endif %}[{{ reasoning_effort }}|{{ reasoning_strength }}]")
+  assert.equal(picky.applyChatTemplate(hi, { reasoningEffort: "low" }), "[low|low]")
+  assert.throws(() => picky.applyChatTemplate(hi, { reasoningEffort: "medium" }), /reasoning_effort "medium" is not supported by the chat template, supported levels: low, high/)
+  // "none" isn't a level it renders: no reasoning_effort at all, even one from the kwargs.
+  assert.equal(picky.applyChatTemplate(hi, { reasoningEffort: "none", reasoning_effort: "high" }), "[|]")
+  // A template that renders "none" gets it.
+  const withNone = withSource("{% if reasoning_effort == 'none' %}quiet{% elif reasoning_effort == 'high' %}loud{% endif %}")
+  assert.equal(withNone.applyChatTemplate(hi, { reasoningEffort: "none" }), "quiet")
+  // LFM3's template doesn't read it: any level passes and changes nothing.
+  const lfm3 = withTemplate(TEMPLATES.lfm3)
+  assert.equal(lfm3.applyChatTemplate(hi, { reasoningEffort: "max", addGenerationPrompt: true }), lfm3.applyChatTemplate(hi, { addGenerationPrompt: true }))
+})
