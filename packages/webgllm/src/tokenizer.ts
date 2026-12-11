@@ -648,8 +648,9 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
    * bos/eos, `enable_thinking` always (its default whether the template
    * supports thinking), `tools` only when there are some, `datetime` and
    * `date_string`, then the request's chat_template_kwargs over all of
-   * them, and `add_generation_prompt` only when true. A boolean
-   * `preserve_reasoning` also sets the names templates read it by, and a
+   * them, and `add_generation_prompt` only when true. `preserve_reasoning`
+   * is true unless the kwargs say otherwise, as llama-server's default kwargs
+   * have it, and a boolean one also sets the names templates read it by, and a
    * `reasoning_effort` also `reasoning_strength` (common/jinja/caps.cpp),
    * under the kwargs. bos/eos come from the model, not the kwargs.
    */
@@ -684,6 +685,8 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
       enable_thinking: enableThinking ?? supportsThinking,
       ...(tools && tools.length > 0 && { tools }),
       ...dateVariables(new Date()),
+      // llama-server's default kwargs hold preserve_reasoning=true unless it's turned off (common/arg.cpp, common_params_parse).
+      preserve_reasoning: true,
       ...(preserveThinking !== undefined && { preserve_thinking: preserveThinking }),
       ...variables
     }
