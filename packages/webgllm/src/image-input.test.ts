@@ -245,7 +245,8 @@ test("a chat's images in template order, and the cache of prepared ones", () => 
     true
   )
   assert.deepEqual(chat[3].content, [
-    { type: "text", text: "And these?" },
+    { type: "text", text: "And " },
+    { type: "text", text: "these?" },
     { type: "image", image: "https://example.com/a.png", detail: "low" },
     { type: "image", image: "https://example.com/b.png" }
   ])
@@ -268,12 +269,12 @@ test("a chat's images in template order, and the cache of prepared ones", () => 
   assert.equal(cache.getUrl({ url: "data:image/png;base64,AA", detail: "low" }), undefined)
 })
 
-test("image parts only for models that read images; text parts still join", () => {
+test("image parts only for models that read images; text parts stay parts", () => {
   const parts = [{ type: "image_url" as const, image_url: { url: "data:image/png;base64,AA" } }]
   assert.throws(() => userContent(parts, false), { code: "unsupported-parameter" })
   assert.throws(() => userContent([{ type: "image_url", image_url: { url: "file:///x.png" } }], true), TypeError)
   assert.throws(() => userContent([{ type: "image_url", image_url: { url: "data:,", detail: "max" as "low" } }], true), TypeError)
-  assert.equal(userContent([{ type: "text", text: "a" }, { type: "text", text: "b" }], false), "ab")
+  assert.deepEqual(userContent([{ type: "text", text: "a" }, { type: "text", text: "b" }], false), [{ type: "text", text: "a" }, { type: "text", text: "b" }])
   assert.throws(() => userContent([{ type: "input_audio" } as never], true), { code: "unsupported-parameter" })
 })
 

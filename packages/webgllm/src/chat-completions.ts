@@ -82,13 +82,13 @@ function numberField(
 }
 
 /**
- * A user message's content as the chat template takes it: its text, or,
- * with images, text and image parts. Images only where the model reads
- * them (`images`); audio is refused.
+ * A user message's content as the chat template takes it: its text, or its
+ * parts (text, and images where the model reads them: `images`); audio is
+ * refused.
  */
 export function userContent(content: ChatCompletionUserContent | null | undefined, images: boolean): ChatMessage["content"] {
   if (!Array.isArray(content) || !content.some((part) => (part as { type?: unknown })?.type === "image_url"))
-    return contentText(content as ChatCompletionContent | null | undefined)
+    return contentOf(content as ChatCompletionContent | null | undefined)
   if (!images) throw unsupported("This model doesn't read images: pick one whose models.list() entry has supports.images.")
   const parts: Array<ChatContentPart> = []
   for (const part of content as Array<{ type?: unknown; text?: unknown; image_url?: { url?: unknown; detail?: unknown } }>) {
@@ -100,27 +100,27 @@ export function userContent(content: ChatCompletionUserContent | null | undefine
       if (detail !== undefined && detail !== "auto" && detail !== "low" && detail !== "high")
         throw new TypeError('image_url.detail must be "auto", "low" or "high".')
       parts.push({ type: "image", image: url, ...(detail && detail !== "auto" && { detail }) })
-    } else if (part?.type === "text" && typeof part.text === "string") {
-      const last = parts[parts.length - 1]
-      if (last?.type === "text") last.text += part.text
-      else parts.push({ type: "text", text: part.text })
-    } else throw unsupported(`Content parts of type "${String(part?.type)}" aren't supported: text and image_url are.`)
+    } else if (part?.type === "text" && typeof part.text === "string") parts.push({ type: "text", text: part.text })
+    else throw unsupported(`Content parts of type "${String(part?.type)}" aren't supported: text and image_url are.`)
   }
   return parts
 }
 
-/** A message's text: a string, or its text parts joined. Images and audio are refused. */
-export function contentText(content: ChatCompletionContent | null | undefined): string {
+/**
+ * A message's content as llama.cpp reads it (common_chat_msgs_parse_oaicompat,
+ * common/chat.cpp): a string, or its text parts kept as parts; the template
+ * gets them as parts, or joined with "\n" if it takes only strings (see the
+ * tokenizer). Other parts, `refusal` too, are refused, as llama-server
+ * refuses them.
+ */
+export function contentOf(content: ChatCompletionContent | null | undefined): ChatMessage["content"] {
   if (content === undefined || content === null) return ""
   if (typeof content === "string") return content
   if (!Array.isArray(content)) throw new TypeError("A message's content must be a string or an array of parts.")
-  let text = ""
-  for (const part of content as Array<{ type?: unknown; text?: unknown; refusal?: unknown }>) {
-    if (part?.type === "text" && typeof part.text === "string") text += part.text
-    else if (part?.type === "refusal" && typeof part.refusal === "string") text += part.refusal
-    else throw unsupported(`Content parts of type "${String(part?.type)}" aren't supported: the models read text only.`)
-  }
-  return text
+  return (content as Array<{ type?: unknown; text?: unknown }>).map((part) => {
+    if (part?.type === "text" && typeof part.text === "string") return { type: "text", text: part.text }
+    throw unsupported(`Content parts of type "${String(part?.type)}" aren't supported: the models read text only.`)
+  })
 }
 
 /**
@@ -139,7 +139,7 @@ function parseArguments(json: string): Record<string, unknown> {
 }
 
 /** An assistant turn with tool calls, as `tool_calls`: the template writes them in its own format. */
-function assistantToolTurn(content: string, calls: Array<ParsedToolCall & { id: string }>): ChatMessage {
+function assistantToolTurn(content: ChatMessage["content"], calls: Array<ParsedToolCall & { id: string }>): ChatMessage {
   return {
     role: "assistant",
     content,
@@ -166,7 +166,7 @@ export function toChatMessages(
     switch (m?.role) {
       case "system":
       case "developer":
-        chat.push({ role: "system", content: contentText(m.content) })
+        chat.push({ role: "system", content: contentOf(m.content) })
         break
       case "user":
         chat.push({ role: "user", content: userContent(m.content, images) })
@@ -175,14 +175,14 @@ export function toChatMessages(
         const name = (m as { name?: unknown }).name
         chat.push({
           role: "tool",
-          content: contentText(m.content),
+          content: contentOf(m.content),
           ...(m.tool_call_id && { tool_call_id: m.tool_call_id }),
           ...(typeof name === "string" && name && { name })
         })
         break
       }
       case "assistant": {
-        const text = contentText(m.content)
+        const text = contentOf(m.content)
         const calls = (m.tool_calls ?? []).map((call) => {
           if (call?.type !== "function" || typeof call.function?.name !== "string") {
             throw unsupported("Assistant tool calls must be function calls.")

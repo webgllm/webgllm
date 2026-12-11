@@ -242,7 +242,7 @@ test("tools and tool_choice", () => {
   assert.deepEqual(bare.generate.tools[0]?.function, { name: "now", description: "", parameters: {} })
 })
 
-test("messages: system and developer stay where they are; parts join; tool calls get object arguments", () => {
+test("messages: system and developer stay where they are; parts stay parts; tool calls get object arguments", () => {
   const chat = toChatMessages([
     { role: "system", content: "Be brief." },
     { role: "user", content: [{ type: "text", text: "Weather " }, { type: "text", text: "in Paris?" }] },
@@ -257,7 +257,7 @@ test("messages: system and developer stay where they are; parts join; tool calls
   ])
   assert.deepEqual(chat, [
     { role: "system", content: "Be brief." },
-    { role: "user", content: "Weather in Paris?" },
+    { role: "user", content: [{ type: "text", text: "Weather " }, { type: "text", text: "in Paris?" }] },
     { role: "system", content: "Use tools." },
     {
       role: "assistant",
@@ -303,6 +303,13 @@ test("messages: as llama.cpp passes them: thinking on every assistant turn, call
     { role: "assistant", content: "", tool_calls: [{ id: "c", type: "function", function: { name: "get_weather", arguments: '{"city":"Os' } }] }
   ])
   assert.deepEqual(cut[1]?.tool_calls?.[0]?.function.arguments, {})
+})
+
+test("messages: a refusal part is refused, as llama-server refuses parts it doesn't read", () => {
+  assert.throws(
+    () => toChatMessages([{ role: "user", content: "Hi" }, { role: "assistant", content: [{ type: "refusal", refusal: "No." }] } as never]),
+    { code: "unsupported-parameter" }
+  )
 })
 
 const end = { finishReason: "stop" as const }

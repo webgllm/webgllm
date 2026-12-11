@@ -174,3 +174,15 @@ test("system messages stay where they are; a template without a system role gets
   assert.equal(plain.applyChatTemplate([sys, hi, sys, hi]), "[user:Be brief.\nHi][user:Hi]", "only the first system message is merged")
   assert.equal(plain.applyChatTemplate([sys]), "", "dropped when it's the only message")
 })
+
+test("text parts: as parts to templates that take them, joined with \"\\n\" for templates that take only strings", () => {
+  const parts: ChatMessage = { role: "user", content: [{ type: "text", text: "Weather " }, { type: "text", text: "in Oslo?" }] }
+  // LFM3's and Qwen3.5's templates take both: the parts, written as the template writes them.
+  assert.match(withTemplate(TEMPLATES.lfm3).applyChatTemplate([parts]), /<\|im_start\|>user\nWeather in Oslo\?<\|im_end\|>/)
+  assert.match(withTemplate(TEMPLATES.qwen).applyChatTemplate([parts]), /<\|im_start\|>user\nWeather in Oslo\?<\|im_end\|>/)
+  // LFM2.5's ONNX template writes non-string content as JSON: it takes strings only.
+  assert.match(withTemplate(TEMPLATES.lfm25Onnx).applyChatTemplate([parts]), /<\|im_start\|>user\nWeather \nin Oslo\?<\|im_end\|>/)
+  // A template that only reads parts gets a string as one text part.
+  const typed = withSource("{% for m in messages %}{% for p in m.content %}[{{ p.text }}]{% endfor %}{% endfor %}")
+  assert.equal(typed.applyChatTemplate([{ role: "user", content: "Hi" }]), "[Hi]")
+})

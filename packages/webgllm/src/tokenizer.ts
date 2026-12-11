@@ -391,26 +391,43 @@ export function loadTokenizer(files: TokenizerFiles): Tokenizer {
     }
     return undefined
   }
-  let capabilities: { systemRole: boolean } | undefined
+  let capabilities: { systemRole: boolean; stringContent: boolean; typedContent: boolean } | undefined
   const caps = () => {
     if (capabilities) return capabilities
     const MARK = "WEBGLLM_PROBE_MARKER"
-    const system = probe([{ role: "system", content: MARK }, { role: "user", content: "User message" }])
+    // Content: parts count as read where their text is written and not the parts themselves (a template's `| tojson`).
+    const asString = probe([{ role: "user", content: MARK }])
+    const asParts = probe([{ role: "user", content: [{ type: "text", text: MARK }] }])
+    const typedContent = asParts !== undefined && asParts.includes(MARK) && !/["']type["']/.test(asParts)
+    const system = probe([{ role: "system", content: "System " + MARK }, { role: "user", content: "User message" }])
     capabilities = {
       // A template that can't render the probe tells nothing: it keeps llama.cpp's default (true).
-      systemRole: system === undefined || system.includes(MARK)
+      systemRole: system === undefined || system.includes(MARK),
+      stringContent: asString !== undefined && (asString.includes(MARK) || !typedContent),
+      typedContent
     }
     return capabilities
   }
 
   /*
    * The messages as llama.cpp hands them to the template
-   * (common_chat_templates_apply_jinja, common/chat.cpp): a template without
-   * a system role gets the first message, if it's a system one, merged into
-   * the next with "\n", or dropped when it's the only one.
+   * (common_chat_templates_apply_jinja, common/chat.cpp): content as the
+   * template takes it (messages_inp_normalizer: parts joined with "\n" for a
+   * template that takes only strings, a string as one text part for one
+   * that takes only parts, as given for one that takes both), and a
+   * template without a system role gets the first message, if it's a system
+   * one, merged into the next with "\n", or dropped when it's the only one.
    */
   const prepare = (messages: Array<ChatMessage>): Array<ChatMessage> => {
-    let out = messages
+    const { stringContent, typedContent } = caps()
+    let out = messages.map((m): ChatMessage => {
+      if (typedContent && !stringContent && typeof m.content === "string") return { ...m, content: [{ type: "text", text: m.content }] }
+      // (Images stay parts: the template writes their placeholders.)
+      if (stringContent && !typedContent && Array.isArray(m.content) && m.content.every((part) => part.type === "text")) {
+        return { ...m, content: m.content.map((part) => (part as { text: string }).text).join("\n") }
+      }
+      return m
+    })
     if (!caps().systemRole && out[0]?.role === "system") {
       const [first, second, ...rest] = out
       if (!second) out = []
