@@ -152,6 +152,124 @@ export function normalizeQuotesToJson(input: string) {
   return out
 }
 
+const LITERALS = [["True", "true"], ["False", "false"], ["None", "null"]] as const
+const wordChar = (c: string | undefined) => !!c && /[A-Za-z0-9_]/.test(c)
+
+/**
+ * normalizeQuotesToJson of a value's text as it's written, held back as a
+ * stream sends it (an escape not yet whole, a surrogate pair's first half,
+ * trailing spaces): the same text, read once. Each piece is looked at once,
+ * and what can't read otherwise later is normalized for good; only what may
+ * (a word that may still become True, an escape's backslash) is read again.
+ * `read` gives what the text so far adds to what's for good, and the rest,
+ * which may still change: together they're normalizeQuotesToJson of the
+ * text held back so. Null where the text held back so is shorter than
+ * what's for good (it never is: spaces held back are only ever before more).
+ */
+export function createPartialJson() {
+  let single = false
+  let double = false
+  /** The character before the text not yet for good (a word starts only after one that isn't a word's). */
+  let prev: string | undefined
+  /** The text not yet for good, and where in the whole text it starts. */
+  let rest = ""
+  let restAt = 0
+  let length = 0
+  let lastNonSpace = -1
+  /** Backslashes that end the text, and that end it before its trailing spaces. */
+  let slashesAtEnd = 0
+  let slashesAtNonSpace = 0
+
+  /** Normalizes `rest` from `from` to `to`; `final`: as if the text ended at `to`, otherwise stopping where what follows may change it. */
+  const scan = (from: number, to: number, final: boolean, state: { single: boolean; double: boolean; prev: string | undefined }) => {
+    let out = ""
+    let i = from
+    while (i < to) {
+      const c = rest[i] as string
+      if (c === "\\") {
+        if (i + 1 < to) {
+          const next = rest[i + 1] as string
+          if (state.single && next === "'") out += "'"
+          else if (state.single && next === '"') out += '\\"'
+          else out += c + next
+          state.prev = next
+          i += 2
+          continue
+        }
+        if (!final) break
+      }
+      if ((state.single || state.double) && c.charCodeAt(0) < 0x20) out += JSON.stringify(c).slice(1, -1)
+      else if (c === '"') {
+        if (state.single) out += '\\"'
+        else {
+          state.double = !state.double
+          out += c
+        }
+      } else if (c === "'") {
+        if (state.double) out += c
+        else {
+          state.single = !state.single
+          out += '"'
+        }
+      } else if (!state.single && !state.double && (c === "T" || c === "F" || c === "N") && !wordChar(state.prev)) {
+        let n = 0
+        while (i + n < to && wordChar(rest[i + n])) n++
+        const token = rest.slice(i, i + n)
+        const literal = LITERALS.find(([py]) => py.slice(0, n) === token)
+        // A word the text may still go on writing: True, or not, once it ends.
+        if (!final && literal && i + n === to) break
+        if (literal) {
+          out += literal[1].slice(0, n)
+          state.prev = token[n - 1]
+          i += n
+          continue
+        }
+        out += c
+      } else out += c
+      state.prev = c
+      i++
+    }
+    return { out, at: i }
+  }
+
+  return {
+    add(piece: string) {
+      for (let k = 0; k < piece.length; k++) {
+        const c = piece[k] as string
+        slashesAtEnd = c === "\\" ? slashesAtEnd + 1 : 0
+        if (!/\s/.test(c)) {
+          lastNonSpace = length + k
+          slashesAtNonSpace = slashesAtEnd
+        }
+      }
+      length += piece.length
+      rest += piece
+    },
+    /** `trim`: trailing spaces are held back (not inside an LFM2 quote, whose spaces are its text). */
+    read(trim: boolean): { added: string; rest: string } | null {
+      let end = trim ? lastNonSpace + 1 : length
+      if ((trim ? slashesAtNonSpace : slashesAtEnd) % 2) end--
+      const last = end > restAt ? rest[end - 1 - restAt] : end === restAt ? prev : undefined
+      if (end > 0 && /[\uD800-\uDBFF]/.test(last ?? "")) end--
+      if (end < restAt) return null
+      const state = { single, double, prev }
+      const good = scan(0, end - restAt, false, state)
+      ;({ single, double, prev } = state)
+      rest = rest.slice(good.at)
+      restAt += good.at
+      return { added: good.out, rest: scan(0, end - restAt, true, { ...state }).out }
+    }
+  }
+}
+
+/** normalizeQuotesToJson of `text` held back as it streams (see createPartialJson). */
+export function partialJson(text: string, trim = true) {
+  const partial = createPartialJson()
+  partial.add(text)
+  const read = partial.read(trim) as { added: string; rest: string }
+  return read.added + read.rest
+}
+
 /** What a JSON value (`JSON.parse`'s) of `types` may be. */
 function ofTypes(value: unknown, types: ReadonlySet<ValueType>) {
   if (value === null) return types.has("null")

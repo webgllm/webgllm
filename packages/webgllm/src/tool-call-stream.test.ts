@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { createReplyReader } from "./chat-completions.js"
 import { tagsIn } from "./reply.js"
+import { createPartialJson, normalizeQuotesToJson } from "./tool-calls.js"
 import type { StreamDelta } from "./chat-completions.js"
 import type { ChatCompletionChunkToolCall } from "./openai.js"
 import type { FinishReason } from "./protocol.js"
@@ -391,4 +392,54 @@ test("an XML value that can't be a string goes out as its text is written; one t
   assert.ok(pieces.includes('"a') || pieces.includes("a"), JSON.stringify(pieces))
   assert.deepEqual(r.joined.map((c) => c.arguments), ['{"title":"x","tags":["a", "b"],"count":12}'])
   assertSame(raw)
+})
+
+test("a JSON value's text normalizes piece by piece as it would whole, at every prefix", () => {
+  // As the streamer once read it: normalizeQuotesToJson of all the text so far, held back.
+  const reference = (text: string, trim: boolean) => {
+    let end = text.length
+    while (trim && end > 0 && /\s/.test(text[end - 1] as string)) end--
+    let slashes = 0
+    while (slashes < end && text[end - 1 - slashes] === "\\") slashes++
+    if (slashes % 2) end--
+    if (end > 0 && /[\uD800-\uDBFF]/.test(text[end - 1] as string)) end--
+    return normalizeQuotesToJson(text.slice(0, end))
+  }
+  const alphabet = ['"', "'", "\\", " ", "\n", "T", "r", "u", "e", "N", "o", "n", "F", "a", "l", "s", "x", "1", ",", "[", "]", "{", "}", ":", "\uD83C", "\uDF89", "\u0001"]
+  let seed = 1
+  const random = () => (seed = (seed * 48271) % 0x7fffffff) / 0x7fffffff
+  for (let round = 0; round < 300; round++) {
+    const text = Array.from({ length: 1 + Math.floor(random() * 30) }, () => alphabet[Math.floor(random() * alphabet.length)]).join("")
+    for (const trim of [true, false]) {
+      const partial = createPartialJson()
+      let good = ""
+      for (let at = 0; at < text.length; ) {
+        const next = Math.min(text.length, at + 1 + Math.floor(random() * 4))
+        partial.add(text.slice(at, next))
+        at = next
+        const read = partial.read(trim)
+        assert.ok(read, JSON.stringify(text))
+        good += read.added
+        assert.equal(good + read.rest, reference(text.slice(0, at), trim), JSON.stringify([text.slice(0, at), trim]))
+      }
+    }
+  }
+})
+
+test("a long JSON argument streams in time linear in its length, as the whole reader reads it", () => {
+  const items: Array<string> = []
+  for (let i = 0, length = 0; length < 64 * 1024; i++) {
+    items.push(`'item ${i}', True`)
+    length += items[items.length - 1]!.length + 2
+  }
+  const value = `[${items.join(", ")}]`
+  const raw = xml("write_note", [["tags", value]])
+  const started = performance.now()
+  const r = stream(raw.match(/[\s\S]{1,4}/g) as Array<string>)
+  const ms = performance.now() - started
+  const json = `{"tags":${normalizeQuotesToJson(value)}}`
+  assert.equal(r.live.map((p) => p.function.arguments).join(""), json)
+  assert.deepEqual(r.joined.map((c) => c.arguments), [json])
+  // (Reading all the text so far on every piece took about 7.6 s here; linear, about 0.02 s.)
+  assert.ok(ms < 2000, `${ms} ms`)
 })

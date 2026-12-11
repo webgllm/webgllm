@@ -21,7 +21,7 @@
  */
 import type { ChatCompletionChunkToolCall } from "./openai.js"
 import type { ChatTool } from "./tokenizer.js"
-import { firstOf, normalizeQuotesToJson, PARAMETER_CLOSE, pythonArgument, readXmlValue, xmlValueTypes } from "./tool-calls.js"
+import { createPartialJson, firstOf, PARAMETER_CLOSE, pythonArgument, readXmlValue, xmlValueTypes } from "./tool-calls.js"
 import { toolSchema } from "./tool-schemas.js"
 
 /** A call as it has gone out so far. `closed`: all its arguments have. */
@@ -113,13 +113,17 @@ export function createToolCallStreamer(options: {
   let raw = ""
   let rawSent = ""
   let rawLost = false
+  /** The value's JSON as its text is written (see createPartialJson), and the end of what went out that may still change. */
+  let partial = createPartialJson()
+  let rawRest = ""
   /** Where an LFM2 value's text stands: inside a quote, after a backslash, how deep in brackets. */
   let quote: string | null = null
   let escape = false
   let depth = 0
   const startRaw = () => {
-    raw = rawSent = ""
+    raw = rawSent = rawRest = ""
     rawLost = false
+    partial = createPartialJson()
     quote = null
     escape = false
     depth = 0
@@ -135,14 +139,25 @@ export function createToolCallStreamer(options: {
     send(json.slice(rawSent.length))
     rawSent = json
   }
-  /** The value's text so far as JSON, an escape not yet whole and trailing spaces held back. */
-  const partialJson = (text: string) => {
-    let end = text.length
-    while (end > 0 && /\s/.test(text[end - 1] as string) && quote === null) end--
-    let slashes = 0
-    while (slashes < end && text[end - 1 - slashes] === "\\") slashes++
-    if (slashes % 2) end--
-    return normalizeQuotesToJson(text.slice(0, whole(text, end)))
+  /**
+   * Adds `text` to the value and sends what its JSON so far adds (an escape
+   * not yet whole and trailing spaces held back, outside an LFM2 quote), as
+   * sendRaw would send it, reading only the new text.
+   */
+  const addRaw = (text: string) => {
+    raw += text
+    if (rawLost) return
+    partial.add(text)
+    const read = partial.read(quote === null)
+    // (What went out is the value's JSON for good, then `rawRest`.)
+    const more = read && read.added + read.rest
+    if (more === null || !more.startsWith(rawRest)) {
+      rawLost = true
+      return
+    }
+    send(more.slice(rawRest.length))
+    rawSent += more.slice(rawRest.length)
+    rawRest = (read as { rest: string }).rest
   }
 
   const send = (text: string) => {
@@ -281,10 +296,7 @@ export function createToolCallStreamer(options: {
           const end = whole(m, held(m, state.sent, [PARAMETER_CLOSE]))
           if (end > state.sent) {
             if (state.mode === "string") send(escaped(m.slice(state.sent, end)))
-            else {
-              raw += m.slice(state.sent, end)
-              sendRaw(partialJson(raw))
-            }
+            else addRaw(m.slice(state.sent, end))
             state.sent = end
           }
         }
@@ -370,9 +382,9 @@ export function createToolCallStreamer(options: {
         if (end < 0) {
           // A bare value (a number, True…) goes out once it ends: what it reads as is known then.
           const upTo = state.bracket ? m.length : held(m, state.sent, [PY_END])
-          raw += m.slice(state.sent, upTo)
+          if (state.bracket) addRaw(m.slice(state.sent, upTo))
+          else raw += m.slice(state.sent, upTo)
           state.sent = upTo
-          if (state.bracket) sendRaw(partialJson(raw))
           return false
         }
         raw += m.slice(state.sent, end)
