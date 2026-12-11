@@ -219,7 +219,12 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
     createStreamDecoder: () => {
       let held = new Uint8Array(0)
       const pushPiece = (t: number): { text: string; special?: string } => {
-        if (t < 10 && TEXT[t]) return { text: TEXT[t]!, special: TEXT[t]! }
+        // (A special token after a character's first bytes shows them as they are, "\uFFFD", then its text.)
+        if (t < 10 && TEXT[t]) {
+          const before = new TextDecoder().decode(held)
+          held = new Uint8Array(0)
+          return { text: before + TEXT[t]!, special: TEXT[t]! }
+        }
         const bytes = Uint8Array.from([...held, ...(BYTES[t] ?? new TextEncoder().encode(TEXT[t] ?? ""))])
         try {
           const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes)
@@ -1463,7 +1468,7 @@ test("the thinking tokens are the tokens of the thought the reader shows: none f
   }
 })
 
-test("a reply that ends in an unfinished character: its tokens with bytes are the thought's \"\uFFFD\", a control token with no text among them isn't; LFM2, LFM3 and Qwen3.5's prompt, on every sampling path, speculative or not", async () => {
+test("a reply that ends in an unfinished character, or one a tag token follows: its tokens with bytes are the thought's \"\uFFFD\", a control token with no text among them isn't, nor is the tag; LFM2, LFM3 and Qwen3.5's prompt, on every sampling path, speculative or not", async () => {
   // (A character's first byte alone, 0xF0: the decoder shows "\uFFFD" for it at the reply's end, three bytes for one.)
   const F0 = 10 + words.length
   BYTES[F0] = Uint8Array.of(0xf0)
@@ -1473,7 +1478,7 @@ test("a reply that ends in an unfinished character: its tokens with bytes are th
       { model: "LiquidAI/LFM3-1.7B-GGUF", prompt: [2, 20, THINK], opens: [] },
       { model: "LiquidAI/LFM3-1.7B-GGUF", prompt: [2, 20, THINK, id("\n\n")], opens: [] }
     ])
-      for (const reply of [[F0], [2, F0], [id("a"), 2, F0], [id("a"), F0, 8]])
+      for (const reply of [[F0], [2, F0], [id("a"), 2, F0], [id("a"), F0, 8], [F0, THINK_END], [id("a"), F0, 2, THINK_END]])
         for (const path of PATHS)
           for (const speculative of [false, true]) {
             const label = `${c.model} prompt ${c.prompt} reply ${reply}, ${path.label}, speculative ${speculative}`
@@ -1481,14 +1486,14 @@ test("a reply that ends in an unfinished character: its tokens with bytes are th
             const s = scripted([], { ranked: [...all.map((t) => [t]), [EOS]], prompt: [...c.prompt, ...all, ...c.prompt], drafting: speculative })
             await s.generate(request({ model: c.model, thinking: true, maxTokens: all.length, speculative, ...path.extra }))
             assert.equal(s.messages.find((m) => m.type === "error"), undefined, label)
-            assert.equal(done(s.messages).stats.thinkingTokens, reply.filter((t) => t !== 2 && t !== 8).length, label)
+            assert.equal(done(s.messages).stats.thinkingTokens, reply.filter((t) => t !== 2 && t !== 8 && t !== THINK_END).length, label)
           }
   } finally {
     delete BYTES[F0]
   }
 })
 
-test("property: a thought of characters of one to four bytes, whitespace and none, split into tokens at any byte (a character across tokens too), control tokens with no text among them, closed or not: the thinking tokens are the tokens with bytes in the thought the reader shows, past the XML format's left-out whitespace too; LFM2, LFM3 and Qwen3.5's prompt, budget or none, on every sampling path, speculative or not", async () => {
+test("property: a thought of characters of one to four bytes, whitespace and none, the start of one at its end, split into tokens at any byte (a character across tokens too), control tokens with no text among them, closed or not: the thinking tokens are the tokens with bytes in the thought the reader shows, past the XML format's left-out whitespace too; LFM2, LFM3 and Qwen3.5's prompt, budget or none, on every sampling path, speculative or not", async () => {
   const random = seededUniforms(23)
   const FREE = 10 + words.length
   const segments = ["a", "😊", "é", "€", " ", "\n", "b c", " 😊", "😊\n"]
@@ -1506,7 +1511,10 @@ test("property: a thought of characters of one to four bytes, whitespace and non
     const thought = Array.from({ length: Math.floor(r() * 5) }, () => pick(segments)).join("")
     const closed = r() < 0.7
     const budget = r() < 0.5 ? undefined : 50
-    const bytes = utf8.encode(thought)
+    // Sometimes the start of a character only at the thought's end (the decoder shows it as "\uFFFD"), a tag or
+    // the reply's end after it.
+    const truncated = r() < 0.3 ? utf8.encode("😊").slice(0, 1 + Math.floor(r() * 3)) : new Uint8Array(0)
+    const bytes = Uint8Array.from([...utf8.encode(thought), ...truncated])
     // The thought's bytes in tokens of 1 to 4 bytes, a token of its own for each run of bytes.
     const added: number[] = []
     const tokens: Array<{ id: number; from: number; to: number }> = []
@@ -1527,29 +1535,33 @@ test("property: a thought of characters of one to four bytes, whitespace and non
     for (const t of tokens) if (r() < 0.25) controls[t.from] = pick([2, 8])
     const path = PATHS[run % PATHS.length]!
     const speculative = run % 2 === 0
-    const label = `run ${run}: ${format.name} controls ${JSON.stringify(controls)} ${JSON.stringify(thought)} in ${JSON.stringify(tokens.map((t) => [t.from, t.to]))} closed ${closed} budget ${budget} ${path.label} speculative ${speculative}`
+    const label = `run ${run}: ${format.name} controls ${JSON.stringify(controls)} ${JSON.stringify(thought)} in ${JSON.stringify(tokens.map((t) => [t.from, t.to]))} truncated ${Array.from(truncated)} closed ${closed} budget ${budget} ${path.label} speculative ${speculative}`
     try {
       // (Control tokens with no text, ids 2 and 8, here and there in the thought: none of its tokens.)
-      const reply = [...format.opens, ...tokens.flatMap((t) => (controls[t.from] !== undefined ? [controls[t.from]!, t.id] : [t.id])), ...(closed ? [THINK_END, id("Hello")] : [])]
+      const beforeClose = r() < 0.3 ? [pick([2, 8])] : []
+      const reply = [...format.opens, ...tokens.flatMap((t) => (controls[t.from] !== undefined ? [controls[t.from]!, t.id] : [t.id])), ...(closed ? [...beforeClose, THINK_END, id("Hello")] : [])]
       const s = scripted([], { ranked: [...reply.map((t) => [t]), [EOS]], prompt: [...format.prompt, ...reply, ...format.prompt], drafting: speculative })
       await s.generate(request({ model: format.model, thinking: true, ...(budget !== undefined && { thinkingBudgetTokens: budget }), speculative, ...path.extra }))
       assert.equal(s.messages.find((m) => m.type === "error"), undefined, label)
       // The thought the reader shows: LFM2's as written; the XML format's past whitespace after <think> and one
       // newline before </think>. Whitespace alone is none.
-      let from = 0
-      let to = thought.length
-      if (format.reader === "lfm3") {
-        if (closed && thought.endsWith("\n")) to--
-        while (from < to && /\s/.test(thought[from]!)) from++
+      const shownOf = (text: string) => {
+        let from = 0
+        let to = text.length
+        if (format.reader === "lfm3") {
+          if (closed && text.endsWith("\n")) to--
+          while (from < to && /\s/.test(text[from]!)) from++
+        }
+        return { from, to, shown: text.slice(from, to).trim() ? text.slice(from, to) : "" }
       }
-      const shown = thought.slice(from, to).trim() ? thought.slice(from, to) : ""
+      const { from, to, shown } = shownOf(thought + (truncated.length ? "\uFFFD" : ""))
       const reader = createReplyReader({ format: format.reader, parseTools: false, streamToolCalls: false })
       const deltas = s.messages.flatMap((m) => (m.type === "token" ? reader.push(m.text, m.special) : []))
       const all = [...deltas, ...reader.finish({ finishReason: "stop" }).deltas]
       assert.equal(all.map((d) => ("reasoning_content" in d ? d.reasoning_content : "")).join(""), shown, `${label}: reasoning`)
       // Its bytes, and the tokens with any of them.
       const b0 = utf8.encode(thought.slice(0, from)).length
-      const b1 = utf8.encode(thought.slice(0, to)).length
+      const b1 = to > thought.length ? bytes.length : utf8.encode(thought.slice(0, to)).length
       const expected = shown ? tokens.filter((t) => t.from < b1 && t.to > b0).length : 0
       assert.equal(done(s.messages).stats.thinkingTokens ?? 0, expected, `${label}: thinking tokens`)
     } finally {

@@ -1552,11 +1552,15 @@ async function generate(request: GenerateRequest) {
   const specialAt: Array<number> = []
   let written = 0
   let posted = 0
+  // The page's reply reader, read what's posted as the page reads it: where it shows thought, for the thinking tokens
+  // (see thoughtTokens). (A raw prompt's reply is read as it is: no reader.)
+  const shownReader = raw ? null : createReplyReader({ format: modelMeta(request.model).toolFormat ?? "lfm3", parseTools: false })
   const postText = (text: string) => {
     const end = posted + text.length
     const special: Array<number> = []
     while (specialAt.length && specialAt[0]! < end) special.push(specialAt.shift()! - posted)
     posted = end
+    shownReader?.push(text, special)
     const tagged = special.length ? { special } : {}
     if (!scoring) return post({ type: "token", id, text, ...tagged })
     sentChars += text.length
@@ -1872,13 +1876,12 @@ async function generate(request: GenerateRequest) {
   let callTail = ""
   let callOpen = false
   const callReader = called ? undefined : createThinkingSplitter({ format })
-  // The reply's text, where special tokens' text starts in it, and each token's place in it and whether the budget
-  // forced it: for the thought the reader shows when the reply ends (see thoughtTokens).
-  const textReply = { text: [] as string[], specials: [] as Array<[number, number]>, tokens: [] as Array<{ from: number; to: number; forced: boolean }> }
+  // Each token's place in the reply's text and whether the budget forced it: for the thinking tokens (see thoughtTokens).
+  const replyTokens: Array<{ from: number; to: number; forced: boolean }> = []
   // (With stop sequences: the text written and not yet posted. Each token's work looks at its own text, never the whole reply's.)
   let unposted = ""
   // Tokens whose bytes no text has shown yet, with their places and byte counts (see placeTokens).
-  const undecoded: Array<{ place: { from: number; to: number }; bytes: number }> = []
+  const undecoded: Array<{ place: { from: number; to: number }; bytes: number; text?: string }> = []
   // With stop sequences, the page's reply reader, read all the reply as it's written: where its tags and markers are,
   // and where one it waits on may start (see send). (A raw prompt's reply has none.)
   const syntaxReader = stopFilter && !raw ? createReplyReader({ format, parseTools: readsToolCalls(request) }) : null
@@ -1886,11 +1889,7 @@ async function generate(request: GenerateRequest) {
   let released = 0
   /** Sends reply text (`special`: the special token's text it ends with); false once a stop sequence ended the reply. */
   const send = (text: string, special?: string) => {
-    if (special) {
-      specialAt.push(written + text.length - special.length)
-      textReply.specials.push([written + text.length - special.length, written + text.length])
-    }
-    textReply.text.push(text)
+    if (special) specialAt.push(written + text.length - special.length)
     written += text.length
     if (stopFilter) {
       unposted += text
@@ -1980,8 +1979,8 @@ async function generate(request: GenerateRequest) {
     // (A token the budget forced: what it forces next, and the token is that one.)
     // (A token that decoded to nothing yet holds a character's first bytes: it's placed with the token that completes it.)
     const place = { from: written, to: written, forced: thinkingBudget?.forcedToken === t }
-    textReply.tokens.push(place)
-    undecoded.push({ place, bytes: special ? utf8Length(special) : tokenizer.isSpecial(t) ? 0 : tokenizer.tokenBytes(t).length })
+    replyTokens.push(place)
+    undecoded.push({ place, ...(special ? { bytes: utf8Length(special), text: special } : { bytes: tokenizer.isSpecial(t) ? 0 : tokenizer.tokenBytes(t).length }) })
     if (text) placeTokens(text, written, undecoded.splice(0))
     if (onGpu) for (const [token, state] of seen.push([t], true)) engine.setSeenState(token, state)
     else sampler.see([t], true)
@@ -2158,7 +2157,8 @@ async function generate(request: GenerateRequest) {
   if (thinkingBudget) Object.assign(stats, thinkingBudget.stats)
   // The thinking tokens are the tokens of the thought the reader shows, however the reply ended: none for a thought
   // of whitespace alone, which the reader drops (common/chat-peg-parser.cpp; llama.cpp master reports no count).
-  const shown = thoughtTokens({ ...textReply, text: textReply.text.join("") }, posted, format)
+  shownReader?.finish({ finishReason: "stop" })
+  const shown = shownReader ? thoughtTokens(replyTokens, shownReader.reasoning) : 0
   if (thinkingBudget || callOpens === undefined || shown > 0) stats.thinkingTokens = shown
   // Programs the warm-up missed compile mid-request: worth knowing.
   const compiled = engine.gpu.compiled.count - compiledBefore

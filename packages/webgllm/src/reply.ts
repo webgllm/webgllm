@@ -499,9 +499,10 @@ export function splitThinking(text: string, o: { format?: ToolFormat; tags?: Rea
  * `parts` are the tokens' places and byte counts, in order (tokens that decoded to nothing yet, a character's first
  * bytes, then the one that completed it). A token spans the characters any of its bytes are in; one of no bytes sits
  * where its place in the bytes is. Where the bytes don't add up to the text's (a decoder that changed them, as an
- * unfinished character's become "\uFFFD"), each with bytes spans the whole piece.
+ * unfinished character's become "\uFFFD"), a token whose own text is known (`text`: a special token's) has that,
+ * and each other with bytes spans the rest of the piece.
  */
-export function placeTokens(text: string, at: number, parts: ReadonlyArray<{ place: { from: number; to: number }; bytes: number }>) {
+export function placeTokens(text: string, at: number, parts: ReadonlyArray<{ place: { from: number; to: number }; bytes: number; text?: string }>) {
   // Each character's first byte and its place in the text.
   const bytes: number[] = []
   const chars: number[] = []
@@ -516,7 +517,15 @@ export function placeTokens(text: string, at: number, parts: ReadonlyArray<{ pla
   }
   chars.push(c)
   if (parts.reduce((n, p) => n + p.bytes, 0) !== b) {
-    for (const { place, bytes: n } of parts) Object.assign(place, { from: at, to: n === 0 ? at : at + text.length })
+    // (A token whose own text is known, a special token's at the piece's end, has that text alone; the rest share
+    // what's before it.)
+    const last = parts[parts.length - 1]
+    const own = last?.text !== undefined && text.endsWith(last.text) ? last : undefined
+    const end = at + text.length - (own ? own.text!.length : 0)
+    for (const part of parts) {
+      if (part === own) Object.assign(part.place, { from: end, to: at + text.length })
+      else Object.assign(part.place, { from: at, to: part.bytes === 0 ? at : end })
+    }
     return
   }
   /** The character a byte is in (the text's end past it). */
@@ -537,51 +546,20 @@ export function placeTokens(text: string, at: number, parts: ReadonlyArray<{ pla
 
 
 /**
- * Where in a reply's text its reader shows a thought (see createThinkingSplitter), or null where it shows none: a
- * thought opens with `<think>` as the first text (in the XML format, the special token's), and ends at `</think>`
- * (the XML format's: the special token's, or a call's `<tool_call>`), or at the end of the text, which the reader
- * flushes as the thought's, an unfinished close's text too. The XML reader leaves out whitespace after `<think>` and
- * one newline before `</think>`; a thought of whitespace alone is none in both.
- * `specials`: where special tokens' text starts in `text`.
- */
-export function shownThought(text: string, format: ToolFormat | undefined, specials: ReadonlyArray<number>): [number, number] | null {
-  const xml = (format ?? "lfm3") !== "lfm2"
-  if (!text.startsWith(THINK_OPEN) || (xml && !specials.includes(0))) return null
-  let start = THINK_OPEN.length
-  let end = text.length
-  if (xml) {
-    const tag = specials.filter((at) => at >= start).sort((a, b) => a - b).find((at) => text.startsWith(THINK_CLOSE, at) || text.startsWith("<tool_call>", at))
-    if (tag !== undefined) {
-      end = tag
-      if (text.startsWith(THINK_CLOSE, tag) && text[end - 1] === "\n" && end - 1 >= start) end--
-    }
-    while (start < end && /\s/.test(text[start] as string)) start++
-    return start < end ? [start, end] : null
-  } else {
-    const close = text.indexOf(THINK_CLOSE, start)
-    if (close >= 0) end = close
-  }
-  return text.slice(start, end).trim() ? [start, end] : null
-}
-
-/**
- * The reply's thinking tokens as its reader shows the thought, whatever ended the reply (see shownThought): the reader
- * gets the reply's first `posted` characters (a stop sequence and what follows it never reach it). Each token with
- * bytes in the shown thought's characters (see placeTokens) is the thought's; one with no text (a control token)
- * isn't, nor are the budget's forced tokens.
+ * The reply's thinking tokens: those with text in the thought its reader showed (`reasoning`, where in the reply's
+ * text it is, in order: see createReplyReader). A token's place is where its bytes are (see placeTokens); one with no
+ * text (a control token) has none, and the budget's forced tokens aren't counted.
  */
 export function thoughtTokens(
-  reply: { text: string; specials: ReadonlyArray<readonly [number, number]>; tokens: ReadonlyArray<{ from: number; to: number; forced: boolean }> },
-  posted: number,
-  format: ToolFormat | undefined
+  tokens: ReadonlyArray<{ from: number; to: number; forced: boolean }>,
+  reasoning: ReadonlyArray<readonly [number, number]>
 ): number {
-  const text = reply.text.slice(0, posted)
-  const span = shownThought(text, format, reply.specials.map(([from]) => from))
-  if (!span) return 0
-  const [start, end] = span
   let n = 0
-  for (const t of reply.tokens) {
-    if (!t.forced && t.to > t.from && t.from < end && t.to > start) n++
+  let k = 0
+  for (const t of tokens) {
+    if (t.forced || t.to <= t.from) continue
+    while (k < reasoning.length && reasoning[k]![1] <= t.from) k++
+    if (k < reasoning.length && reasoning[k]![0] < t.to) n++
   }
   return n
 }
