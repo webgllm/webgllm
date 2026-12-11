@@ -429,6 +429,29 @@ test("tool-call repair keeps an explicit restriction that names every offered to
   }
 })
 
+test("tool-call repair never returns a call the request can't make: a repair cut off before its call, or one that fails, drops it", async () => {
+  const choice = { type: "function" as const, function: { name: "get_weather" } }
+  const cut = { tokens: ["<tool_call>\n<function=get_wea"], done: { finishReason: "length" as const } }
+  const fails = { tokens: [timeCall] }
+  for (const repairReply of [cut, fails]) {
+    for (const stream of [false, true]) {
+      // The first reply calls get_time, which the request doesn't allow; the repair is cut off before its name, or calls get_time again.
+      const { llm: client } = llm({ reply: (r) => (r.chat.length > 1 ? repairReply : { tokens: [timeCall] }) })
+      const body = { model: QWEN, messages: hi, tools: [weatherTool, timeTool], tool_choice: choice, repair_tool_calls: true }
+      let names: Array<string> = []
+      if (stream) {
+        for await (const chunk of await client.chat.completions.create({ ...body, stream: true })) {
+          for (const call of chunk.choices[0]?.delta.tool_calls ?? []) if (call.function?.name) names.push(call.function.name)
+        }
+      } else {
+        const completion = await client.chat.completions.create(body)
+        names = (completion.choices[0]?.message.tool_calls ?? []).map((c) => c.function.name)
+      }
+      assert.deepEqual(names, [], `${repairReply === cut ? "cut" : "failed"} repair, ${stream ? "streamed" : "whole"}`)
+    }
+  }
+})
+
 test("tool-call repair: a call to an offered tool the request didn't allow is called again with the allowed ones", async () => {
   const allowed = { type: "allowed_tools" as const, allowed_tools: { mode: "auto" as const, tools: [{ type: "function" as const, function: { name: "get_weather" } }, { type: "function" as const, function: { name: "get_news" } }] } }
   const newsTool = { type: "function" as const, function: { name: "get_news", parameters: { type: "object", properties: {} } } }

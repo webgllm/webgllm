@@ -485,7 +485,7 @@ class Completions {
     last: { calls: Array<ParsedToolCall>; malformed?: string; finishReason: FinishReason },
     signal: AbortSignal | undefined
   ): Promise<{ calls: Array<ParsedToolCall>; deltas: Array<ReplyDelta>; repairs: Array<RunTimings>; finishReason: FinishReason }> {
-    const calls = [...last.calls]
+    let calls = [...last.calls]
     const repairs: Array<RunTimings> = []
     let finishReason = last.finishReason
     let malformed = last.malformed
@@ -527,6 +527,9 @@ class Completions {
         calls[repair.index] = { name: call.name, args: call.args }
         malformed = undefined
       }
+      // A call the request can't make never comes back: one a repair didn't replace (cut off before its call, or failing its check) is dropped.
+      const callable = callableTools(plan.generate.tools, plan.generate.toolChoice)
+      calls = calls.filter((c) => callable.some((t) => t.function.name === c.name))
     }
     return { calls, deltas: malformed !== undefined ? [{ content: malformed }] : [], repairs, finishReason }
   }
