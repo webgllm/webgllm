@@ -24,6 +24,8 @@
  *
  * After a call, the reply ends, as llama.cpp's grammar ends it: after an
  * XML call, whitespace first, and with parallel calls more XML calls.
+ * The XML format's markers are matched by token id alone, never as text,
+ * where they aren't special tokens too (see opaqueVocab).
  *
  * A required call (tool_choice "required", a named tool, allowed_tools
  * "required"): the reply can't end before one (the handler masks its end).
@@ -101,6 +103,33 @@ export function callVocab(tokenizer: { vocabSize: number; tokenBytes(id: number)
   const vocab = { size, bytes, order: Int32Array.from(text), whitespace: Int32Array.from(space) }
   vocabs.set(tokenizer, vocab)
   return vocab
+}
+
+const opaqueViews = new WeakMap<CallVocab, Map<string, CallVocab>>()
+/**
+ * `vocab` with `ids` opaque: no bytes, so they're matched by id alone and
+ * never as text. llama.cpp matches a token its grammar names (`p.token`)
+ * only against its token rules, never its characters (src/llama-grammar.cpp,
+ * llama_grammar_opaque_tokens, `tok.opaque`), even where it isn't a special
+ * token and its text would read as characters (LFM3's and Qwen3.5's
+ * `<tool_call>` and `</tool_call>` are added tokens with `"special": false`).
+ * Built once per vocabulary and set of ids.
+ */
+function opaqueVocab(vocab: CallVocab, ids: ReadonlyArray<number>): CallVocab {
+  const hidden = [...new Set(ids)].filter((id) => vocab.bytes[id]?.length).sort((a, b) => a - b)
+  if (!hidden.length) return vocab
+  let byKey = opaqueViews.get(vocab)
+  if (!byKey) opaqueViews.set(vocab, (byKey = new Map()))
+  const key = hidden.join(",")
+  let view = byKey.get(key)
+  if (!view) {
+    const bytes = vocab.bytes.slice()
+    for (const id of hidden) bytes[id] = new Uint8Array(0)
+    const shown = (id: number) => !hidden.includes(id)
+    view = { size: vocab.size, bytes, order: vocab.order.filter(shown), whitespace: vocab.whitespace.filter(shown) }
+    byKey.set(key, view)
+  }
+  return view
 }
 
 type Next = () => State
@@ -794,6 +823,17 @@ export class ToolCallGrammar {
   /** A byte-level state's mask, as ready() walked it. */
   private prepared: { state: State; bits: Uint32Array } | undefined
   private readonly tools: Array<Tool>
+  /**
+   * The tokens the call's grammar names, matched by id alone, never as text,
+   * in a JSON value too (see opaqueVocab): in the XML format, its markers, as
+   * llama.cpp's qwen3-coder grammar names them with `p.token`; none in LFM2's,
+   * whose grammar writes its markers as text (`p.literal`).
+   */
+  private readonly opaque: ReadonlyArray<number>
+  /** The vocabulary the call is matched over: the tokenizer's, those tokens opaque. */
+  private readonly vocab: CallVocab
+  /** The tokens no JSON value takes, though its constraint would: the end of generation, and the opaque tokens (their text read as characters there). */
+  private readonly notInValue: ReadonlyArray<number>
   /** Whether a token of the reply was taken in yet (before one, a model that opens its own thought may). */
   private started = false
 
@@ -804,6 +844,9 @@ export class ToolCallGrammar {
     // (Its tags are special tokens alone there, matched by id as llama.cpp's p.token matches them; LFM2's are text.)
     this.thinking = createThinkingTracker({ startsInThinking: o.startsInThinking, ...(o.format !== "lfm2" && { callOpens: "<tool_call>", tags: "token" as const }) })
     this.tools = o.tools.map(toolSchema)
+    this.opaque = o.format === "lfm2" ? [] : [o.start, o.end]
+    this.vocab = opaqueVocab(o.vocab, this.opaque)
+    this.notInValue = [...o.eog, ...this.opaque]
     if (!o.startsInThinking) this.pre = this.freshPreamble()
   }
 
@@ -847,7 +890,7 @@ export class ToolCallGrammar {
       this.forget()
     } else if (s && byteLevel(s) && this.prepared?.state !== s) {
       // The mask, walked once: the tokens that go into a value are noted, and allowed once its schema is readied.
-      const bits = new Uint32Array(Math.ceil(this.o.vocab.size / 32))
+      const bits = new Uint32Array(Math.ceil(this.vocab.size / 32))
       const crossing: Array<{ json: JsonState; rest: Uint8Array; token: number }> = []
       const reached = new Map<string, object>()
       this.walk(s, bits, (json, rest, token) => {
@@ -863,13 +906,13 @@ export class ToolCallGrammar {
 
   /** Sets the bits of the tokens that may come next in a byte-level state (see allow). */
   private walk(s: State, bits: Uint32Array, into?: (s: JsonState, rest: Uint8Array, token: number) => boolean) {
-    if (s.k === "pre") return preambleBits(this.o.vocab, s, bits)
+    if (s.k === "pre") return preambleBits(this.vocab, s, bits)
     const open = s.k === "until" ? s.m === 0 : s.k === "quoted" && s.q !== 0 && !s.esc
     if (open) {
-      const { safe, rest } = split(this.o.vocab, s.k === "until" ? [s.suffix[0]] : [(s as { q: number }).q, 0x5c])
+      const { safe, rest } = split(this.vocab, s.k === "until" ? [s.suffix[0]] : [(s as { q: number }).q, 0x5c])
       bits.set(safe)
-      allow(this.o.vocab, s, bits, rest, into)
-    } else allow(this.o.vocab, s, bits, undefined, into)
+      allow(this.vocab, s, bits, rest, into)
+    } else allow(this.vocab, s, bits, undefined, into)
   }
 
   /**
@@ -914,7 +957,7 @@ export class ToolCallGrammar {
     const fresh = this.fresh.get(schemaKey(s.schema))
     if (!fresh?.constraint) return null
     const mask = fresh.constraint.computeMask()
-    fresh.starts ??= firstBytes(this.o.vocab, mask)
+    fresh.starts ??= firstBytes(this.vocab, mask)
     if (!fresh.starts[rest[0]]) return null
     const start = this.opened(fresh, mask, rest, false)
     if (start) return { tokens: start, end: rest.length }
@@ -936,7 +979,7 @@ export class ToolCallGrammar {
     const key = `${fresh.n}${ends ? "!" : ":"}${bytesKey(bytes)}`
     let found = this.opens.get(key)
     if (found === undefined) {
-      found = writeTokens(straddleIndex(this.o.vocab).ids, bytes, fresh.constraint!, mask, this.openCopies, `${fresh.n}:`, ends)
+      found = writeTokens(straddleIndex(this.vocab).ids, bytes, fresh.constraint!, mask, this.openCopies, `${fresh.n}:`, ends)
       this.opens.set(key, found)
     }
     return found
@@ -946,7 +989,7 @@ export class ToolCallGrammar {
   mask(): Uint32Array | null {
     const s = this.active
     if (s === null) return null
-    const bits = new Uint32Array(Math.ceil(this.o.vocab.size / 32))
+    const bits = new Uint32Array(Math.ceil(this.vocab.size / 32))
     switch (s.k) {
       case "end":
         for (const id of this.o.eog) setBit(bits, id)
@@ -958,15 +1001,15 @@ export class ToolCallGrammar {
         if (!this.sub) throw new Error("ToolCallGrammar.ready() must run before mask().")
         const value = this.sub.computeMask()
         bits.set(value.subarray(0, bits.length))
-        for (const id of this.o.eog) bits[id >>> 5] &= ~(1 << (id & 31))
-        if (this.sub.complete) allow(this.o.vocab, this.after!, bits)
+        for (const id of this.notInValue) bits[id >>> 5] &= ~(1 << (id & 31))
+        if (this.sub.complete) allow(this.vocab, this.after!, bits)
         // A token may also run past the value's end: a head that ends it, then the text after it.
         const after = this.after!
         if (!byteLevel(after)) return bits
-        const { bytes } = this.o.vocab
+        const { bytes } = this.vocab
         for (let first = 0; first < 256; first++) {
           if (!step(after, first)) continue
-          const pairs = straddling(this.o.vocab, first)
+          const pairs = straddling(this.vocab, first)
           for (let i = 0; i < pairs.length; i += 2) {
             const token = pairs[i], k = pairs[i + 1]
             if ((bits[token >>> 5] & (1 << (token & 31))) !== 0) continue
@@ -1008,7 +1051,7 @@ export class ToolCallGrammar {
         this.pre = null
       } else if (!thinking && this.pre) {
         // Text before a required call (a special token, like a model's own `<think>`, leaves it as it is).
-        const bytes = this.o.vocab.bytes[token] ?? new Uint8Array(0)
+        const bytes = this.vocab.bytes[token] ?? new Uint8Array(0)
         if (bytes.length) this.pre = run(this.pre, bytes)
       }
       const special = token === this.o.think ? "<think>" : token === this.o.thinkEnd ? "</think>" : token === this.o.start && this.o.format !== "lfm2" ? "<tool_call>" : undefined
@@ -1026,13 +1069,13 @@ export class ToolCallGrammar {
       this.state = s.next(token)
       return
     }
-    const bytes = this.o.vocab.bytes[token] ?? new Uint8Array(0)
+    const bytes = this.vocab.bytes[token] ?? new Uint8Array(0)
     if (s.k === "json") {
       const sub = this.sub!
       // The value ends where the text after it begins.
       let out = sub.complete && bytes.length ? run(this.after!, bytes) : null
       if (!out) {
-        if (tokenAllowed(sub.computeMask(), token)) {
+        if (!this.notInValue.includes(token) && tokenAllowed(sub.computeMask(), token)) {
           sub.accept(token)
           this.scanned = scan(this.scanned, bytes)
           this.forget()
@@ -1088,12 +1131,12 @@ export class ToolCallGrammar {
     const at = scan(this.scanned, head)
     if (at.depth !== 0 || at.str) return null
     // Most heads start with a byte no token the value takes starts with: no copy, no lookup.
-    this.starts ??= firstBytes(this.o.vocab, value)
+    this.starts ??= firstBytes(this.vocab, value)
     if (!this.starts[head[0]]) return null
     const key = bytesKey(head)
     let found = this.ends.get(key)
     if (found === undefined) {
-      found = writeTokens(straddleIndex(this.o.vocab).ids, head, this.sub!, value, this.copies, "", true)
+      found = writeTokens(straddleIndex(this.vocab).ids, head, this.sub!, value, this.copies, "", true)
       this.ends.set(key, found)
     }
     return found
@@ -1111,7 +1154,7 @@ export class ToolCallGrammar {
   private straddle(value: Uint32Array, token: number): { heads: Array<number>; out: State } | null {
     const after = this.after!
     if (!byteLevel(after)) return null
-    const bytes = this.o.vocab.bytes[token] ?? new Uint8Array(0)
+    const bytes = this.vocab.bytes[token] ?? new Uint8Array(0)
     for (let k = 1; k < bytes.length; k++) {
       const out = run(after, bytes.subarray(k))
       if (!out) continue

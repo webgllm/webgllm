@@ -53,10 +53,10 @@ const weather: ChatTool = {
 }
 const time: ChatTool = { type: "function", function: { name: "get_time", description: "", parameters: {} } }
 
-function grammar(format: "lfm3" | "lfm2", parallel = true, tools = [weather, time]) {
+function grammar(format: "lfm3" | "lfm2", parallel = true, tools = [weather, time], startsInThinking = false) {
   return new ToolCallGrammar({
     format, tools, parallel, vocab: callVocab(tokenizer), start: START, end: END, eog: [EOS], think: THINK, thinkEnd: THINK_END,
-    startsInThinking: false, json: async () => digits()
+    startsInThinking, json: async () => digits()
   })
 }
 
@@ -289,6 +289,100 @@ test("Python style: [name(key=value, ...)], strings quoted either way, other val
   assert.ok(allowed(g.mask(), idOf(", ")) && allowed(g.mask(), idOf("]")))
   await write(g, ["]", END])
   assert.ok(allowed(g.mask(), EOS) && !allowed(g.mask(), START), "the reply ends after the list")
+})
+
+// The same vocabulary with LFM3's tags as added tokens that aren't special (`"special": false` in its tokenizer.json):
+// they have their text, as the tokenizer gives it.
+const TAGS: Record<number, string> = { [START]: "<tool_call>", [END]: "</tool_call>", [THINK]: "<think>", [THINK_END]: "</think>" }
+const tagTokenizer = {
+  vocabSize: 1005,
+  tokenBytes: (id: number) => new TextEncoder().encode(TAGS[id] ?? texts.get(id) ?? ""),
+  isSpecial: (id: number) => id === EOS
+}
+const tagGrammar = (startsInThinking: boolean, parallel = true) => new ToolCallGrammar({
+  format: "lfm3", tools: [weather, time], parallel, vocab: callVocab(tagTokenizer), start: START, end: END, eog: [EOS], think: THINK, thinkEnd: THINK_END,
+  startsInThinking, json: async () => digits()
+})
+/** A reply's tokens: ids as they are, a known piece as its token, other text byte by byte. */
+const tokensOf = (parts: Array<number | string>) => parts.flatMap((p) => {
+  if (typeof p === "number") return [p]
+  const piece = [...texts].find(([, text]) => text === p)?.[0]
+  return piece !== undefined ? [piece] : [...p].map((c) => c.charCodeAt(0))
+})
+
+test("XML tags that aren't special tokens: a second <tool_call> after a call is a call, after whitespace or none (llama.cpp's p.token)", async () => {
+  const call = ["\n<function=", "get_time", ">\n", "</function>\n", END]
+  for (const between of [["\n\n"], ["\n", "\n"], [" "], []]) {
+    const g = tagGrammar(false)
+    g.observe(START)
+    await write(g, [...call, ...between, START, ...call, EOS])
+  }
+  // One call per reply: no second.
+  const one = tagGrammar(false, false)
+  one.observe(START)
+  await write(one, [...call, "\n"])
+  await one.ready()
+  assert.ok(!allowed(one.mask(), START) && allowed(one.mask(), EOS))
+})
+
+test("XML: the call's tags are opaque, never text in a value, though they aren't special tokens; the thinking's are text there", async () => {
+  // llama.cpp master names <tool_call> and </tool_call> in its qwen3-coder grammar (p.token), so they only match its
+  // token rules (src/llama-grammar.cpp, `tok.opaque`); an automatic call's grammar doesn't name the thinking's tags.
+  const g = tagGrammar(false)
+  g.observe(START)
+  await write(g, ["\n<function=", "get_weather", ">\n", "<parameter=", "city", ">", "Oslo"])
+  await g.ready()
+  assert.ok(!allowed(g.mask(), START) && !allowed(g.mask(), END))
+  assert.ok(allowed(g.mask(), THINK) && allowed(g.mask(), THINK_END))
+  assert.throws(() => g.observe(END), /didn't allow/)
+  await write(g, [THINK_END, "\n</parameter>\n", "<parameter=", "days>\n"])
+  await g.ready()
+  assert.ok(!allowed(g.mask(), START) && !allowed(g.mask(), END), "nor in a JSON value")
+})
+
+test("at every step of a call, every token the mask allows is taken in, and every other is refused (tags special or not, thinking on or off)", async () => {
+  const weatherCall = ["\n<function=", "get_weather", ">\n", "<parameter=", "city", ">", "Oslo", "\n</parameter>\n", "<parameter=", "days>\n", "12", "\n</parameter>\n", "</function>\n", END]
+  const timeCall = ["\n<function=", "get_time", ">\n", "</function>\n", END]
+  const replies: Array<Array<number | string>> = [
+    [START, ...weatherCall, EOS],
+    [START, ...weatherCall, "\n\n", START, ...timeCall, EOS],
+    [START, ...timeCall, START, ...weatherCall, EOS]
+  ]
+  const ids = [...Array(1005).keys()].filter((id) => tagTokenizer.tokenBytes(id).length || id === EOS)
+  const makers = [["tags special", (thinking: boolean) => grammar("lfm3", true, [weather, time], thinking)], ["tags text", tagGrammar]] as const
+  for (const [label, make] of makers) {
+    for (const thinking of [false, true]) {
+      for (const reply of replies) {
+        const tokens = tokensOf([...(thinking ? ["plan", THINK_END, "\n"] : []), ...reply])
+        // A grammar that took in the reply's first `n` tokens.
+        const after = async (n: number) => {
+          const g = make(thinking)
+          for (const t of tokens.slice(0, n)) {
+            await g.ready()
+            g.observe(t)
+          }
+          await g.ready()
+          return g
+        }
+        for (let i = 0; i < tokens.length; i++) {
+          const mask = (await after(i)).mask()
+          // (Outside a call nothing is held: no mask, and every token is taken in.)
+          if (mask === null) continue
+          for (const id of ids) {
+            const g = await after(i)
+            let taken = true
+            try {
+              g.observe(id)
+            } catch {
+              taken = false
+            }
+            const said = (t: number) => TAGS[t] ?? texts.get(t) ?? String(t)
+            assert.equal(taken, allowed(mask, id), `${label}, thinking ${thinking}: ${JSON.stringify(tokens.slice(0, i).map(said).join(""))} then ${JSON.stringify(said(id))}`)
+          }
+        }
+      }
+    }
+  }
 })
 
 test("the vocabulary is read once per tokenizer", () => {

@@ -862,6 +862,30 @@ test("LFM3's tags, added tokens that aren't special, reach the page's reader as 
   for (const stream of [false, true]) assert.deepEqual(read(on.messages, stream), { content: "", reasoning: "a", calls: [["get_weather", { city: "Oslo" }]] })
 })
 
+test("parallel calls with LFM3's tags as added tokens that aren't special: the second <tool_call>, after whitespace or none, is a call, thinking off or on", async () => {
+  // LFM3 wrote a call, "\n\n", then the second call's `<tool_call>`: the mask allowed it (by id) and the grammar threw on it,
+  // reading the token by its text. llama.cpp master's qwen3-coder grammar: `</tool_call>` space (`<tool_call>` "\n" call)*,
+  // its tags matched by id alone (p.token, opaque tokens).
+  const real = lfm3LikeTokenizer()
+  const read = (messages: WorkerResponse[]) => {
+    const reader = createReplyReader({ format: "lfm3", parseTools: true, tools: [weather], streamToolCalls: false, newId: () => "c" })
+    for (const m of messages) if (m.type === "token") reader.push(m.text, m.special)
+    return reader.finish({ finishReason: "stop" }).calls.map((c) => [c.name, c.args])
+  }
+  for (const between of [[id("\n\n")], []]) {
+    for (const thinking of [false, true]) {
+      const s = scripted([...(thinking ? [id("a"), THINK_END] : []), ...CALL, ...between, ...CALL], { prompt: thinking ? [2, 20, THINK] : [2, 20, THINK, THINK_END] })
+      s.model.tokenizer.isSpecial = real.isSpecial
+      s.model.tokenizer.createStreamDecoder = real.createStreamDecoder
+      await s.generate(request({ tools: [weather], thinking }))
+      const label = `between ${JSON.stringify(between.map((t) => TEXT[t]))}, thinking ${thinking}`
+      assert.equal(s.messages.find((m) => m.type === "error"), undefined, label)
+      assert.equal(done(s.messages).finishReason, "stop", label)
+      assert.deepEqual(read(s.messages), [["get_weather", { city: "Oslo" }], ["get_weather", { city: "Oslo" }]], label)
+    }
+  }
+})
+
 test("a structured answer's reasoning can't end in the XML format's call marker (llama.cpp's grammar excludes it): the answer is the JSON alone", async () => {
   // llama.cpp master's qwen3-coder handler with a response_format: the reasoning runs until `</think>` or `<tool_call>`,
   // and its grammar's body excludes both tokens; only `</think>` closes it, so `<tool_call>` is never drawn there.
