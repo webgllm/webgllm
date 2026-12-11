@@ -187,6 +187,37 @@ function descending(weights: Float32Array): Int32Array {
   return order.subarray(0, m)
 }
 
+/**
+ * The distribution of the token llama.cpp samples under a grammar
+ * (common/sampling.cpp, common_sampler_sample with grammar_first false):
+ * the sampler's chain draws from `unmasked`; a token the grammar allows is
+ * kept, and one it refuses is drawn again from the chain run on the
+ * grammar's tokens (`masked`, asked for only then). So each allowed token
+ * has its unmasked probability, plus the refused probability times its
+ * masked one. Drawing from this, or verifying a draft against it (verify),
+ * gives llama.cpp's tokens in distribution.
+ */
+export function grammarMixture(
+  unmasked: { ids: Int32Array; p: Float32Array },
+  masked: () => { ids: Int32Array; p: Float32Array },
+  allowed: (token: number) => boolean
+): { ids: Int32Array; p: Float32Array } {
+  let refused = 0
+  for (let j = 0; j < unmasked.ids.length; j++) if (unmasked.p[j]! > 0 && !allowed(unmasked.ids[j]!)) refused += unmasked.p[j]!
+  if (refused === 0) return unmasked
+  const mixed = new Map<number, number>()
+  for (let j = 0; j < unmasked.ids.length; j++) {
+    const id = unmasked.ids[j]!
+    if (unmasked.p[j]! > 0 && allowed(id)) mixed.set(id, unmasked.p[j]!)
+  }
+  const again = masked()
+  for (let j = 0; j < again.ids.length; j++) {
+    const id = again.ids[j]!
+    if (again.p[j]! > 0 && allowed(id)) mixed.set(id, (mixed.get(id) ?? 0) + refused * again.p[j]!)
+  }
+  return { ids: Int32Array.from(mixed.keys()), p: Float32Array.from(mixed.values()) }
+}
+
 /** A token drawn from a distribution (see `distribution`). */
 export function draw(
   d: { ids: Int32Array; p: Float32Array },

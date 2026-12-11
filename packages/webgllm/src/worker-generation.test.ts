@@ -12,6 +12,7 @@ import type { WorkerRequest, WorkerResponse } from "./protocol.js"
 import type { Constraint } from "./constraint/index.js"
 import { PrefixStore } from "./prefix-store.js"
 import { splitThinking } from "./reply.js"
+import { seededUniforms } from "./seeded-random.js"
 
 const require = createRequire(join(process.cwd(), "package.json"))
 const { build } = await import(pathToFileURL(require.resolve("esbuild")).href) as typeof import("esbuild")
@@ -41,7 +42,7 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
   import { DEFAULT_REPEAT_LAST_N, PenaltyWindow } from './penalty-window.js';
   import { seededUniforms } from './seeded-random.js';
   import { CodedError } from './worker-errors.js';
-  import { createSampler, draw, drawAt, logprobsOf, verify, verifyAt } from './sampler.js';
+  import { createSampler, draw, drawAt, grammarMixture, logprobsOf, verify, verifyAt } from './sampler.js';
   import { DraftPolicy, draftTimes, lookupDraft } from './draft.js';
   import { closesWithText, createThinkingSplitter, createThinkingTracker, THINK_OPEN } from './reply.js';
   const MAX_CHUNKS = 64, TUNING = { draftMatch: 2, draftStart: 4, guessDrafts: 0 };
@@ -90,7 +91,7 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
   const seen: number[][] = [], penalties: Array<[number, number]> = []
   let position = 0
   // Whole-logit readbacks, and raw prompts tokenized.
-  const reads = { logits: 0, raw: [] as string[], forwards: [] as number[] }
+  const reads = { logits: 0, raw: [] as string[], forwards: [] as number[], unmaskedToo: [] as boolean[] }
   const claims: number[] = []
   // With `ranked`, the model's picks by the reply's position, each the first its mask allows (what argmax over
   // masked logits does): row r of a batch starting at reply token i picks for position i + r + 1.
@@ -150,12 +151,16 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
       reads.logits++
       return logits
     },
-    async candidates() {
+    // The candidates with the mask in force (refused ones at -Infinity), and without it when asked for too.
+    async candidates(_row = 0, _k = 0, _penalty = 1, _guess = false, _presence = 0, unmaskedToo = false) {
       const [ids, logits] = options.candidates!
-      return { ids: Int32Array.from(ids), logits: Float32Array.from(logits) }
+      const raw = { ids: Int32Array.from(ids), logits: Float32Array.from(logits) }
+      reads.unmaskedToo.push(unmaskedToo)
+      const masked = { ids: raw.ids, logits: raw.logits.map((l, i) => allows(current, ids[i]!) ? l : -Infinity) }
+      return unmaskedToo && current ? { ...masked, unmasked: raw } : masked
     },
-    async pick(_row: number, rows: number) {
-      return Promise.all(Array.from({ length: rows }, () => this.candidates()))
+    async pick(_row: number, rows: number, _k = 0, _penalty = 1, _seen: unknown[] = [], _guess = false, _row0 = 0, _presence = 0, unmaskedToo = false) {
+      return Promise.all(Array.from({ length: rows }, () => this.candidates(0, 0, 1, false, 0, unmaskedToo)))
     }
   }
   const tokenizer = {
@@ -263,6 +268,22 @@ test("greedy text is unchanged by a seed", async () => {
   const seeded = scripted([id("a"), id("b"), id("c")])
   await seeded.generate(request({ seed: 7 }))
   assert.equal(text(seeded.messages), text(plain.messages))
+})
+
+test("under a mask a token is drawn as llama.cpp draws it with a grammar: unmasked first, masked only for a refused token", async () => {
+  // Unmasked, top-k 2 keeps the end (0.5) and a (0.3): 0.625 and 0.375. The end is refused (a required call isn't
+  // written), so a gets 0.375 plus 0.625 times its masked share (top-k 2 of a 0.3, b 0.2: 0.6), 0.75 in all, and b 0.25.
+  // Masking first would give a 0.6 and b 0.4.
+  const a = id("a"), b = id("b")
+  const candidates: [number[], number[]] = [[EOS, a, b], [Math.log(0.5), Math.log(0.3), Math.log(0.2)]]
+  const sampling = { temperature: 1, top_k: 2, repetition_penalty: 1 }
+  // A seed whose first draw falls between the two: a with llama.cpp's rule, b with the mask first.
+  let seed = 0
+  while (!(seededUniforms(seed)(0) > 0.62 && seededUniforms(seed)(0) < 0.73)) seed++
+  const s = scripted([], { candidates, prompt: [2, 20, THINK] })
+  await s.generate(request({ sampling, seed, maxTokens: 1, thinking: true, tools: [weather], toolChoice: "required" }))
+  assert.equal(text(s.messages), "<think>a")
+  assert.deepEqual(s.reads.unmaskedToo, [true])
 })
 
 test("a seed reproduces a sampled reply", async () => {

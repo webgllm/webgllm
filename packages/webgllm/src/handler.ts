@@ -24,7 +24,7 @@ import type { ModelFile } from "./model-meta.js"
 import { WEBGLLM } from "./protocol.js"
 import type { FinishReason, RunTimings, TokenLogprob, WorkerRequest, WorkerResponse } from "./protocol.js"
 import { DraftPolicy, draftTimes, lookupDraft, type DraftTimes } from "./draft.js"
-import { createSampler, draw, drawAt, logprobsOf, verify, verifyAt } from "./sampler.js"
+import { createSampler, draw, drawAt, grammarMixture, logprobsOf, verify, verifyAt } from "./sampler.js"
 import { download, incumbentGpuTuning, previousGpuTuning, readGpuNotes, saveManifest, sharedGpuTuning, storedFile, writeGpuNote } from "./storage.js"
 import { loadTokenizer } from "./tokenizer.js"
 import { ggufVocabIds } from "./end-of-generation.js"
@@ -1654,17 +1654,19 @@ async function generate(request: GenerateRequest) {
       if (guess && engine.guessing) guessed = engine.guessedToken
       return { ids: Int32Array.of(token), p: Float32Array.of(1) }
     }
+    // Under a mask, the token is drawn as llama.cpp draws it with a grammar: without the mask, and again
+    // with it only where the mask refuses that token (see grammarMixture).
     if (onGpu) {
-      const { ids, logits } = await engine.candidates(
+      const { ids, logits, unmasked } = await engine.candidates(
         r,
         sampling.top_k,
         penalty(),
         guess,
-        presence()
+        presence(),
+        !!mask
       )
       if (guess && engine.guessing) guessed = engine.guessedToken
-      const d = sampler.distribution(logits)
-      return { ids: Int32Array.from(d.ids, (i) => ids[i]), p: d.p }
+      return mixed(ids, logits, unmasked, mask)
     }
     let logits = await engine.logits(r)
     if (logits.length > vocab) logits.fill(-Infinity, vocab)
@@ -1672,10 +1674,20 @@ async function generate(request: GenerateRequest) {
     // what the model's distribution is, before the sampler's own settings.
     if (processor) logits = processor.processLogits(logits)
     for (const [token, value] of bias) logits[token] += value
+    const free = mask ? logits.slice() : logits
     if (mask) maskLogits(logits, mask)
     const of = request.logprobs ? logprobsOf(logits, request.topLogprobs ?? 0, logprobEntry) : undefined
-    const d = sampler.distribution(logits, penalize())
+    const d = mask ? grammarMixture(sampler.distribution(free, penalize()), () => sampler.distribution(logits, penalize()), (t) => tokenAllowed(mask, t)) : sampler.distribution(logits, penalize())
     return of ? { ...d, of } : d
+  }
+  // GPU candidates as a distribution: with the mask's and without it, mixed as grammarMixture says.
+  const mixed = (ids: Int32Array, logits: Float32Array, unmasked: { ids: Int32Array; logits: Float32Array } | undefined, mask: Uint32Array | undefined | null) => {
+    const of = (from: { ids: Int32Array; logits: Float32Array }) => {
+      const d = sampler.distribution(from.logits)
+      return { ids: Int32Array.from(d.ids, (i) => from.ids[i]!), p: d.p }
+    }
+    if (!unmasked || !mask) return of({ ids, logits })
+    return grammarMixture(of(unmasked), () => of({ ids, logits }), (t) => tokenAllowed(mask, t))
   }
   // On the GPU: the distributions after rows 0..rows-1 of a batch whose
   // inputs after the first are `drafts`, in one pass and one readback.
@@ -1685,10 +1697,14 @@ async function generate(request: GenerateRequest) {
     guess: boolean,
     masks?: readonly Uint32Array[]
   ) => {
-    if (masks) engine.setAllowedTokenRows(masks)
-    else {
+    let rowMasks: readonly Uint32Array[] | null = null
+    if (masks) {
+      engine.setAllowedTokenRows(masks)
+      rowMasks = masks
+    } else {
       await grammar?.ready()
-      updateAllowed()
+      const mask = updateAllowed()
+      rowMasks = mask ? [mask] : null
     }
     // Each row's penalties as drawing the drafts one by one would give them.
     const seenRows = penalize() ? seen.ahead(drafts) : []
@@ -1715,13 +1731,12 @@ async function generate(request: GenerateRequest) {
       seenRows,
       guess,
       0,
-      presence()
+      presence(),
+      rowMasks !== null
     )
     if (guess && engine.guessing) guessed = engine.guessedToken
-    return picked.map(({ ids, logits }) => {
-      const d = sampler.distribution(logits)
-      return { ids: Int32Array.from(d.ids, (i) => ids[i]), p: d.p }
-    })
+    // (One mask is every row's; else row i has its own.)
+    return picked.map(({ ids, logits, unmasked }, i) => mixed(ids, logits, unmasked, rowMasks && rowMasks[rowMasks.length === 1 ? 0 : i]))
   }
 
   // Stop sequences end the answer (see stop-sequences.ts), but not inside a
