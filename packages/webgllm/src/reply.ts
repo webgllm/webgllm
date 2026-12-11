@@ -257,28 +257,50 @@ export function createThinkingTracker(o: { startsInThinking: boolean; tags?: "to
  *
  * In both, a thought of whitespace alone is none (common/chat-peg-parser.cpp).
  */
-export function createThinkingSplitter(o: { format?: ToolFormat } = {}) {
-  return (o.format ?? "lfm3") !== "lfm2" ? xmlSplitter() : textSplitter()
+export function createThinkingSplitter(o: { format?: ToolFormat } & SplitterWatch = {}) {
+  return (o.format ?? "lfm3") !== "lfm2" ? xmlSplitter(o) : textSplitter(o)
+}
+
+/**
+ * What a splitter reports of where things are in the reply's text it was given (its characters, counted from the
+ * first): the tags it reads (`onTag`), each piece of thought it shows (`onThought`), and where the answer it shows
+ * starts (`onAnswer`; from there the answer is the text as written). Its `pending` says where a tag it waits on may
+ * start (-1: none).
+ */
+export type SplitterWatch = {
+  onTag?: (from: number, to: number) => void
+  onThought?: (from: number, to: number) => void
+  onAnswer?: (from: number) => void
 }
 
 /** The XML format's splitter (see createThinkingSplitter). */
-function xmlSplitter() {
+function xmlSplitter(watch: SplitterWatch = {}) {
   const CALL = "<tool_call>"
   let state: "start" | "thinking" | "answer" = "start"
   let buffer = ""
+  /** Where `buffer` starts in the reply's text. */
+  let base = 0
   /** Where special tokens' text starts in `buffer`. */
   let tags: Array<number> = []
   let thought = false
   let answered = false
+  let pending = -1
 
   const drop = (n: number) => {
     buffer = buffer.slice(n)
+    base += n
     tags = tags.filter((t) => t >= n).map((t) => t - n)
   }
-  const think = (text: string, pieces: Array<ReplyPiece>) => {
-    if (!thought) text = text.trimStart()
+  /** A piece of thought, `from` where it starts in the reply's text. */
+  const think = (text: string, from: number, pieces: Array<ReplyPiece>) => {
+    if (!thought) {
+      const trimmed = text.trimStart()
+      from += text.length - trimmed.length
+      text = trimmed
+    }
     if (!text) return
     thought = true
+    watch.onThought?.(from, from + text.length)
     pieces.push({ kind: "thinking", text })
   }
   const answer = (pieces: Array<ReplyPiece>) => {
@@ -286,9 +308,12 @@ function xmlSplitter() {
     if (!answered) while (skip < buffer.length && /\s/.test(buffer[skip] as string) && !tags.includes(skip)) skip++
     const text = buffer.slice(skip)
     const at = tags.filter((t) => t >= skip).map((t) => t - skip)
+    const from = base + skip
+    base += buffer.length
     buffer = ""
     tags = []
     if (!text) return
+    if (!answered) watch.onAnswer?.(from)
     answered = true
     pieces.push({ kind: "answer", text, ...(at.length && { tags: at }) })
   }
@@ -306,12 +331,17 @@ function xmlSplitter() {
   function push(text: string, at: ReadonlyArray<number> = []): Array<ReplyPiece> {
     tags.push(...at.map((t) => t + buffer.length))
     buffer += text
+    pending = -1
     const pieces: Array<ReplyPiece> = []
     for (;;) {
       if (state === "start") {
         if (!buffer) return pieces
-        if (tags[0] === 0 && buffer.length < THINK_OPEN.length && THINK_OPEN.startsWith(buffer)) return pieces
+        if (tags[0] === 0 && buffer.length < THINK_OPEN.length && THINK_OPEN.startsWith(buffer)) {
+          pending = base
+          return pieces
+        }
         if (tags[0] === 0 && buffer.startsWith(THINK_OPEN)) {
+          watch.onTag?.(base, base + THINK_OPEN.length)
           drop(THINK_OPEN.length)
           state = "thinking"
         } else state = "answer"
@@ -322,17 +352,20 @@ function xmlSplitter() {
           let end = found ? found.at : buffer.length
           if (!found && buffer.endsWith("\n")) end--
           if (found && buffer[end - 1] === "\n") end--
-          think(buffer.slice(0, end), pieces)
+          think(buffer.slice(0, end), base, pieces)
           drop(end)
+          if (found) pending = base + (found.at - end)
           return pieces
         }
         if (found.tag === THINK_CLOSE) {
           const text = buffer.slice(0, found.at)
-          think(text.endsWith("\n") ? text.slice(0, -1) : text, pieces)
+          think(text.endsWith("\n") ? text.slice(0, -1) : text, base, pieces)
+          watch.onTag?.(base + found.at, base + found.at + THINK_CLOSE.length)
           drop(found.at + THINK_CLOSE.length)
         } else {
-          // (The call's marker stays: it starts the answer's call.)
-          think(buffer.slice(0, found.at), pieces)
+          // (The call's marker stays: it starts the answer's call. It's a tag all the same: it ended the thought.)
+          think(buffer.slice(0, found.at), base, pieces)
+          watch.onTag?.(base + found.at, base + found.at + CALL.length)
           drop(found.at)
         }
         state = "answer"
@@ -345,46 +378,67 @@ function xmlSplitter() {
 
   function flush(): Array<ReplyPiece> {
     const pieces: Array<ReplyPiece> = []
-    if (state === "thinking") think(buffer, pieces)
+    if (state === "thinking") think(buffer, base, pieces)
     else if (buffer) answer(pieces)
+    base += buffer.length
     buffer = ""
     tags = []
+    pending = -1
     return pieces
   }
 
-  return { push, flush }
+  return { push, flush, get pending() { return pending } }
 }
 
 /** LFM2's splitter: tags as text (see createThinkingSplitter). */
-function textSplitter() {
+function textSplitter(watch: SplitterWatch = {}) {
   let state: "start" | "thinking" | "answer" = "start"
   let buffer = ""
+  /** Where `buffer` starts in the reply's text. */
+  let base = 0
   let thought = false
-  // (A thought's whitespace, held until text shows it isn't all there is.)
+  let answered = false
+  // (A thought's whitespace, held until text shows it isn't all there is, and where it starts.)
   let blank = ""
+  let blankFrom = 0
+  let pending = -1
 
-  const think = (text: string, pieces: Array<ReplyPiece>) => {
+  const think = (text: string, from: number, pieces: Array<ReplyPiece>) => {
     if (!thought) {
+      if (!blank) blankFrom = from
       blank += text
       if (!blank.trim()) return
       text = blank
+      from = blankFrom
       blank = ""
     }
     if (!text) return
     thought = true
+    watch.onThought?.(from, from + text.length)
     pieces.push({ kind: "thinking", text })
   }
-  const answer = (text: string): Array<ReplyPiece> => (text ? [{ kind: "answer", text }] : [])
+  const answer = (text: string): Array<ReplyPiece> => {
+    const from = base
+    base += text.length
+    if (!text) return []
+    if (!answered) watch.onAnswer?.(from)
+    answered = true
+    return [{ kind: "answer", text }]
+  }
 
   function push(text: string, _tags?: ReadonlyArray<number>): Array<ReplyPiece> {
     buffer += text
+    pending = -1
     const pieces: Array<ReplyPiece> = []
     for (;;) {
       if (state === "start") {
         if (buffer.startsWith(THINK_OPEN)) {
+          watch.onTag?.(base, base + THINK_OPEN.length)
           buffer = buffer.slice(THINK_OPEN.length)
+          base += THINK_OPEN.length
           state = "thinking"
         } else if (THINK_OPEN.startsWith(buffer)) {
+          if (buffer) pending = base
           return pieces
         } else {
           state = "answer"
@@ -393,11 +447,15 @@ function textSplitter() {
         const close = buffer.indexOf(THINK_CLOSE)
         if (close < 0) {
           const keep = partialTag(buffer, THINK_CLOSE)
-          think(buffer.slice(0, buffer.length - keep), pieces)
+          think(buffer.slice(0, buffer.length - keep), base, pieces)
+          base += buffer.length - keep
           buffer = buffer.slice(buffer.length - keep)
+          if (keep) pending = base
           return pieces
         }
-        think(buffer.slice(0, close), pieces)
+        think(buffer.slice(0, close), base, pieces)
+        watch.onTag?.(base + close, base + close + THINK_CLOSE.length)
+        base += close + THINK_CLOSE.length
         buffer = buffer.slice(close + THINK_CLOSE.length)
         state = "answer"
       } else {
@@ -411,15 +469,17 @@ function textSplitter() {
   function flush(): Array<ReplyPiece> {
     const rest = buffer
     buffer = ""
+    pending = -1
     if (state === "thinking") {
       const pieces: Array<ReplyPiece> = []
-      think(rest, pieces)
+      think(rest, base, pieces)
+      base += rest.length
       return pieces
     }
     return answer(rest)
   }
 
-  return { push, flush }
+  return { push, flush, get pending() { return pending } }
 }
 
 /**
@@ -475,126 +535,6 @@ export function placeTokens(text: string, at: number, parts: ReadonlyArray<{ pla
   }
 }
 
-/**
- * The tags in a reply its reader reads as tags, as the reply is written, so that no stop sequence leaves a piece of
- * one in what's posted (see `safe`). One question for every tag, a token or text: would the reader read it as a tag
- * there? (See createThinkingSplitter and the tool call reader.)
- * - The XML format (special tokens' text alone): a `<think>` token as the reply's first text; the `</think>` or
- *   `<tool_call>` token that ends that thought; where the reader reads calls (`calls`), `<tool_call>` and
- *   `</tool_call>` tokens in the answer.
- * - LFM2 (text, in any tokens): `<think>` as the reply's first text, the `</think>` that ends that thought, and where
- *   the reader reads calls, `<|tool_call_start|>` and `<|tool_call_end|>` in the answer; a tag the text ends partway
- *   through included, until what comes next says.
- * Elsewhere those characters, and other special tokens' text, are text. Each piece of text is looked at once.
- */
-export function createTagGuard(o: { format?: ToolFormat; calls: boolean }) {
-  const xml = (o.format ?? "lfm3") !== "lfm2"
-  const CALL_TAGS = xml ? ["<tool_call>", "</tool_call>"] : ["<|tool_call_start|>", "<|tool_call_end|>"]
-  let phase: "start" | "thought" | "answer" = "start"
-  /** The tags read so far, in order: where each starts and ends. */
-  const tags: Array<[number, number]> = []
-  /** Where a tag the text ends partway through may start (LFM2's), or -1. */
-  let partial = -1
-  /** The reply's length so far, and (LFM2's) its text not yet settled, from `windowAt` on. */
-  let length = 0
-  let window = ""
-  let windowAt = 0
-
-  /** Takes in the reply's next piece of text and the special token it ends with, if any. */
-  function push(piece: string, special?: string) {
-    length += piece.length
-    partial = -1
-    if (xml) {
-      if (!special) {
-        if (phase === "start" && length) phase = "answer"
-        return
-      }
-      const at = length - special.length
-      if (phase === "start") {
-        if (at === 0 && special === THINK_OPEN) {
-          tags.push([0, length])
-          phase = "thought"
-          return
-        }
-        phase = "answer"
-      }
-      if (phase === "thought") {
-        if (special === THINK_CLOSE || special === "<tool_call>") {
-          tags.push([at, length])
-          phase = "answer"
-        }
-        return
-      }
-      if (o.calls && CALL_TAGS.includes(special)) tags.push([at, length])
-      return
-    }
-    window += piece
-    for (;;) {
-      if (phase === "start") {
-        if (window.length < THINK_OPEN.length && THINK_OPEN.startsWith(window)) {
-          if (window) partial = 0
-          return
-        }
-        if (window.startsWith(THINK_OPEN)) {
-          tags.push([0, THINK_OPEN.length])
-          phase = "thought"
-          window = window.slice(THINK_OPEN.length)
-          windowAt = THINK_OPEN.length
-        } else phase = "answer"
-        continue
-      }
-      const of = phase === "thought" ? [THINK_CLOSE] : o.calls ? CALL_TAGS : []
-      if (!of.length) {
-        window = ""
-        windowAt = length
-        return
-      }
-      let at = -1
-      let tag = ""
-      for (const t of of) {
-        const i = window.indexOf(t)
-        if (i >= 0 && (at < 0 || i < at)) {
-          at = i
-          tag = t
-        }
-      }
-      if (at >= 0) {
-        tags.push([windowAt + at, windowAt + at + tag.length])
-        window = window.slice(at + tag.length)
-        windowAt += at + tag.length
-        if (phase === "thought") phase = "answer"
-        continue
-      }
-      // (What's before a tag's possible start is settled.)
-      const longest = Math.max(...of.map((t) => t.length))
-      for (let k = Math.min(longest - 1, window.length); k > 0; k--) {
-        const end = window.slice(-k)
-        if (of.some((t) => t.length > k && t.startsWith(end))) {
-          partial = length - k
-          break
-        }
-      }
-      const keep = Math.min(window.length, longest - 1)
-      windowAt += window.length - keep
-      window = window.slice(window.length - keep)
-      return
-    }
-  }
-
-  /** The last place at or before `end` that isn't inside a tag the reader reads (nor one the text ends partway through). */
-  function safe(end: number) {
-    let at = end
-    if (partial >= 0 && at > partial) at = partial
-    for (let k = tags.length - 1; k >= 0; k--) {
-      const [start, stop] = tags[k]!
-      if (stop <= at) break
-      if (start < at) at = start
-    }
-    return at
-  }
-
-  return { push, safe }
-}
 
 /**
  * Where in a reply's text its reader shows a thought (see createThinkingSplitter), or null where it shows none: a

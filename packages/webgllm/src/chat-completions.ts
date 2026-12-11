@@ -496,7 +496,7 @@ export function planCompletion(params: ChatCompletionCreateParams): CompletionPl
     logprobs,
     generate,
     // A JSON answer can't hold markup; "none" reads no calls.
-    parseTools: tools.length > 0 && !outputSchema && toolChoice !== "none",
+    parseTools: readsToolCalls({ tools, outputSchema, toolChoice }),
     parallelToolCalls: body.parallel_tool_calls !== false,
     repairToolCalls: body.repair_tool_calls === true
   }
@@ -523,6 +523,11 @@ export type GenerationEnd = {
   finishReason: WorkerFinishReason
 }
 
+/** Whether a reply's calls are read (its reader's parseTools): tools offered, no JSON answer (which can't hold markup), and a choice that isn't "none". */
+export function readsToolCalls(o: { tools?: ReadonlyArray<unknown>; outputSchema?: object | undefined; toolChoice?: ToolChoice | undefined }) {
+  return (o.tools?.length ?? 0) > 0 && !o.outputSchema && (o.toolChoice ?? "auto") !== "none"
+}
+
 /**
  * Reads the worker's raw text as it streams: thinking into
  * `reasoning_content`, the answer into `content` (shown as it comes, up to
@@ -542,9 +547,25 @@ export function createReplyReader(options: {
   streamToolCalls?: boolean
   newId?: () => string
 }) {
+  // Where in the reply's text the reader reads tags and markers (in order), where it shows thought, and where its
+  // answer starts (see outside and reasoning).
+  const syntax: Array<[number, number]> = []
+  const thought: Array<[number, number]> = []
+  let answerFrom = 0
   // Thinking and answer as llama.cpp reads them in the model's format (see createThinkingSplitter).
-  const thinking = createThinkingSplitter(options.format ? { format: options.format } : {})
-  const tools = options.parseTools ? createToolCallSplitter(options.format ? { format: options.format } : {}) : null
+  const thinking = createThinkingSplitter({
+    ...(options.format && { format: options.format }),
+    onTag: (from, to) => { syntax.push([from, to]) },
+    onThought: (from, to) => {
+      const last = thought[thought.length - 1]
+      if (last && last[1] === from) last[1] = to
+      else thought.push([from, to])
+    },
+    onAnswer: (from) => { answerFrom = from }
+  })
+  const tools = options.parseTools
+    ? createToolCallSplitter({ ...(options.format && { format: options.format }), onTag: (from, to) => { syntax.push([answerFrom + from, answerFrom + to]) } })
+    : null
   const newId = options.newId ?? (() => randomId("call_"))
   const streamer = tools && options.streamToolCalls
     ? createToolCallStreamer({ tools: options.tools ?? [], parallel: options.parallelToolCalls !== false, newId, tokenTags: (options.format ?? "lfm3") !== "lfm2" })
@@ -563,6 +584,25 @@ export function createReplyReader(options: {
   }
 
   return {
+    /**
+     * The last place at or before `end` in the reply's text so far that isn't inside a tag or marker the reader reads
+     * as one, nor in one it waits on: where the text can end without leaving a piece of one.
+     */
+    outside(end: number): number {
+      let at = end
+      const waiting = [thinking.pending, tools && tools.pending >= 0 ? answerFrom + tools.pending : -1].filter((p) => p >= 0)
+      for (const p of waiting) if (at > p) at = p
+      for (let k = syntax.length - 1; k >= 0; k--) {
+        const [from, to] = syntax[k]!
+        if (to <= at) break
+        if (from < at) at = from
+      }
+      return at
+    },
+    /** Where in the reply's text the thought it showed is, in order. */
+    get reasoning(): ReadonlyArray<readonly [number, number]> {
+      return thought
+    },
     /** `tags`: where in `text` a special token's text starts (the XML format's tags are those alone, see createThinkingSplitter). */
     push(text: string, tags?: ReadonlyArray<number>): Array<StreamDelta> {
       return read(thinking.push(text, tags), [])

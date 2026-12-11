@@ -49,7 +49,8 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
   import { createSampler, draw, drawAt, grammarMixture, logprobsOf, verify, verifyAt } from './sampler.js';
   import { resolveSampling } from './model-sampling.js';
   import { DraftPolicy, draftTimes, lookupDraft } from './draft.js';
-  import { closesWithText, createThinkingSplitter, createThinkingTracker, createTagGuard, opensWithText, placeTokens, THINK_OPEN, thoughtTokens } from './reply.js';
+  import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, placeTokens, THINK_OPEN, thoughtTokens } from './reply.js';
+  import { createReplyReader, readsToolCalls } from './chat-completions.js';
   const MAX_CHUNKS = 64, TUNING = { draftMatch: 2, draftStart: 4, guessDrafts: 0 };
   const DRAFTS = 7, GUESS_MIN_HITS = 0.6, GUESS_WINDOW = 16;
   // (Text prompts: the image steps pass the prompt through; image-input.test.ts covers them.)
@@ -1581,6 +1582,31 @@ test("LFM2's answer text that only looks like a tag's start is posted as the sto
       }
 })
 
+test("LFM2's call markers are cut by a stop sequence only where its reader reads them: the opening one in the answer where calls are read; a closing one with no call open is text; on every sampling path, speculative or not", async () => {
+  const FREE = 10 + words.length
+  const extra = ["<|tool_call_start|>", "<|tool_call_end|>"]
+  extra.forEach((w, i) => { TEXT[FREE + i] = w })
+  const x = (w: string) => FREE + extra.indexOf(w)
+  try {
+    for (const c of [
+      { reply: [id("Hello"), x("<|tool_call_end|>")], stop: "call_end", tools: true, posted: "Hello<|tool_" },
+      { reply: [id("Hello"), x("<|tool_call_end|>")], stop: "call_end", tools: false, posted: "Hello<|tool_" },
+      { reply: [id("Hello"), x("<|tool_call_start|>")], stop: "call_start", tools: true, posted: "Hello" },
+      { reply: [id("Hello"), x("<|tool_call_start|>")], stop: "call_start", tools: false, posted: "Hello<|tool_" }
+    ])
+      for (const path of PATHS)
+        for (const speculative of [false, true]) {
+          const label = `${JSON.stringify(c.reply.map((t) => TEXT[t]))} stop ${JSON.stringify(c.stop)} tools ${c.tools}, ${path.label}, speculative ${speculative}`
+          const s = scripted([], { ranked: [...c.reply.map((t) => [t]), [EOS]], prompt: [2, 20, 21, ...c.reply, 2, 20, 21], drafting: speculative })
+          await s.generate(request({ model: LFM2_MODEL, thinking: undefined, stop: [c.stop], ...(c.tools && { tools: [weather] }), speculative, ...path.extra }))
+          assert.equal(s.messages.find((m) => m.type === "error"), undefined, label)
+          assert.equal(text(s.messages), c.posted, label)
+        }
+  } finally {
+    extra.forEach((_, i) => { delete TEXT[FREE + i] })
+  }
+})
+
 test("the XML format's tag tokens are cut by a stop sequence only where its reader reads them as tags: <think> first, the close of that thought, call markers in the answer where calls are read; elsewhere they're text; on every sampling path, speculative or not", async () => {
   for (const c of [
     // A </think> or <think> token in the answer is text.
@@ -1591,7 +1617,10 @@ test("the XML format's tag tokens are cut by a stop sequence only where its read
     { reply: [THINK, id("a"), THINK_END, id("Hello")], stop: "hin", tools: false, posted: "" },
     // A call marker is a tag where calls are read, text where they aren't.
     { reply: [id("Hello"), TOOL_CALL], stop: "ool", tools: true, posted: "Hello" },
-    { reply: [id("Hello"), TOOL_CALL], stop: "ool", tools: false, posted: "Hello<t" }
+    { reply: [id("Hello"), TOOL_CALL], stop: "ool", tools: false, posted: "Hello<t" },
+    // A call's closing marker with no call open is the answer's text, tools or none.
+    { reply: [id("Hello"), TOOL_CALL_END], stop: "call>", tools: true, posted: "Hello</tool_" },
+    { reply: [id("Hello"), TOOL_CALL_END], stop: "call>", tools: false, posted: "Hello</tool_" }
   ])
     for (const path of PATHS)
       for (const speculative of [false, true]) {
@@ -1652,6 +1681,136 @@ test("a long reply's work per token stays the same however long it gets: LFM2, L
         const long = await time(format, 50_000, stops, budget)
         assert.ok(long / short < 9, `${format.name} stops ${stops} budget ${budget}: ${short.toFixed(0)} ms for 12,500 tokens, ${long.toFixed(0)} ms for 50,000`)
       }
+})
+
+test("property: a stop sequence cut from any reply (LFM2, LFM3, Qwen3.5's prompt; tools read or not; thought, answer and calls; tags as tokens or text, in place or out of it) posts the text the stop filter cuts, ending only where the page's reader, reading the whole reply, has no tag or marker it reads (nor one it waits on); and what the reader then shows is the start of what it shows of the whole reply", async () => {
+  const random = seededUniforms(31)
+  const FREE = 10 + words.length
+  const formats = [
+    { name: "LFM2", model: LFM2_MODEL, reader: "lfm2" as const, prompt: [2, 20, 21], opens: true },
+    { name: "LFM3", model: "LiquidAI/LFM3-1.7B-GGUF", reader: "lfm3" as const, prompt: [2, 20, THINK], opens: false },
+    { name: "LFM3 opening its own thought", model: "LiquidAI/LFM3-1.7B-GGUF", reader: "lfm3" as const, prompt: [2, 20, 21], opens: true },
+    { name: "Qwen3.5's prompt", model: "LiquidAI/LFM3-1.7B-GGUF", reader: "lfm3" as const, prompt: [2, 20, THINK, id("\n\n")], opens: false }
+  ]
+  const texts = ["a", " b", "\n", "<", "</", "<th", "</thi", "<think", "</think>", "<think>", "<tool_c", "</tool_call>", "<tool_call>", "<|tool_call_start|>", "<|tool_call_end|>", "<|tool_", "call>", "x"]
+  const tokensOf = (format: (typeof formats)[number]) => [
+    ...(format.opens ? [pick2(["<think>", THINK])] : []),
+    ...Array.from({ length: Math.floor(rr() * 3) }, () => pick2(texts)),
+    ...(rr() < 0.8 ? [pick2(["</think>", THINK_END])] : []),
+    ...Array.from({ length: Math.floor(rr() * 4) }, () => pick2([...texts, THINK, THINK_END, TOOL_CALL, TOOL_CALL_END]))
+  ]
+  let run = 0
+  let n = 0
+  const rr = () => random(run * 4096 + n++)
+  const pick2 = <T>(xs: readonly T[]) => xs[Math.floor(rr() * 0.999999 * xs.length)]!
+  let skipped = 0
+  for (; run < 300; run++) {
+    n = 0
+    const format = formats[run % formats.length]!
+    const tools = rr() < 0.5
+    const toolChoice = tools && rr() < 0.3 ? ("none" as const) : undefined
+    // The reply: text split into tokens of 1 to 5 characters (each a token of this run's own), and special tokens.
+    const added: number[] = []
+    const tokenOf = (piece: string) => {
+      const known = added.find((t) => TEXT[t] === piece)
+      if (known !== undefined) return known
+      // (Past the scripted vocabulary's room, the piece's characters one by one, tokens of their own.)
+      const t = FREE + added.length
+      if (t >= 64) return -1
+      TEXT[t] = piece
+      added.push(t)
+      return t
+    }
+    const reply: number[] = []
+    let roomless = false
+    let pending = ""
+    const flushText = () => {
+      for (let at = 0; at < pending.length;) {
+        const len = Math.min(pending.length - at, 1 + Math.floor(rr() * 8))
+        reply.push(tokenOf(pending.slice(at, at + len)))
+        if (reply[reply.length - 1] === -1) roomless = true
+        at += len
+      }
+      pending = ""
+    }
+    for (const part of tokensOf(format)) {
+      if (typeof part === "number") {
+        flushText()
+        reply.push(part)
+      } else pending += part
+    }
+    flushText()
+    if (!reply.length) reply.push(tokenOf("x"))
+    if (roomless || reply.includes(-1)) {
+      for (const t of added) delete TEXT[t]
+      skipped++
+      continue
+    }
+    const path = PATHS[run % PATHS.length]!
+    const speculative = run % 2 === 0
+    const generate = async (extra: Partial<Request>) => {
+      const s = scripted([], { ranked: [...reply.map((t) => [t]), [EOS]], prompt: [...format.prompt, ...reply, ...format.prompt], drafting: speculative })
+      await s.generate(request({ model: format.model, thinking: true, ...(tools && { tools: [weather] }), ...(toolChoice && { toolChoice }), speculative, ...path.extra, ...extra }))
+      return s
+    }
+    let label = `run ${run}: ${format.name} ${JSON.stringify(reply.map((t) => TEXT[t]))} tools ${tools} ${toolChoice ?? "auto"} ${path.label} speculative ${speculative}`
+    try {
+      // The reply as written, and a stop sequence from it, most often one that starts inside a tag or marker.
+      const first = await generate({}).catch(() => null)
+      if (!first) {
+        skipped++
+        continue
+      }
+      const all = text(first.messages)
+      if (all.length < 2) continue
+      const marks = [...all.matchAll(/<\/?(think|tool_call)>|<\|tool_call_(start|end)\|>/g)]
+      const mark = marks.length && rr() < 0.7 ? marks[Math.floor(rr() * 0.999999 * marks.length)]! : undefined
+      const from = mark ? mark.index + 1 + Math.floor(rr() * 0.999999 * (mark[0].length - 1)) : Math.floor(rr() * 0.999999 * (all.length - 1))
+      const stop = all.slice(from, from + 1 + Math.floor(rr() * 5))
+      label += ` stop ${JSON.stringify(stop)}`
+      const s = await generate({ stop: [stop] })
+      assert.equal(s.messages.find((m) => m.type === "error"), undefined, label)
+      const posted = text(s.messages)
+      // The page's reader on the whole reply as written (to the stop sequence's end and its token's): where the text
+      // can end. (Its special tokens' text where the first run's posts said.)
+      const cut = all.indexOf(stop)
+      const specials: number[] = []
+      let at = 0
+      for (const m of first.messages) if (m.type === "token") { for (const t of m.special ?? []) specials.push(at + t); at += m.text.length }
+      const options = { format: format.reader, parseTools: tools && toolChoice !== "none", streamToolCalls: false, tools: [weather] }
+      const whole = createReplyReader(options)
+      // (What the second run wrote: to the end of the token the stop sequence ends in.)
+      // (A thought the template opened is announced first.)
+      const lead = format.opens ? "" : "<think>"
+      let end = lead.length
+      const ends = reply.map((t) => (end += (TEXT[t] ?? "").length))
+      // (A call the grammar holds to its tool's arguments is written past the plan, or refused: such runs are left out.)
+      if (first.messages.some((m) => m.type === "error") || lead + reply.map((t) => TEXT[t] ?? "").join("") !== all) {
+        skipped++
+        continue
+      }
+      const written = all.slice(0, ends.find((e) => e >= cut + stop.length))
+      whole.push(written, specials.filter((t) => t < written.length))
+      assert.equal(posted, all.slice(0, whole.outside(cut)), `${label}: posted`)
+      // What the reader shows of the posted text is the start of what it shows of the whole reply (but whitespace it
+      // leaves out before a tag that didn't come).
+      const show = (text: string) => {
+        const r = createReplyReader(options)
+        const deltas = [...r.push(text, specials.filter((t) => t < text.length)), ...r.finish({ finishReason: "stop" }).deltas]
+        return {
+          reasoning: deltas.map((d) => ("reasoning_content" in d ? d.reasoning_content : "")).join(""),
+          content: deltas.map((d) => ("content" in d ? d.content : "")).join("")
+        }
+      }
+      const part = show(posted)
+      const full = show(all)
+      assert.ok(full.reasoning.startsWith(part.reasoning.trimEnd()), `${label}: reasoning ${JSON.stringify(part.reasoning)} of ${JSON.stringify(full.reasoning)} posted ${JSON.stringify(posted)} all ${JSON.stringify(all)}`)
+      assert.ok(full.content.startsWith(part.content.trimEnd()), `${label}: content ${JSON.stringify(part.content)} of ${JSON.stringify(full.content)}`)
+    } finally {
+      for (const t of added) delete TEXT[t]
+    }
+  }
+  assert.ok(skipped < 60, `${skipped} runs left out`)
 })
 
 test("property: LFM2's tags written at any token splits (one token spanning two tags too), a thought of text, whitespace alone or nothing, thinking off or a budget, a thought begun in the prompt or not, message or none, the reply ended anywhere (mid-tag too) by its end, the output limit, a stop sequence or a cancel, on every sampling path, speculative or not: the thinking tokens counted are the tokens of the thought the reader streams, with the prompt's within the budget; reasoning holds no part of a tag but an unfinished close at its end; nothing forced lands in a tag or after the close; thinking off streams no reasoning", async () => {

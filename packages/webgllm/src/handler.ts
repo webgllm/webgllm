@@ -30,7 +30,8 @@ import { download, incumbentGpuTuning, previousGpuTuning, readGpuNotes, saveMani
 import { loadTokenizer } from "./tokenizer.js"
 import { ggufVocabIds } from "./end-of-generation.js"
 import type { Tokenizer } from "./tokenizer.js"
-import { closesWithText, createThinkingSplitter, createThinkingTracker, createTagGuard, opensWithText, placeTokens, THINK_OPEN, thoughtTokens } from "./reply.js"
+import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, placeTokens, THINK_OPEN, thoughtTokens } from "./reply.js"
+import { createReplyReader, readsToolCalls } from "./chat-completions.js"
 import { withSpaceBeforeCalls } from "./tool-calls.js"
 import { callVocab, ToolCallGrammar } from "./tool-call-grammar.js"
 import { createThinkingBudget, generationPromptTokens } from "./thinking-budget.js"
@@ -1871,15 +1872,16 @@ async function generate(request: GenerateRequest) {
   let callTail = ""
   let callOpen = false
   const callReader = called ? undefined : createThinkingSplitter({ format })
-  // The reply's text, where special tokens' text is in it, and each token's place in it and whether the budget forced
-  // it: for the thought the reader shows when the reply ends (see thoughtTokens).
+  // The reply's text, where special tokens' text starts in it, and each token's place in it and whether the budget
+  // forced it: for the thought the reader shows when the reply ends (see thoughtTokens).
   const textReply = { text: [] as string[], specials: [] as Array<[number, number]>, tokens: [] as Array<{ from: number; to: number; forced: boolean }> }
   // (With stop sequences: the text written and not yet posted. Each token's work looks at its own text, never the whole reply's.)
   let unposted = ""
   // Tokens whose bytes no text has shown yet, with their places and byte counts (see placeTokens).
   const undecoded: Array<{ place: { from: number; to: number }; bytes: number }> = []
-  // The tags the reader reads, as the reply is written (where it reads calls: tools to call, no answer's schema).
-  const tagGuard = createTagGuard({ format, calls: toolPlan.mode !== "none" && toolPlan.tools.length > 0 && answerSchema === undefined })
+  // With stop sequences, the page's reply reader, read all the reply as it's written: where its tags and markers are,
+  // and where one it waits on may start (see send). (A raw prompt's reply has none.)
+  const syntaxReader = stopFilter && !raw ? createReplyReader({ format, parseTools: readsToolCalls(request) }) : null
   // How much of the reply the stop filter has let through.
   let released = 0
   /** Sends reply text (`special`: the special token's text it ends with); false once a stop sequence ended the reply. */
@@ -1892,7 +1894,7 @@ async function generate(request: GenerateRequest) {
     written += text.length
     if (stopFilter) {
       unposted += text
-      tagGuard.push(text, special)
+      syntaxReader?.push(text, special ? [text.length - special.length] : [])
     }
     track(text)
     if (!stopFilter) {
@@ -1908,7 +1910,7 @@ async function generate(request: GenerateRequest) {
     // where the tag began. The reader would read the piece as text: with thinking off, "<" of the budget's forced
     // `</think>` as reasoning. llama.cpp master matches stop strings in forced text too and stops there, streaming
     // nothing of the tag, though its final message holds the piece as content; webgllm's reply is its stream.
-    const end = tagGuard.safe(released)
+    const end = syntaxReader ? syntaxReader.outside(released) : released
     if (end > posted) {
       const n = end - posted
       const piece = unposted.slice(0, n)
