@@ -547,8 +547,8 @@ export function shownThought(text: string, format: ToolFormat | undefined, speci
 /**
  * The reply's thinking tokens as its reader shows the thought, whatever ended the reply (see shownThought): the reader
  * gets the reply's first `posted` characters (a stop sequence and what follows it never reach it). Each token with
- * any of the shown thought's characters (or none of its own yet, inside it: a character's first bytes) is the
- * thought's; the budget's forced tokens aren't counted.
+ * bytes in the shown thought's characters (see placeTokens) is the thought's; one with no text (a control token)
+ * isn't, nor are the budget's forced tokens.
  */
 export function thoughtTokens(
   reply: { text: string; specials: ReadonlyArray<readonly [number, number]>; tokens: ReadonlyArray<{ from: number; to: number; forced: boolean }> },
@@ -561,8 +561,7 @@ export function thoughtTokens(
   const [start, end] = span
   let n = 0
   for (const t of reply.tokens) {
-    if (t.forced || t.from >= end) continue
-    if (t.to > start || (t.to === t.from && t.from >= start)) n++
+    if (!t.forced && t.to > t.from && t.from < end && t.to > start) n++
   }
   return n
 }

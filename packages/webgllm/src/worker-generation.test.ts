@@ -1462,7 +1462,7 @@ test("the thinking tokens are the tokens of the thought the reader shows: none f
   }
 })
 
-test("property: a thought of characters of one to four bytes, whitespace and none, split into tokens at any byte (a character across tokens too), closed or not: the thinking tokens are the tokens with bytes in the thought the reader shows, past the XML format's left-out whitespace too; LFM2, LFM3 and Qwen3.5's prompt, budget or none, on every sampling path, speculative or not", async () => {
+test("property: a thought of characters of one to four bytes, whitespace and none, split into tokens at any byte (a character across tokens too), control tokens with no text among them, closed or not: the thinking tokens are the tokens with bytes in the thought the reader shows, past the XML format's left-out whitespace too; LFM2, LFM3 and Qwen3.5's prompt, budget or none, on every sampling path, speculative or not", async () => {
   const random = seededUniforms(23)
   const FREE = 10 + words.length
   const segments = ["a", "😊", "é", "€", " ", "\n", "b c", " 😊", "😊\n"]
@@ -1497,11 +1497,14 @@ test("property: a thought of characters of one to four bytes, whitespace and non
       tokens.push({ id: t, from: at, to: at + len })
       at += len
     }
+    const controls: Record<number, number> = {}
+    for (const t of tokens) if (r() < 0.25) controls[t.from] = pick([2, 8])
     const path = PATHS[run % PATHS.length]!
     const speculative = run % 2 === 0
-    const label = `run ${run}: ${format.name} ${JSON.stringify(thought)} in ${JSON.stringify(tokens.map((t) => [t.from, t.to]))} closed ${closed} budget ${budget} ${path.label} speculative ${speculative}`
+    const label = `run ${run}: ${format.name} controls ${JSON.stringify(controls)} ${JSON.stringify(thought)} in ${JSON.stringify(tokens.map((t) => [t.from, t.to]))} closed ${closed} budget ${budget} ${path.label} speculative ${speculative}`
     try {
-      const reply = [...format.opens, ...tokens.map((t) => t.id), ...(closed ? [THINK_END, id("Hello")] : [])]
+      // (Control tokens with no text, ids 2 and 8, here and there in the thought: none of its tokens.)
+      const reply = [...format.opens, ...tokens.flatMap((t) => (controls[t.from] !== undefined ? [controls[t.from]!, t.id] : [t.id])), ...(closed ? [THINK_END, id("Hello")] : [])]
       const s = scripted([], { ranked: [...reply.map((t) => [t]), [EOS]], prompt: [...format.prompt, ...reply, ...format.prompt], drafting: speculative })
       await s.generate(request({ model: format.model, thinking: true, ...(budget !== undefined && { thinkingBudgetTokens: budget }), speculative, ...path.extra }))
       assert.equal(s.messages.find((m) => m.type === "error"), undefined, label)
@@ -1546,6 +1549,25 @@ test("LFM2's answer text that only looks like a tag's start is posted as the sto
         assert.equal(s.messages.find((m) => m.type === "error"), undefined, label)
         assert.equal(text(s.messages), c.posted, label)
       }
+})
+
+test("a token with no text in a thought (a control token) is none of its tokens: LFM2, LFM3 and Qwen3.5's prompt, budget or none, on every sampling path, speculative or not", async () => {
+  // (Ids 2 and 8 are control tokens of the scripted vocabulary with no text.)
+  for (const c of [
+    { model: LFM2_MODEL, prompt: [2, 20, 21], opens: [THINK] },
+    { model: "LiquidAI/LFM3-1.7B-GGUF", prompt: [2, 20, THINK], opens: [] },
+    { model: "LiquidAI/LFM3-1.7B-GGUF", prompt: [2, 20, THINK, id("\n\n")], opens: [] }
+  ])
+    for (const budget of [undefined, 20])
+      for (const path of PATHS)
+        for (const speculative of [false, true]) {
+          const label = `${c.model} prompt ${c.prompt} budget ${budget}, ${path.label}, speculative ${speculative}`
+          const reply = [...c.opens, id("a"), 2, id("b"), 8, THINK_END, id("Hello")]
+          const s = scripted([], { ranked: [...reply.map((t) => [t]), [EOS]], prompt: [...c.prompt, ...reply, ...c.prompt], drafting: speculative })
+          await s.generate(request({ model: c.model, thinking: true, ...(budget !== undefined && { thinkingBudgetTokens: budget }), speculative, ...path.extra }))
+          assert.equal(s.messages.find((m) => m.type === "error"), undefined, label)
+          assert.equal(done(s.messages).stats.thinkingTokens, 2, label)
+        }
 })
 
 test("property: LFM2's tags written at any token splits (one token spanning two tags too), a thought of text, whitespace alone or nothing, thinking off or a budget, a thought begun in the prompt or not, message or none, the reply ended anywhere (mid-tag too) by its end, the output limit, a stop sequence or a cancel, on every sampling path, speculative or not: the thinking tokens counted are the tokens of the thought the reader streams, with the prompt's within the budget; reasoning holds no part of a tag but an unfinished close at its end; nothing forced lands in a tag or after the close; thinking off streams no reasoning", async () => {
