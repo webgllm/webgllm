@@ -435,6 +435,35 @@ export function splitThinking(text: string, o: { format?: ToolFormat; tags?: Rea
 }
 
 /**
+ * The last place at or before `end` in a reply's `text` that isn't inside a tag: a special token's text (`specials`,
+ * in order), or a tag written as text (`textTags`, LFM2's), one the text ends partway through included.
+ */
+export function outsideTags(text: string, end: number, specials: ReadonlyArray<readonly [number, number]>, textTags: ReadonlyArray<string>): number {
+  let at = end
+  for (let moved = true; moved;) {
+    moved = false
+    for (let k = specials.length - 1; k >= 0; k--) {
+      const [from, to] = specials[k]!
+      if (to <= at) break
+      if (from < at) {
+        at = from
+        moved = true
+      }
+    }
+    for (const tag of textTags)
+      for (let i = Math.max(0, at - tag.length + 1); i < at; i++) {
+        const piece = text.slice(i, i + tag.length)
+        if (piece === tag || (i + piece.length === text.length && tag.startsWith(piece))) {
+          at = i
+          moved = true
+          break
+        }
+      }
+  }
+  return at
+}
+
+/**
  * Where in a reply's text its reader shows a thought (see createThinkingSplitter), or null where it shows none: a
  * thought opens with `<think>` as the first text (in the XML format, the special token's), and ends at `</think>`
  * (the XML format's: the special token's, or a call's `<tool_call>`), or at the end of the text, which the reader
@@ -469,12 +498,12 @@ export function shownThought(text: string, format: ToolFormat | undefined, speci
  * thought's; the budget's forced tokens aren't counted.
  */
 export function thoughtTokens(
-  reply: { text: readonly string[]; specials: readonly number[]; tokens: ReadonlyArray<{ from: number; to: number; forced: boolean }> },
+  reply: { text: string; specials: ReadonlyArray<readonly [number, number]>; tokens: ReadonlyArray<{ from: number; to: number; forced: boolean }> },
   posted: number,
   format: ToolFormat | undefined
 ): number {
-  const text = reply.text.join("").slice(0, posted)
-  const span = shownThought(text, format, reply.specials)
+  const text = reply.text.slice(0, posted)
+  const span = shownThought(text, format, reply.specials.map(([from]) => from))
   if (!span) return 0
   const [start, end] = span
   let n = 0

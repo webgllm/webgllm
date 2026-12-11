@@ -30,7 +30,7 @@ import { download, incumbentGpuTuning, previousGpuTuning, readGpuNotes, saveMani
 import { loadTokenizer } from "./tokenizer.js"
 import { ggufVocabIds } from "./end-of-generation.js"
 import type { Tokenizer } from "./tokenizer.js"
-import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, THINK_OPEN, thoughtTokens } from "./reply.js"
+import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, outsideTags, THINK_CLOSE, THINK_OPEN, thoughtTokens } from "./reply.js"
 import { withSpaceBeforeCalls } from "./tool-calls.js"
 import { callVocab, ToolCallGrammar } from "./tool-call-grammar.js"
 import { createThinkingBudget, generationPromptTokens } from "./thinking-budget.js"
@@ -1869,34 +1869,37 @@ async function generate(request: GenerateRequest) {
   let callTail = ""
   let callOpen = false
   const callReader = called ? undefined : createThinkingSplitter({ format })
-  // The reply's text, where special tokens' text starts in it, and each token's place in it and whether the budget
-  // forced it: for the thought the reader shows when the reply ends (see thoughtTokens).
-  const textReply = { text: [] as string[], specials: [] as number[], tokens: [] as Array<{ from: number; to: number; forced: boolean }> }
-  /**
-   * Sends reply text (`special`: the special token's text it ends with; `forcedClose`: it's a close the budget forced);
-   * false once a stop sequence ended the reply.
-   */
-  const send = (text: string, special?: string, forcedClose = false) => {
+  // The reply's text, where special tokens' text is in it, and each token's place in it and whether the budget forced
+  // it: for the thought the reader shows when the reply ends (see thoughtTokens).
+  const textReply = { text: "", specials: [] as Array<[number, number]>, tokens: [] as Array<{ from: number; to: number; forced: boolean }> }
+  // (Where the tags are text, LFM2's: the tags that may be written in any tokens.)
+  const textTags = callOpens === undefined ? [THINK_OPEN, THINK_CLOSE] : []
+  // How much of the reply the stop filter has let through.
+  let released = 0
+  /** Sends reply text (`special`: the special token's text it ends with); false once a stop sequence ended the reply. */
+  const send = (text: string, special?: string) => {
     if (special) {
       specialAt.push(written + text.length - special.length)
-      textReply.specials.push(written + text.length - special.length)
+      textReply.specials.push([written + text.length - special.length, written + text.length])
     }
-    textReply.text.push(text)
+    textReply.text += text
     written += text.length
     track(text)
     if (!stopFilter) {
       postText(text)
       return true
     }
-    const before = stopFilter.held
     const out = stopFilter.push(text)
-    // A stop sequence that matches inside a close the budget forced ends the reply where the close began: no piece of
-    // the tag reaches the reader, which would read the text before it as an open thought (with thinking off, "<" of
-    // `</think>` as reasoning). llama.cpp master matches stop strings in forced text too and stops there, streaming
-    // nothing of it, though its final message holds the piece as content; webgllm's reply is its stream.
-    if (out.stopped && forcedClose) out.text = out.text.slice(0, before)
-    if (out.text) postText(out.text)
+    released += out.text.length
     stopHit = out.stopped
+    // No piece of a tag is posted while a stop sequence may still cut it, and none at all once one has: text up to
+    // a tag being written waits until the tag is whole, and a stop sequence that matches in a tag (a special token's
+    // text, or LFM2's tags in text), or in the text after one the filter held a tag's end back for, ends the reply
+    // where the tag began. The reader would read the piece as text: with thinking off, "<" of the budget's forced
+    // `</think>` as reasoning. llama.cpp master matches stop strings in forced text too and stops there, streaming
+    // nothing of the tag, though its final message holds the piece as content; webgllm's reply is its stream.
+    const end = outsideTags(textReply.text, released, textReply.specials, textTags)
+    if (end > posted) postText(textReply.text.slice(posted, end))
     return !stopHit
   }
   // When the template opens the thinking itself (LFM3 with thinking on ends
@@ -1938,8 +1941,6 @@ async function generate(request: GenerateRequest) {
     stats.outputTokens++
     // (The token's text as the reply reader gets it, special tokens' included: the grammar reads thinking from it.)
     const { text, special } = isEnd(t) ? { text: "" } : decoder.pushPiece(t)
-    // (Whether the budget forced the token as its close: see send.)
-    const forcedClose = thinkingBudget?.forcedToken === t && thinkingBudget.forcingClose
     // (Where in its text a special token's starts: the XML format's tags are only those.)
     const tags = special ? [text.length - special.length] : []
     // The thinking as the reply reader reads it: where it ends (at the
@@ -1997,7 +1998,7 @@ async function generate(request: GenerateRequest) {
         callTail = callTail.slice(-32)
       }
     }
-    if (text && !send(text, special, forcedClose)) return false
+    if (text && !send(text, special)) return false
     return stats.outputTokens < maxTokens
   }
   let going = emit(token)
@@ -2125,8 +2126,8 @@ async function generate(request: GenerateRequest) {
   engine.dropGuess()
   const rest = decoder.flush()
   if (rest && !stopHit) send(rest)
-  const held = stopHit ? "" : stopFilter?.flush()
-  if (held) postText(held)
+  // (Without a stop sequence ending it, what was held back, a tag's start too, is the reply's end.)
+  if (!stopHit && posted < written) postText(textReply.text.slice(posted))
   // What's left: tokens whose text never made a message (an unfinished
   // character's); after a stop sequence, nothing past it.
   const unsent = !scoring ? [] : stopHit ? sentEntries() : [...sentEntries(), ...spans.splice(0).flatMap((span) => span.entries), ...waiting]

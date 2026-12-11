@@ -49,7 +49,7 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
   import { createSampler, draw, drawAt, grammarMixture, logprobsOf, verify, verifyAt } from './sampler.js';
   import { resolveSampling } from './model-sampling.js';
   import { DraftPolicy, draftTimes, lookupDraft } from './draft.js';
-  import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, THINK_OPEN, thoughtTokens } from './reply.js';
+  import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, outsideTags, THINK_CLOSE, THINK_OPEN, thoughtTokens } from './reply.js';
   const MAX_CHUNKS = 64, TUNING = { draftMatch: 2, draftStart: 4, guessDrafts: 0 };
   const DRAFTS = 7, GUESS_MIN_HITS = 0.6, GUESS_WINDOW = 16;
   // (Text prompts: the image steps pass the prompt through; image-input.test.ts covers them.)
@@ -1359,7 +1359,7 @@ test("LFM2's <think> written in ordinary tokens with text after it in its last t
       }
 })
 
-test("a stop sequence matching inside the budget's forced </think> ends the reply where the close began: no piece of the tag is posted, so thinking off (LFM2) and a zero budget (LFM3) stream no reasoning; on every sampling path, speculative or not", async () => {
+test("a stop sequence matching inside the budget's forced </think>, or in the text after it, ends the reply where the close began: no piece of the tag is posted, so thinking off (LFM2) and a zero budget (LFM3) stream no reasoning; on every sampling path, speculative or not", async () => {
   // llama.cpp master matches stop strings in forced text too: thinking off's forced close cut by "/thi" stops after
   // that token, streaming nothing of it (its final message holds "<" as content). webgllm's reply is its stream.
   const read = (format: "lfm2" | "lfm3", messages: WorkerResponse[]) => {
@@ -1368,22 +1368,33 @@ test("a stop sequence matching inside the budget's forced </think> ends the repl
     const all = [...deltas, ...reader.finish({ finishReason: "stop" }).deltas]
     return all.map((d) => ("reasoning_content" in d ? d.reasoning_content : "")).join("")
   }
-  for (const stop of ["/think", "/thi", "</think>", "think>", ">", "<", "</"])
+  // (Some stop sequences start in the tag and end in the text after it, which the filter held the tag's end back for.)
+  for (const stop of ["/think", "/thi", "</think>", "think>", ">", "<", "</", ">\n", "k>\n\nH", "</think>\n"])
     for (const path of PATHS)
       for (const speculative of [false, true]) {
         const label = `stop ${JSON.stringify(stop)}, ${path.label}, speculative ${speculative}`
         // LFM2, thinking off: "<" "thi" "nk>" opens the thought in text, the budget of 0 forces </think> at once.
         const spelled = [id("<"), id("thi"), id("nk>"), id(" hm")]
-        const lfm2 = scripted([], { ranked: [...spelled.map((t) => [t]), [id("Hello")], [id(" world")]], prompt: [2, 20, 21, ...spelled, 2, 20, 21], drafting: speculative })
+        const lfm2 = scripted([], { ranked: [...spelled.map((t) => [t]), [id("\n\n")], [id("Hello")], [id(" world")]], prompt: [2, 20, 21, ...spelled, 2, 20, 21], drafting: speculative })
         await lfm2.generate(request({ model: LFM2_MODEL, thinking: false, stop: [stop], speculative, ...path.extra }))
         assert.equal(lfm2.messages.find((m) => m.type === "error"), undefined, label)
         assert.equal(read("lfm2", lfm2.messages), "", `${label}: LFM2`)
         assert.equal(done(lfm2.messages).stats.thinkingTokens, 0, `${label}: LFM2`)
         // LFM3, a zero budget: its template opened the thought, the budget forces the </think> token at once.
-        const lfm3 = scripted([], { ranked: [[id("a")], [id("Hello")]], prompt: [2, 20, THINK] })
+        const lfm3 = scripted([], { ranked: [[id("a")], [id("\n\n")], [id("Hello")]], prompt: [2, 20, THINK] })
         await lfm3.generate(request({ thinking: true, thinkingBudgetTokens: 0, stop: [stop], speculative, ...path.extra }))
         assert.equal(lfm3.messages.find((m) => m.type === "error"), undefined, label)
         assert.equal(read("lfm3", lfm3.messages), "", `${label}: LFM3`)
+        // LFM3's own </think> token, no budget: the thought is "a" or nothing, never a piece of the tag.
+        const own = scripted([], { ranked: [[id("a")], [THINK_END], [id("\n\n")], [id("Hello")]], prompt: [2, 20, THINK] })
+        await own.generate(request({ thinking: true, stop: [stop], speculative, ...path.extra }))
+        assert.equal(own.messages.find((m) => m.type === "error"), undefined, label)
+        assert.ok(["", "a"].includes(read("lfm3", own.messages)), `${label}: LFM3's own close`)
+        // No piece of a tag is posted: the reply ends before the tag or after it.
+        for (const s of [lfm2, lfm3, own]) {
+          const posted = text(s.messages)
+          assert.ok(!/<\/?t?h?i?n?k?$/.test(posted) || posted.endsWith("<think>") || posted.endsWith("</think>"), `${label}: ${JSON.stringify(posted)}`)
+        }
       }
 })
 
@@ -1475,24 +1486,38 @@ test("property: LFM2's tags written at any token splits (one token spanning two 
     // from its text, or a cancel after some of its tokens.
     const chosen = pick(["plan", "eos", "length", "stop", "cancel"] as const)
     const at = Math.floor(r() * 0.999999 * planned.length)
-    const stopAt = Math.floor(r() * 0.999999 * (plan.length - 1))
-    const stop = plan.slice(stopAt, stopAt + 2 + Math.floor(r() * 3))
-    // (With thinking off a stop sequence may match in the budget's forced </think>: the reply ends where it began.)
+    const stopAt = r()
+    const stopLength = 2 + Math.floor(r() * 4)
+    const inTag = r() < 0.6
     const ending = chosen
     const path = PATHS[run % PATHS.length]!
     const speculative = run % 2 === 0
+    // Each position: the planned piece, else (refused) a plain word.
+    const ranked = [...planned.map((t) => [t, id("b")]), [EOS]]
+    if (ending === "eos") ranked.splice(at, 0, [EOS])
+    const prompt = [2, 20, ...planned, 2, 20, ...(continued ? [THINK, ...Array<number>(prefilled).fill(id("a"))] : [21])]
+    const chat = continued ? [{ role: "user" as const, content: "Hi" }, { role: "assistant" as const, content: "", reasoning_content: "a".repeat(prefilled) }] : undefined
+    const run1 = async (extra: Partial<Request>, cancelAfter?: number) => {
+      const s = cancellable(ranked, speculative, cancelAfter, prompt)
+      await s.generate(request({
+        model: LFM2_MODEL, thinking, ...(chat && { chat }), ...(thinking && { thinkingBudgetTokens: limit }), ...(message && { thinkingBudgetMessage: message }), speculative, ...path.extra, ...extra
+      }))
+      return s
+    }
+    // A stop sequence from the text the reply writes (forced tokens' too), most often one that starts inside a tag
+    // and may end in the text after it.
+    let stop = ""
+    if (ending === "stop") {
+      const first = await run1({})
+      const written = (continued ? "<think>" : "") + first.written.map((t) => TEXT[t] ?? "").join("")
+      const tags = [...written.matchAll(/<\/?think>/g)]
+      const tag = tags.length && inTag ? tags[Math.floor(stopAt * 0.999999 * tags.length)]! : undefined
+      const from = tag ? tag.index + 1 + Math.floor(stopAt * 97 % 1 * (tag[0].length - 1)) : Math.floor(stopAt * 0.999999 * Math.max(1, written.length - 1))
+      stop = written.slice(from, from + stopLength) || "zz"
+    }
     const label = `run ${run}: ${JSON.stringify(pieces)} thinking ${thinking} budget ${limit} prompt's thought ${continued ? prefilled : "none"} message ${JSON.stringify(message)} ending ${ending} ${ending === "stop" ? JSON.stringify(stop) : at} ${path.label} speculative ${speculative}`
     try {
-      // Each position: the planned piece, else (refused) a plain word.
-      const ranked = [...planned.map((t) => [t, id("b")]), [EOS]]
-      if (ending === "eos") ranked.splice(at, 0, [EOS])
-      const prompt = [2, 20, ...planned, 2, 20, ...(continued ? [THINK, ...Array<number>(prefilled).fill(id("a"))] : [21])]
-      const chat = continued ? [{ role: "user" as const, content: "Hi" }, { role: "assistant" as const, content: "", reasoning_content: "a".repeat(prefilled) }] : undefined
-      const s = cancellable(ranked, speculative, ending === "cancel" ? at + 1 : undefined, prompt)
-      await s.generate(request({
-        model: LFM2_MODEL, thinking, ...(chat && { chat }), ...(thinking && { thinkingBudgetTokens: limit }), ...(message && { thinkingBudgetMessage: message }),
-        ...(ending === "length" && { maxTokens: at + 1 }), ...(ending === "stop" && { stop: [stop] }), speculative, ...path.extra
-      }))
+      const s = await run1({ ...(ending === "length" && { maxTokens: at + 1 }), ...(ending === "stop" && { stop: [stop] }) }, ending === "cancel" ? at + 1 : undefined)
       assert.equal(s.messages.find((m) => m.type === "error"), undefined, label)
       const reply = s.written
       const { reasoning } = readLfm2(s.messages)
@@ -1504,6 +1529,13 @@ test("property: LFM2's tags written at any token splits (one token spanning two 
       const posted = text(s.messages)
       const all = (continued ? "<think>" : "") + reply.map((t) => TEXT[t] ?? "").join("")
       assert.ok(all.startsWith(posted), `${label}: the reader's text is the reply's`)
+      // A stop sequence never leaves a piece of a tag: the reader gets the text before a tag or after it.
+      if (ending === "stop") {
+        const tags = [...all.matchAll(/<\/?think>/g)].map((m) => [m.index, m.index + m[0].length])
+        for (let k = Math.min(7, all.length); k > 0; k--)
+          if (["<think>", "</think>"].some((tag) => tag.length > k && tag.startsWith(all.slice(-k)))) { tags.push([all.length - k, all.length + 1]); break }
+        for (const [from, to] of tags) assert.ok(!(from! < posted.length && posted.length < to!), `${label}: ${JSON.stringify(posted)} of ${JSON.stringify(all)} ends in a tag ${from} ${to}`)
+      }
       const opened = posted.startsWith("<think>")
       const closeAt = opened ? posted.indexOf("</think>", 7) : -1
       const span = opened ? [7, closeAt < 0 ? posted.length : closeAt] : [0, 0]
@@ -1598,7 +1630,7 @@ const cancellable = (ranked: Array<number[]>, drafting: boolean, after?: number,
   return Object.assign(s, { written })
 }
 
-test("LFM2's reply ending partway through a </think> written in text: the unfinished tag is the reader's reasoning, and its tokens count; at the output limit, the end of generation, a stop sequence or a cancel, budget or none, on every sampling path, speculative or not", async () => {
+test("LFM2's reply ending partway through a </think> written in text: the unfinished tag is the reader's reasoning, and its tokens count, at the output limit, the end of generation or a cancel; a stop sequence in the tag leaves none of it, budget or none, on every sampling path, speculative or not", async () => {
   // "a", "</", "think" and the reply ends: the reader flushes "a</think" as reasoning, three tokens of it.
   const thought = [[THINK], [id("a")], [id("</")], [id("think")]]
   const ends = [
@@ -1608,8 +1640,8 @@ test("LFM2's reply ending partway through a </think> written in text: the unfini
     { how: "a stop sequence held back", extra: { stop: ["</thinker"] }, after: [[EOS]], reasoning: "a</think", tokens: 3 },
     // One that comes in the tag ("</th"): the reader has "a" alone, and "</" is no thought's token.
     { how: "a stop sequence", extra: { stop: ["</th"] }, after: [[id("Hello")]], reasoning: "a", tokens: 1 },
-    // One that comes inside a token: the reader has "a<", two tokens of it.
-    { how: "a stop sequence mid-token", extra: { stop: ["/thi"] }, after: [[id("Hello")]], reasoning: "a<", tokens: 2 },
+    // One that comes inside a token: no piece of a tag is posted, so the reader has "a" alone.
+    { how: "a stop sequence mid-token", extra: { stop: ["/thi"] }, after: [[id("Hello")]], reasoning: "a", tokens: 1 },
     { how: "a cancel", cancel: 4, extra: {}, after: [[id("Hello")], [id(" world")]], reasoning: "a</think", tokens: 3 }
   ]
   for (const end of ends)
