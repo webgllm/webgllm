@@ -1614,7 +1614,8 @@ async function generate(request: GenerateRequest) {
   }
   // The thinking as the reply reader reads it (where a budget doesn't count its tokens, the count too).
   // (In the XML format a call's opening marker ends a thought too: see tool-call-grammar.ts.)
-  const callOpens = (modelMeta(request.model).toolFormat ?? "lfm3") !== "lfm2" ? "<tool_call>" : undefined
+  const format = modelMeta(request.model).toolFormat ?? "lfm3"
+  const callOpens = format !== "lfm2" ? "<tool_call>" : undefined
   const thought = createThinkingTracker({ startsInThinking, ...(callOpens && { callOpens }) })
   // In a structured answer's reasoning: the tokens that would close it as text and go on with answer text,
   // which the schema would never see (see closesWithText).
@@ -1734,7 +1735,7 @@ async function generate(request: GenerateRequest) {
   // and answer as the reply reader reads it (it gets the same text).
   let callTail = ""
   let callOpen = false
-  const callReader = called ? undefined : createThinkingSplitter(callOpens ? { callOpens } : {})
+  const callReader = called ? undefined : createThinkingSplitter({ format })
   let unfiltered = false
   /** Sends reply text; false once a stop sequence ended the reply. */
   const send = (text: string, constrained = false) => {

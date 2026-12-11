@@ -101,13 +101,13 @@ test("LFM2: a <think> opens a thought only where the reply reader opens one: at 
     g.observe(START)
     assert.equal(g.calling, true)
   }
-  // At the start (after whitespace too), it opens a thought, as before.
+  // At the very start it opens a thought; after whitespace it's text (llama.cpp's lfm2 parser: no space before <think>).
   for (const lead of ["", " \n"]) {
     for (const think of [THINK, "<think>"]) {
       const g = grammar("lfm2")
       say(g, [lead, think])
       g.observe(START)
-      assert.equal(g.calling, false)
+      assert.equal(g.calling, lead !== "")
     }
   }
   // A marker after text that could have begun a tag ("<thi") is answer text too.

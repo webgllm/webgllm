@@ -4,6 +4,8 @@
  * are read in tool-calls.ts.
  */
 
+import type { ToolFormat } from "./tool-calls.js"
+
 export const THINK_OPEN = "<think>"
 export const THINK_CLOSE = "</think>"
 
@@ -143,7 +145,7 @@ export function createThinkingTracker(o: { startsInThinking: boolean; callOpens?
      */
     observe(text: string, bytes: Uint8Array = utf8.encode(text)) {
       if (canThink) {
-        lead = (lead + text).trimStart()
+        lead += text
         if (lead.startsWith(THINK_OPEN)) {
           thinking = true
           canThink = false
@@ -171,25 +173,47 @@ export function createThinkingTracker(o: { startsInThinking: boolean; callOpens?
 }
 
 /**
- * Splits a reply into thinking and answer while it streams. A reply that
- * starts with `<think>` is thinking until `</think>`; the rest is the
- * answer, with any stray close left out. Tags split across tokens are held
- * back until they're complete.
+ * Splits a reply into thinking and answer while it streams, as llama.cpp
+ * master's parser for the model's format reads them (a thought opens only
+ * with `<think>` as the reply's very first text; past it, marker-shaped
+ * text is the answer's, stray closes and empty blocks included):
  *
- * `callOpens`: a call's opening marker that ends the thinking too, and
- * starts the answer (the XML format's `<tool_call>`: llama.cpp master's
- * qwen3-coder handler, common/parsers/qwen3-coder.cpp, ends reasoning at
- * `</think>` or `<tool_call>`, with tools or without).
+ * - The XML format (LFM3, Qwen3.5; common/parsers/qwen3-coder.cpp):
+ *   whitespace after `<think>` and after the thought isn't text, nor is one
+ *   newline before `</think>`; a thought ends at `</think>` or at a call's
+ *   opening `<tool_call>`, which starts the answer. Nothing is trimmed at
+ *   the end.
+ * - LFM2 (common/parsers/lfm2.cpp): thought and answer exactly as written,
+ *   the thought ending at `</think>` alone.
+ *
+ * In both, a thought of whitespace alone is none (common/chat-peg-parser.cpp).
+ * Tags split across pieces are held back until they're complete.
  */
-export function createThinkingSplitter(o: { callOpens?: string } = {}) {
-  const ends = o.callOpens ? [THINK_CLOSE, o.callOpens] : [THINK_CLOSE]
+export function createThinkingSplitter(o: { format?: ToolFormat } = {}) {
+  const xml = (o.format ?? "lfm3") !== "lfm2"
+  const call = xml ? "<tool_call>" : undefined
+  const ends = xml ? [`\n${THINK_CLOSE}`, THINK_CLOSE, "<tool_call>"] : [THINK_CLOSE]
   let state: "start" | "thinking" | "answer" = "start"
   let buffer = ""
   let thought = false
   let answered = false
+  // (LFM2: a thought's whitespace, held until text shows it isn't all there is.)
+  let blank = ""
 
+  const think = (text: string, pieces: Array<ReplyPiece>) => {
+    if (xml) text = thought ? text : text.trimStart()
+    else if (!thought) {
+      blank += text
+      if (!blank.trim()) return
+      text = blank
+      blank = ""
+    }
+    if (!text) return
+    thought = true
+    pieces.push({ kind: "thinking", text })
+  }
   const answer = (text: string): Array<ReplyPiece> => {
-    const out = answered ? text : text.trimStart()
+    const out = xml && !answered ? text.trimStart() : text
     if (!out) return []
     answered = true
     return [{ kind: "answer", text: out }]
@@ -200,61 +224,35 @@ export function createThinkingSplitter(o: { callOpens?: string } = {}) {
     const pieces: Array<ReplyPiece> = []
     for (;;) {
       if (state === "start") {
-        const lead = buffer.trimStart()
-        if (lead.startsWith(THINK_OPEN)) {
-          buffer = lead.slice(THINK_OPEN.length)
+        if (buffer.startsWith(THINK_OPEN)) {
+          buffer = buffer.slice(THINK_OPEN.length)
           state = "thinking"
-        } else if (THINK_OPEN.startsWith(lead)) {
+        } else if (THINK_OPEN.startsWith(buffer)) {
           return pieces
         } else {
           state = "answer"
         }
       } else if (state === "thinking") {
         const close = buffer.indexOf(THINK_CLOSE)
-        const call = o.callOpens ? buffer.indexOf(o.callOpens) : -1
-        const byCall = call >= 0 && (close < 0 || call < close)
-        const end = byCall ? call : close
-        if (end === -1) {
+        const at = call ? buffer.indexOf(call) : -1
+        const byCall = at >= 0 && (close < 0 || at < close)
+        if (close < 0 && !byCall) {
           const keep = Math.max(...ends.map((tag) => partialTag(buffer, tag)))
-          const done = buffer.slice(0, buffer.length - keep)
-          buffer = buffer.slice(done.length)
-          const text = thought ? done : done.trimStart()
-          if (text) {
-            thought = true
-            pieces.push({ kind: "thinking", text })
-          }
+          think(buffer.slice(0, buffer.length - keep), pieces)
+          buffer = buffer.slice(buffer.length - keep)
           return pieces
         }
-        const text = thought
-          ? buffer.slice(0, end)
-          : buffer.slice(0, end).trimStart()
-        if (text) {
-          thought = true
-          pieces.push({ kind: "thinking", text })
+        if (byCall) {
+          // (The call's marker stays: it starts the answer's call.)
+          think(buffer.slice(0, at), pieces)
+          buffer = buffer.slice(at)
+        } else {
+          const text = buffer.slice(0, close)
+          think(xml && text.endsWith("\n") ? text.slice(0, -1) : text, pieces)
+          buffer = buffer.slice(close + THINK_CLOSE.length)
         }
-        // (A call's marker stays: it starts the answer's call.)
-        buffer = byCall ? buffer.slice(end) : buffer.slice(end + THINK_CLOSE.length)
         state = "answer"
       } else {
-        if (!answered) {
-          // A budgeted model may reopen thinking and immediately be closed again.
-          // Strip only complete empty blocks before the first visible answer.
-          const lead = buffer.trimStart()
-          if ((lead.length < THINK_OPEN.length && THINK_OPEN.startsWith(lead)) || (lead.length < THINK_CLOSE.length && THINK_CLOSE.startsWith(lead))) return pieces
-          if (lead.startsWith(THINK_CLOSE)) {
-            buffer = lead.slice(THINK_CLOSE.length)
-            continue
-          }
-          if (lead.startsWith(THINK_OPEN)) {
-            const afterOpen = lead.slice(THINK_OPEN.length).trimStart()
-            if (afterOpen.length < THINK_CLOSE.length && THINK_CLOSE.startsWith(afterOpen)) return pieces
-            if (afterOpen.startsWith(THINK_CLOSE)) {
-              buffer = afterOpen.slice(THINK_CLOSE.length)
-              continue
-            }
-          }
-        }
-        // Once answer text starts, marker-shaped content is literal data.
         pieces.push(...answer(buffer))
         buffer = ""
         return pieces
@@ -265,29 +263,21 @@ export function createThinkingSplitter(o: { callOpens?: string } = {}) {
   function flush(): Array<ReplyPiece> {
     const rest = buffer
     buffer = ""
-    if (!rest) return []
-    return state === "thinking"
-      ? [{ kind: "thinking", text: rest }]
-      : answer(rest)
+    if (state === "thinking") {
+      const pieces: Array<ReplyPiece> = []
+      think(rest, pieces)
+      return pieces
+    }
+    return rest ? answer(rest) : []
   }
 
   return { push, flush }
 }
 
-/** Splits thinking from the answer in a whole reply. */
-export function splitThinking(text: string) {
-  const splitter = createThinkingSplitter()
+/** Splits thinking from the answer in a whole reply (see createThinkingSplitter). */
+export function splitThinking(text: string, o: { format?: ToolFormat } = {}) {
+  const splitter = createThinkingSplitter(o)
   const pieces = [...splitter.push(text), ...splitter.flush()]
-  return {
-    thinking: pieces
-      .filter((p) => p.kind === "thinking")
-      .map((p) => p.text)
-      .join("")
-      .trim(),
-    answer: pieces
-      .filter((p) => p.kind === "answer")
-      .map((p) => p.text)
-      .join("")
-      .trim()
-  }
+  const join = (kind: ReplyPiece["kind"]) => pieces.filter((p) => p.kind === kind).map((p) => p.text).join("")
+  return { thinking: join("thinking"), answer: join("answer") }
 }

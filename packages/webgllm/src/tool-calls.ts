@@ -522,7 +522,16 @@ function partialMarker(text: string, markers: Array<string>) {
  * Splits a streaming answer into the text before the first tool call (shown
  * as it comes) and the tool-call markup after it (parsed at the end).
  */
-export function createToolCallSplitter(markers: Array<string> = MARKERS) {
+export function createToolCallSplitter(o: { markers?: Array<string>; format?: ToolFormat } = {}) {
+  const markers = o.markers ?? MARKERS
+  // The XML format: one or two newlines right before a call aren't the text's, as llama.cpp
+  // master's qwen3-coder parser reads them (content_end, common/parsers/qwen3-coder.cpp).
+  const newlines = (o.format ?? "lfm3") !== "lfm2" ? 2 : 0
+  const trailing = (text: string, end: number) => {
+    let n = 0
+    while (n < newlines && text[end - 1 - n] === "\n") n++
+    return n
+  }
   let held = ""
   let markup: string | null = null
   let added = ""
@@ -539,12 +548,13 @@ export function createToolCallSplitter(markers: Array<string> = MARKERS) {
         ...markers.map((m) => held.indexOf(m)).filter((i) => i >= 0)
       )
       if (Number.isFinite(at)) {
-        const before = held.slice(0, at)
+        const before = held.slice(0, at - trailing(held, at))
         markup = added = held.slice(at)
         held = ""
         return before
       }
-      const keep = partialMarker(held, markers)
+      const partial = partialMarker(held, markers)
+      const keep = partial + trailing(held, held.length - partial)
       const out = held.slice(0, held.length - keep)
       held = held.slice(out.length)
       return out

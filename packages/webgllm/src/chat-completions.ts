@@ -507,9 +507,9 @@ export function createReplyReader(options: {
   streamToolCalls?: boolean
   newId?: () => string
 }) {
-  // In the XML format (LFM3, Qwen3.5) a call's opening marker ends the thinking too (see createThinkingSplitter).
-  const thinking = createThinkingSplitter(options.format && options.format !== "lfm2" ? { callOpens: "<tool_call>" } : {})
-  const tools = options.parseTools ? createToolCallSplitter() : null
+  // Thinking and answer as llama.cpp reads them in the model's format (see createThinkingSplitter).
+  const thinking = createThinkingSplitter(options.format ? { format: options.format } : {})
+  const tools = options.parseTools ? createToolCallSplitter(options.format ? { format: options.format } : {}) : null
   const newId = options.newId ?? (() => randomId("call_"))
   const streamer = tools && options.streamToolCalls
     ? createToolCallStreamer({ tools: options.tools ?? [], parallel: options.parallelToolCalls !== false, newId })

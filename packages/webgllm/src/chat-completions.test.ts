@@ -583,3 +583,24 @@ test("frequency_penalty goes to the sampler, as llama.cpp's penalty_freq; 0 is l
   assert.equal("frequency_penalty" in planCompletion({ model: LFM3, messages: hi, frequency_penalty: 0 }).generate.sampling, false)
   assert.equal(code(() => planCompletion({ model: LFM3, messages: hi, frequency_penalty: 3 })), "RangeError")
 })
+
+test("reasoning and text around a call per format, as llama.cpp master's parsers read them", () => {
+  const call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>"
+  const raw = "<think>\nI'll look.\n</think>\n\nSure.\n\n" + call
+  for (const pieces of [[raw], [...raw]]) {
+    // XML (qwen3-coder): whitespace after <think> and the thought, one newline before </think>, and up to two before the call go.
+    const xml = readAll(pieces, { format: "lfm3", parseTools: true, tools: [weather] })
+    assert.equal(xml.reasoning, "I'll look.")
+    assert.equal(xml.content, "Sure.")
+    assert.equal(xml.toolCalls.length, 1)
+    // Three newlines: one stays.
+    assert.equal(readAll(["Sure.\n\n\n" + call], { format: "lfm3", parseTools: true, tools: [weather] }).content, "Sure.\n")
+    // No call: nothing trimmed at the end.
+    assert.equal(readAll(["Sure.\n\n"], { format: "lfm3", parseTools: true, tools: [weather] }).content, "Sure.\n\n")
+  }
+  // LFM2: as written.
+  const lfm2 = readAll(["<think>\nplan\n</think>\n\nSure.\n<|tool_call_start|>[get_weather(city=\"Oslo\")]<|tool_call_end|>"], { format: "lfm2", parseTools: true, tools: [weather] })
+  assert.equal(lfm2.reasoning, "\nplan\n")
+  assert.equal(lfm2.content, "\n\nSure.\n")
+  assert.equal(lfm2.toolCalls.length, 1)
+})
