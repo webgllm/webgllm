@@ -170,6 +170,20 @@ test("LFM3's own budget message: forced when a budget above 0 cuts a thought; no
   }
 })
 
+test("LFM3's own message closes what the cut thought left open; a request's message doesn't", () => {
+  const closes = (model: string, extra: Partial<ChatCompletionCreateParams>) => planCompletion({ model, messages: hi, ...extra } as ChatCompletionCreateParams).generate.thinkingBudgetCloses === true
+  for (const model of [LFM3, "onnx-community/LFM3-1.7B-ONNX"]) {
+    assert.equal(closes(model, { reasoning_budget_tokens: 128 }), true, model)
+    assert.equal(closes(model, { reasoning_budget_tokens: 128, reasoning_budget_message: null }), true, model)
+    assert.equal(closes(model, { reasoning_budget_tokens: 128, reasoning_budget_message: "Go." }), false, model)
+    assert.equal(closes(model, { reasoning_budget_tokens: 128, reasoning_budget_message: "" }), false, model)
+    assert.equal(closes(model, { reasoning_budget_tokens: 0 }), false, model)
+    assert.equal(closes(model, {}), false, model)
+    assert.equal(closes(model, { reasoning_effort: "none", reasoning_budget_tokens: 128 }), false, model)
+  }
+  for (const model of [QWEN, LFM2_THINKING, "LiquidAI/LFM3-VL-2B-GGUF"]) assert.equal(closes(model, { reasoning_budget_tokens: 128 }), false, model)
+})
+
 test("chat_template_kwargs go to the template, enable_thinking too, as llama.cpp passes them", () => {
   const kw = planCompletion({ model: QWEN, messages: hi, chat_template_kwargs: { enable_thinking: true, preserve_thinking: true } }).generate
   assert.equal(kw.thinking, true)

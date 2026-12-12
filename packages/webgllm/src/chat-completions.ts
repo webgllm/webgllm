@@ -293,6 +293,11 @@ function budgetMessageOf(body: Record<string, unknown>, meta: WebGlModelMeta, bu
   return message || undefined
 }
 
+/** Whether the cut closes what the thought left open: the model's own message's (`budgetCloses`), not a request's. */
+function budgetClosesOf(body: Record<string, unknown>, meta: WebGlModelMeta, budget: number | undefined): boolean {
+  return !!budget && (body.reasoning_budget_message === undefined || body.reasoning_budget_message === null) && meta.budgetCloses === true
+}
+
 /**
  * OpenAI's `reasoning_effort`, as llama-server reads it: any string. "none"
  * or "off" turns thinking off; the rest only go to the template (see the
@@ -443,6 +448,7 @@ export function planCompletion(params: ChatCompletionCreateParams): CompletionPl
   // A budget for a model that doesn't think is skipped, as llama.cpp skips it for a template without thinking tags.
   const budget = meta.reasoning ? budgetTokens : undefined
   const budgetMessage = budgetMessageOf(body, meta, budget)
+  const budgetCloses = budgetClosesOf(body, meta, budget)
 
   const maxTokens =
     numberField(body, "max_completion_tokens", { min: 0, integer: true }) ??
@@ -479,6 +485,7 @@ export function planCompletion(params: ChatCompletionCreateParams): CompletionPl
     // (a deliberate deviation from llama.cpp, see the handler): a request's budget has nothing to cap.
     ...(budget !== undefined && thinking !== false && { thinkingBudgetTokens: budget }),
     ...(budget !== undefined && thinking !== false && budgetMessage !== undefined && { thinkingBudgetMessage: budgetMessage }),
+    ...(budget !== undefined && thinking !== false && budgetCloses && { thinkingBudgetCloses: true }),
     ...(outputSchema && { outputSchema }),
     ...(maxTokens !== undefined && { maxTokens }),
     ...(stops.length && { stop: stops }),
@@ -797,7 +804,7 @@ export async function planRepairs(
  * thought in the reply being repaired.
  */
 export function repairRequest(plan: CompletionPlan, repair: ToolRepair): GenerateFields {
-  const { thinkingBudgetTokens: _budget, thinkingBudgetMessage: _message, ...rest } = plan.generate
+  const { thinkingBudgetTokens: _budget, thinkingBudgetMessage: _message, thinkingBudgetCloses: _closes, ...rest } = plan.generate
   const meta = modelMeta(plan.model)
   // Every tool stays in the prompt, as in the request; the note names only those the repair may call.
   const names = callableTools(plan.generate.tools, plan.generate.toolChoice).map((t) => t.function.name).join(", ")

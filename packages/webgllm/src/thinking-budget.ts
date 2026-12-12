@@ -35,6 +35,9 @@ export class ThinkingBudget {
   /** The thought's tokens the generation prompt holds (a continued message's reasoning), which spend the budget too. */
   private prefilled = 0
   private exhausted = false
+  /** The thought's text the reply has written, for `closersOf` (kept only with it). */
+  private text = ""
+  private readonly decoder = new TextDecoder()
 
   constructor(
     readonly limit: number,
@@ -48,7 +51,12 @@ export class ThinkingBudget {
      * Other tokens that end the thought, never forced: the chat format's other end tags, as llama.cpp's
      * server passes them (reasoning_budget_end_tags; the XML format's `<tool_call>`, common/parsers/qwen3-coder.cpp).
      */
-    private readonly otherEnds: readonly number[] = []
+    private readonly otherEnds: readonly number[] = [],
+    /**
+     * The tokens that close what the thought's text left open (`openClosers`), forced after the message and
+     * before the end tag: a model's `budgetCloses`, webgllm's own. Unset, the message and the end tag alone.
+     */
+    private readonly closersOf?: (text: string) => readonly number[]
   ) {
     this.remaining = limit
     this.forced = [...message, thinkEnd]
@@ -153,6 +161,7 @@ export class ThinkingBudget {
   /** The thought's tokens so far, as the reader counts them: at the budget, after a whole UTF-8 character, the forcing. */
   private count(token: number, thought: { tokens: number; held: number; closing: number }, completeClose: (held: number) => readonly number[]) {
     // (Its tokens the reader knows are the thought's: not those held as the start of a close.)
+    if (this.closersOf) this.text += this.decoder.decode(this.bytesOf(token), { stream: true })
     this.tokens = thought.tokens - thought.held
     this.remaining = this.limit - this.prefilled - this.tokens
     if (thought.closing > 0) {
@@ -178,7 +187,8 @@ export class ThinkingBudget {
 
   private force() {
     this.state = "forcing"
-    this.forcing = this.forced
+    // (The message first, then the closers: "…the code." then "\n```", as a thought would end it.)
+    this.forcing = this.closersOf ? [...this.forced.slice(0, -1), ...this.closersOf(this.text), this.thinkEnd] : this.forced
     this.at = 0
   }
 
@@ -249,7 +259,9 @@ export function createThinkingBudget(
   /** Forced before the end tag at the budget (llama.cpp's reasoning_budget_message, tokenized). */
   message: readonly number[] = [],
   /** Other tokens that end the thought (llama.cpp's other reasoning_budget_end_tags), never forced. */
-  otherEnds: readonly number[] = []
+  otherEnds: readonly number[] = [],
+  /** The tokens closing what the thought's text left open, forced after the message (a model's `budgetCloses`). */
+  closersOf?: (text: string) => readonly number[]
 ): ThinkingBudget | null {
   if (limit === undefined) return null
   if (!Number.isSafeInteger(limit) || limit < 0) {
@@ -263,7 +275,7 @@ export function createThinkingBudget(
   ) {
     throw new Error("A thinking budget requires distinct single-token <think> and </think> markers.")
   }
-  const budget = new ThinkingBudget(limit, think, thinkEnd, bytesOf, message, otherEnds)
+  const budget = new ThinkingBudget(limit, think, thinkEnd, bytesOf, message, otherEnds, closersOf)
   budget.prefill(prefill())
   return budget
 }
@@ -298,4 +310,26 @@ export function generationPromptTokens<Message, Options extends { addGenerationP
   const ids = tokenizer.encode(text, { addSpecialTokens: false })
   if (ids.length && /^\s/.test(tokenizer.decode([ids[0]!])) && !/^\s/.test(text)) ids.shift()
   return ids
+}
+
+/**
+ * What a cut thought's text left open, closed innermost first: a double
+ * quote open on its last line (straight quotes an odd number, or more \u201c
+ * than \u201d in the thought), an inline code span open on its last line (an
+ * odd number of single backticks), a code fence open in the thought (an odd
+ * number of "```"). Single quotes aren't counted: in a thought they're
+ * mostly apostrophes.
+ */
+export function openClosers(text: string): string {
+  const fences = text.split("```").length - 1
+  const line = text.slice(text.lastIndexOf("\n") + 1)
+  const ticks = line.replaceAll("```", "").split("`").length - 1
+  const quotes = line.split('"').length - 1
+  const curly = (text.split("\u201c").length - 1) - (text.split("\u201d").length - 1)
+  let closers = ""
+  if (quotes % 2 === 1) closers += '"'
+  else if (curly > 0) closers += "\u201d"
+  if (ticks % 2 === 1) closers += "`"
+  if (fences % 2 === 1) closers += "\n```"
+  return closers
 }

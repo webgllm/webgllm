@@ -139,6 +139,14 @@ export type WebGlModelMeta = {
    */
   budgetMessage?: string
   /**
+   * Whether the model's own `budgetMessage` also closes what the cut
+   * thought's text left open, after the message and before the `</think>`
+   * (webgllm's; llama.cpp has nothing like it): an open double quote, an
+   * open inline code span, an open code fence, innermost first. Only with
+   * the model's own message: a request's message is written as it is.
+   */
+  budgetCloses?: boolean
+  /**
    * Whether the resolver looked for an ONNX model's vision encoder
    * (`files.vision`): a stored meta from before it did, or whose look
    * failed, is looked at again when the Hub can be reached.
@@ -205,13 +213,16 @@ const LFM3_SAMPLING = {
 } as const satisfies SamplingSettings
 
 /**
- * LFM3's budget message (see `budgetMessage`). Cut off mid-thought without
- * one, LFM3 often went on reasoning in its answer (DeckGen threads at a
- * budget of 128: 11 of 20 replies, 0 with it), or went on to a tool call it
- * didn't need (the tool-calling eval's MCP tools at 128: 67 of 80 cases
- * passed without it, 114 of 120 with it; Lofi Agent's tools 52 of 52 both).
+ * LFM3's budget message (see `budgetMessage` and `budgetCloses`): a period,
+ * then what the cut thought left open is closed. Cut off with nothing
+ * written, LFM3 often went on reasoning in its answer, most of all when the
+ * cut landed inside an open code fence (DeckGen's Gen Pro threads at a
+ * budget of 128: 6 of 11 such cuts leaked). A message in words that only
+ * says to answer had it reply in text where it still needed a tool call
+ * ("Time to answer now.": 0 of 40 card-draw calls). No words, so no
+ * language: the period ends the sentence, the closers end the code.
  */
-export const LFM3_BUDGET_MESSAGE = "\n\nI'll act now: a tool call if one is needed, otherwise a reply.\n"
+export const LFM3_BUDGET_MESSAGE = "."
 
 const LFM3_REPO = {
   repo: "LiquidAI/LFM3-1.7B"
@@ -242,7 +253,8 @@ const LFM3_1_7B_GGUF = {
   size: "1.7b",
   reasoning: THINKING_SWITCH,
   toolFormat: "lfm3",
-  budgetMessage: LFM3_BUDGET_MESSAGE
+  budgetMessage: LFM3_BUDGET_MESSAGE,
+  budgetCloses: true
 } as const satisfies WebGlModelMeta
 
 
@@ -277,7 +289,8 @@ const LFM3_1_7B_ONNX = {
   reasoning: THINKING_SWITCH,
   sampling: LFM3_SAMPLING,
   toolFormat: "lfm3",
-  budgetMessage: LFM3_BUDGET_MESSAGE
+  budgetMessage: LFM3_BUDGET_MESSAGE,
+  budgetCloses: true
 } as const satisfies WebGlModelMeta
 
 /**

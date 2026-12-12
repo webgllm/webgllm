@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { describe, test } from "node:test"
 import { createThinkingTracker } from "./reply.js"
-import { createThinkingBudget, generationPromptTokens, ThinkingBudget, utf8Complete } from "./thinking-budget.js"
+import { createThinkingBudget, generationPromptTokens, openClosers, ThinkingBudget, utf8Complete } from "./thinking-budget.js"
 
 // Synthetic ids: the thinking delimiters, a newline, and text tokens (one ASCII byte each unless given).
 const THINK = 64400, THINK_END = 64401, NL = 10
@@ -12,8 +12,8 @@ const bytesOf = (t: number) => Uint8Array.from(bytes[t] ?? [t & 0x7f])
  * A budget after a generation prompt (LFM3's ends in `<think>`, Qwen3.5's in `<think>\n`, none without thinking),
  * fed each token of the reply with the thought as the XML format's reader reads it, as the worker feeds it.
  */
-const reading = (limit: number, prefill: number[], message: number[] = []) => {
-  const b = createThinkingBudget(limit, markers, () => prefill, bytesOf, message)!
+const reading = (limit: number, prefill: number[], message: number[] = [], closersOf?: (text: string) => readonly number[]) => {
+  const b = createThinkingBudget(limit, markers, () => prefill, bytesOf, message, [], closersOf)!
   const opened = prefill.lastIndexOf(THINK) > prefill.lastIndexOf(THINK_END)
   const thought = createThinkingTracker({ startsInThinking: opened, format: "lfm3" })
   const decoder = new TextDecoder()
@@ -174,6 +174,34 @@ describe("thinking budget, as llama.cpp's reasoning-budget sampler", () => {
     const tagged = reading(0, [THINK], [77, THINK_END])
     assert.deepEqual(drain(tagged), [77, THINK_END])
     assert.equal(tagged.ended, true)
+  })
+
+  test("a model's budgetCloses: the message, then what the thought's text left open, then </think>", () => {
+    const ascii = (text: string) => [...text].map((c) => c.charCodeAt(0))
+    const closers = (text: string) => ascii(openClosers(text))
+    const cut = (thought: string, limit = thought.length) => {
+      const b = reading(limit, [THINK], ascii("."), closers)
+      for (const t of ascii(thought)) b.observe(t)
+      return String.fromCharCode(...drain(b).filter((t) => t !== THINK_END))
+    }
+    assert.equal(cut("We call ```\nmove({ cards: "), ".\n```")
+    assert.equal(cut("call `addCardsByName({ cards: "), ".`")
+    assert.equal(cut('the player said "add some'), '."')
+    assert.equal(cut("plain thought"), ".")
+    // Without closersOf the message and the close alone.
+    const plain = reading(4, [THINK], ascii("."))
+    for (const t of ascii("```a")) plain.observe(t)
+    assert.deepEqual(drain(plain), [...ascii("."), THINK_END])
+  })
+
+  test("openClosers: innermost first; a closed fence, span or quote leaves nothing; apostrophes aren't quotes", () => {
+    assert.equal(openClosers("We need ```\nmoveCardsToBoard = (_: {\n // cards: "), "\n```")
+    assert.equal(openClosers("x ```js\na \"b"), '"\n```')
+    assert.equal(openClosers("in `f(\"a"), '"`')
+    assert.equal(openClosers("done ```a``` and `b` and \"c\" ok"), "")
+    assert.equal(openClosers("first line \"open\nsecond line"), "")
+    assert.equal(openClosers("Let's check what's open"), "")
+    assert.equal(openClosers("she said \u201chello"), "\u201d")
   })
 
   test("a speculative batch stops acceptance immediately at the cap", () => {
