@@ -26,7 +26,7 @@ import type {
   FinishReason
 } from "./openai.js"
 import type { FinishReason as WorkerFinishReason, RunTimings, TokenLogprob, ToolChoice, WorkerRequest } from "./protocol.js"
-import { createThinkingSplitter } from "./reply.js"
+import { withoutThoughtTags, createThinkingSplitter } from "./reply.js"
 import type { SamplingSettings } from "./sampler.js"
 import type { ChatContentPart, ChatMessage, ChatTool } from "./tokenizer.js"
 import { createToolCallStreamer } from "./tool-call-stream.js"
@@ -572,29 +572,28 @@ export function createReplyReader(options: {
       if (last && last[1] === from) last[1] = to
       else thought.push([from, to])
     },
-    onAnswer: (from) => { answerFrom = from },
-    onDropped: (at, length) => { dropped.push([at, length]) }
+    onAnswer: (from) => { answerFrom = from }
   })
-  // What the splitter left out of the answer it shows (where, how long): the answer's places after it are further on.
-  const dropped: Array<[number, number]> = []
-  const inReply = (at: number) => {
-    let to = answerFrom + at
-    for (const [d, length] of dropped) if (d <= at) to += length
-    return to
-  }
   const tools = options.parseTools
-    ? createToolCallSplitter({ ...(options.format && { format: options.format }), onTag: (from, to) => { syntax.push([inReply(from), inReply(from) + (to - from)]) } })
+    ? createToolCallSplitter({ ...(options.format && { format: options.format }), onTag: (from, to) => { syntax.push([answerFrom + from, answerFrom + to]) } })
     : null
   const newId = options.newId ?? (() => randomId("call_"))
   const streamer = tools && options.streamToolCalls
     ? createToolCallStreamer({ tools: options.tools ?? [], parallel: options.parallelToolCalls !== false, newId, tokenTags: (options.format ?? "lfm3") !== "lfm2" })
     : null
 
+  /** The answer's text read so far, as written. */
+  let answerRead = 0
   const read = (pieces: ReturnType<typeof thinking.push>, out: Array<StreamDelta>) => {
     for (const piece of pieces) {
       if (piece.kind === "thinking") out.push({ reasoning_content: piece.text })
       else {
-        const text = tools ? tools.push(piece.text, piece.tags) : piece.text
+        const at = answerFrom + answerRead
+        answerRead += piece.text.length
+        // A thought's tag token in the answer shown isn't shown (see withoutThoughtTags); calls are read as written.
+        const text = tools
+          ? tools.push(piece.text, piece.tags)
+          : piece.tags ? withoutThoughtTags(piece.text, piece.tags, (from, to) => { syntax.push([at + from, at + to]) }) : piece.text
         if (text) out.push({ content: text })
         if (streamer && tools?.added) for (const call of streamer.push(tools.added, tools.addedTags)) out.push({ tool_call: call })
       }
@@ -609,7 +608,7 @@ export function createReplyReader(options: {
      */
     outside(end: number): number {
       let at = end
-      const waiting = [thinking.pending, tools && tools.pending >= 0 ? inReply(tools.pending) : -1].filter((p) => p >= 0)
+      const waiting = [thinking.pending, tools && tools.pending >= 0 ? answerFrom + tools.pending : -1].filter((p) => p >= 0)
       for (const p of waiting) if (at > p) at = p
       for (let k = syntax.length - 1; k >= 0; k--) {
         const [from, to] = syntax[k]!

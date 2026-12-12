@@ -145,8 +145,6 @@ export function createThinkingTracker(o: { startsInThinking: boolean; format: To
   const splitter = createThinkingSplitter({
     format: o.format,
     onTag: (from, to) => {
-      // (A thought's tag in the answer, left out of it, neither opens nor ends a thought.)
-      if (splitter.state === "answer") return
       if (thoughtFrom < 0) thoughtFrom = to
       else if (thoughtTo < 0) thoughtTo = from
     }
@@ -237,8 +235,7 @@ export function createThinkingTracker(o: { startsInThinking: boolean; format: To
  * Splits a reply into thinking and answer while it streams, as llama.cpp
  * master's parser for the model's format reads them (a thought opens only
  * with `<think>` as the reply's very first text; past it, marker-shaped
- * text is the answer's, stray closes and empty blocks included), but for
- * the XML format's thought tag tokens in the answer, which aren't shown:
+ * text is the answer's, stray closes and empty blocks included):
  *
  * - The XML format (LFM3, Qwen3.5; common/parsers/qwen3-coder.cpp): its
  *   tags are special tokens, matched by token id (p.token), so the same
@@ -261,15 +258,13 @@ export function createThinkingSplitter(o: { format?: ToolFormat } & SplitterWatc
 /**
  * What a splitter reports of where things are in the reply's text it was given (its characters, counted from the
  * first): the tags it reads (`onTag`), each piece of thought it shows (`onThought`), and where the answer it shows
- * starts (`onAnswer`; from there the answer is the text as written, but for what it left out, `onDropped`). Its `pending` says where a tag it waits on may
+ * starts (`onAnswer`; from there the answer is the text as written). Its `pending` says where a tag it waits on may
  * start (-1: none).
  */
 export type SplitterWatch = {
   onTag?: (from: number, to: number) => void
   onThought?: (from: number, to: number) => void
   onAnswer?: (from: number) => void
-  /** Text left out of the answer shown (a thought's tag token there): where in the answer shown, and how long it was. */
-  onDropped?: (at: number, length: number) => void
 }
 
 /** The XML format's splitter (see createThinkingSplitter). */
@@ -284,8 +279,6 @@ function xmlSplitter(watch: SplitterWatch = {}) {
   let thought = false
   let answered = false
   let pending = -1
-  /** The answer's text shown so far. */
-  let shown = 0
 
   const drop = (n: number) => {
     buffer = buffer.slice(n)
@@ -307,31 +300,9 @@ function xmlSplitter(watch: SplitterWatch = {}) {
   const answer = (pieces: Array<ReplyPiece>) => {
     let skip = 0
     if (!answered) while (skip < buffer.length && /\s/.test(buffer[skip] as string) && !tags.includes(skip)) skip++
-    let text = buffer.slice(skip)
-    let at = tags.filter((t) => t >= skip).map((t) => t - skip)
+    const text = buffer.slice(skip)
+    const at = tags.filter((t) => t >= skip).map((t) => t - skip)
     const from = base + skip
-    // A thought's tag token in the answer, a `</think>` that closes no thought or a `<think>` that opens none,
-    // isn't shown (a deliberate deviation from llama.cpp master, whose parser keeps stray tags in the content).
-    // It's read as a tag all the same (onTag), and where it was left out of the answer shown is reported (onDropped).
-    let kept = ""
-    let last = 0
-    const keptTags: Array<number> = []
-    for (const t of at) {
-      const tag = text.startsWith(THINK_CLOSE, t) ? THINK_CLOSE : text.startsWith(THINK_OPEN, t) ? THINK_OPEN : null
-      if (!tag) {
-        keptTags.push(kept.length + t - last)
-        continue
-      }
-      kept += text.slice(last, t)
-      watch.onTag?.(from + t, from + t + tag.length)
-      watch.onDropped?.(shown + kept.length, tag.length)
-      last = t + tag.length
-    }
-    if (last > 0) {
-      text = kept + text.slice(last)
-      at = keptTags
-    }
-    shown += text.length
     base += buffer.length
     buffer = ""
     tags = []
@@ -601,4 +572,24 @@ export function thoughtTokens(
     if (k < reasoning.length && reasoning[k]![0] < t.to) n++
   }
   return n
+}
+
+/**
+ * Answer text to show, without the thought's tag tokens in it (`tags`: where special tokens' text starts in
+ * `text`): a `</think>` there closes no thought and a `<think>` opens none. A deliberate deviation from llama.cpp
+ * master, whose parser keeps them in the content. Only text shown as content: a tool call's markup and arguments
+ * are read as written. `onTag` gets each one left out, where it starts and ends in `text`.
+ */
+export function withoutThoughtTags(text: string, tags: ReadonlyArray<number>, onTag?: (from: number, to: number) => void): string {
+  let shown = ""
+  let last = 0
+  for (const t of tags) {
+    if (t < last) continue
+    const tag = text.startsWith(THINK_CLOSE, t) ? THINK_CLOSE : text.startsWith(THINK_OPEN, t) ? THINK_OPEN : null
+    if (!tag) continue
+    onTag?.(t, t + tag.length)
+    shown += text.slice(last, t)
+    last = t + tag.length
+  }
+  return last === 0 ? text : shown + text.slice(last)
 }

@@ -477,6 +477,30 @@ test("a thought's tag token in the answer isn't shown (llama.cpp master shows it
   assert.equal(reader.outside(at + 8 + 3), at + 8)
 })
 
+test("a thought's tag token is left out of the shown text alone: never out of a call's markup or arguments, and never joining text into a call; a leading one shifts nothing", () => {
+  // Marker pieces with a </think> token between them are text, as on main: no call.
+  const split = readAll(["Hello<|tool_call_", "</think>", "start|>[get_weather(city=\"Oslo\")]<|tool_call_end|>"], { format: "lfm3", parseTools: true, tools: [weather] })
+  assert.equal(split.toolCalls.length, 0)
+  assert.equal(split.content, "Hello<|tool_call_start|>[get_weather(city=\"Oslo\")]<|tool_call_end|>")
+  // A call's argument holding a </think> token is the call's, as written, streamed or not.
+  const call = ["<tool_call>", "\n<function=get_weather>\n<parameter=city>\nOslo", "</think>", "a\n</parameter>\n</function>\n", "</tool_call>"]
+  for (const streamToolCalls of [false, true]) {
+    const r = readAll(call, { format: "lfm3", parseTools: true, tools: [weather], streamToolCalls })
+    assert.deepEqual(r.toolCalls.map((c) => JSON.parse(c.function.arguments)), [{ city: "Oslo</think>a" }], `streamed ${streamToolCalls}`)
+  }
+  // A stray close first: the call's marker is where it is in the reply, for the stop guard.
+  const reader = createReplyReader({ newId: ids(), format: "lfm3", parseTools: true, tools: [weather] })
+  const lead = ["</think>", "<tool_call>", "\n<function=get_weather>\n"]
+  for (const [p, tags] of withTags(lead)) reader.push(p, tags)
+  assert.equal(reader.outside(8 + 5), 8)
+  assert.equal(reader.outside(5), 0)
+  // Without tools the shown text leaves it out too, and its place is a tag's.
+  const plain = createReplyReader({ newId: ids(), format: "lfm3", parseTools: false })
+  const out = withTags(["Hi", "</think>", " there"]).flatMap(([p, tags]) => plain.push(p, tags))
+  assert.equal(out.map((d) => ("content" in d ? d.content : "")).join(""), "Hi there")
+  assert.equal(plain.outside(2 + 4), 2)
+})
+
 test("the reader parses LFM3/Qwen XML tool calls and streams the text before them", () => {
   const raw = "Checking.<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"
   const r = readAll([...raw], { parseTools: true })

@@ -11,7 +11,7 @@ import { createRequire } from "node:module"
 import type { WorkerRequest, WorkerResponse } from "./protocol.js"
 import type { Constraint } from "./constraint/index.js"
 import { PrefixStore } from "./prefix-store.js"
-import { createThinkingSplitter, createThinkingTracker, splitThinking, tagsIn } from "./reply.js"
+import { createThinkingSplitter, createThinkingTracker, splitThinking } from "./reply.js"
 import { loadTokenizer } from "./tokenizer.js"
 import { createReplyReader, planCompletion } from "./chat-completions.js"
 import { LFM3_BUDGET_MESSAGE } from "./model-meta.js"
@@ -627,8 +627,7 @@ test("a zero budget near the end of the context still answers", async () => {
 test("a zero budget's reply that spells <think> in ordinary tokens is answer text, not a thought", async () => {
   const s = scripted([id("<thi"), id("nk>"), id(" hm")], { prompt: [2, 20, THINK] })
   await s.generate(request({ thinking: true, thinkingBudgetTokens: 0 }))
-  // (The prompt's <think> and the forced </think> are tag tokens; the reply's <think> is ordinary tokens.)
-  const reply = splitThinking(text(s.messages), { tags: tagsIn(text(s.messages)).slice(0, 2) })
+  const reply = splitThinking(text(s.messages))
   assert.equal(reply.thinking, "")
   assert.equal(reply.answer, "<think> hm")
   assert.equal(done(s.messages).stats.thinkingTokens, 0)
