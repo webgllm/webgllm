@@ -1,3 +1,13 @@
+## 0.4.3 (2026-12-12)
+
+### 🩹 Fixes
+
+- **reply:** a thought's tag token in the answer isn't shown ([#41](https://github.com/webgllm/webgllm/pull/41))
+
+### ❤️ Thank You
+
+- daveycodez
+
 ## 0.4.2 (2026-12-12)
 
 ### 🩹 Fixes
