@@ -1,3 +1,20 @@
+## 0.4.2 (2026-12-12)
+
+### 🩹 Fixes
+
+- **lfm3:** budgetMessage stays a string; the tool-call line is budgetToolMessage ([92259ed](https://github.com/webgllm/webgllm/commit/92259ed))
+- **lfm3:** the budget cut's act-now line only where a tool can be called ([b24e5d4](https://github.com/webgllm/webgllm/commit/b24e5d4))
+- **lfm3:** with closers, a continued thought's tokens never take forced places ([b02dca0](https://github.com/webgllm/webgllm/commit/b02dca0))
+- **lfm3:** the cut's closers read a prompt past the budget, CR line ends, and keep a span's close apart ([695c2a8](https://github.com/webgllm/webgllm/commit/695c2a8))
+- **lfm3:** the cut's closers read the continued thought and CommonMark fences ([e62cb49](https://github.com/webgllm/webgllm/commit/e62cb49))
+- **lfm3:** a budget cut closes open code, then writes the act-now line ([58f8efa](https://github.com/webgllm/webgllm/commit/58f8efa))
+- **lfm3:** a budget cut writes a period and closes what the thought left open ([51f6741](https://github.com/webgllm/webgllm/commit/51f6741))
+- **lfm3:** a budget cut leaves room for a tool call ([7436fd5](https://github.com/webgllm/webgllm/commit/7436fd5))
+
+### ❤️ Thank You
+
+- daveycodez
+
 ## 0.4.1 (2026-12-11)
 
 ### 🚀 Features
