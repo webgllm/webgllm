@@ -53,8 +53,8 @@ export class ThinkingBudget {
      */
     private readonly otherEnds: readonly number[] = [],
     /**
-     * The tokens that close what the thought's text left open (`openClosers`), forced after the message and
-     * before the end tag: a model's `budgetCloses`, webgllm's own. Unset, the message and the end tag alone.
+     * The tokens that close the code the thought's text left open (`openClosers`), forced before the message
+     * and the end tag: a model's `budgetCloses`, webgllm's own. Unset, the message and the end tag alone.
      */
     private readonly closersOf?: (text: string) => readonly number[]
   ) {
@@ -187,8 +187,8 @@ export class ThinkingBudget {
 
   private force() {
     this.state = "forcing"
-    // (The message first, then the closers: "…the code." then "\n```", as a thought would end it.)
-    this.forcing = this.closersOf ? [...this.forced.slice(0, -1), ...this.closersOf(this.text), this.thinkEnd] : this.forced
+    // (The closers first, then the message: the code ends, then the message is written outside it.)
+    this.forcing = this.closersOf ? [...this.closersOf(this.text), ...this.forced] : this.forced
     this.at = 0
   }
 
@@ -260,7 +260,7 @@ export function createThinkingBudget(
   message: readonly number[] = [],
   /** Other tokens that end the thought (llama.cpp's other reasoning_budget_end_tags), never forced. */
   otherEnds: readonly number[] = [],
-  /** The tokens closing what the thought's text left open, forced after the message (a model's `budgetCloses`). */
+  /** The tokens closing the code the thought's text left open, forced before the message (a model's `budgetCloses`). */
   closersOf?: (text: string) => readonly number[]
 ): ThinkingBudget | null {
   if (limit === undefined) return null
@@ -313,22 +313,16 @@ export function generationPromptTokens<Message, Options extends { addGenerationP
 }
 
 /**
- * What a cut thought's text left open, closed innermost first: a double
- * quote open on its last line (straight quotes an odd number, or more \u201c
- * than \u201d in the thought), an inline code span open on its last line (an
- * odd number of single backticks), a code fence open in the thought (an odd
- * number of "```"). Single quotes aren't counted: in a thought they're
- * mostly apostrophes.
+ * What a cut thought's text left open as code, closed innermost first: an
+ * inline code span open on its last line (an odd number of single
+ * backticks), then a code fence open in the thought (an odd number of
+ * "```"). Cut inside open code, LFM3 picks it back up in its answer.
  */
 export function openClosers(text: string): string {
   const fences = text.split("```").length - 1
   const line = text.slice(text.lastIndexOf("\n") + 1)
   const ticks = line.replaceAll("```", "").split("`").length - 1
-  const quotes = line.split('"').length - 1
-  const curly = (text.split("\u201c").length - 1) - (text.split("\u201d").length - 1)
   let closers = ""
-  if (quotes % 2 === 1) closers += '"'
-  else if (curly > 0) closers += "\u201d"
   if (ticks % 2 === 1) closers += "`"
   if (fences % 2 === 1) closers += "\n```"
   return closers

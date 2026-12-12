@@ -139,11 +139,11 @@ export type WebGlModelMeta = {
    */
   budgetMessage?: string
   /**
-   * Whether the model's own `budgetMessage` also closes what the cut
-   * thought's text left open, after the message and before the `</think>`
-   * (webgllm's; llama.cpp has nothing like it): an open double quote, an
-   * open inline code span, an open code fence, innermost first. Only with
-   * the model's own message: a request's message is written as it is.
+   * Whether the model's own `budgetMessage` comes after closing the code
+   * the cut thought's text left open (webgllm's; llama.cpp has nothing like
+   * it): an open inline code span, an open code fence, innermost first.
+   * Only with the model's own message: a request's message is written as
+   * it is.
    */
   budgetCloses?: boolean
   /**
@@ -213,16 +213,17 @@ const LFM3_SAMPLING = {
 } as const satisfies SamplingSettings
 
 /**
- * LFM3's budget message (see `budgetMessage` and `budgetCloses`): a period,
- * then what the cut thought left open is closed. Cut off with nothing
+ * LFM3's budget message (see `budgetMessage` and `budgetCloses`), written
+ * after the code the cut thought left open is closed. Cut off with nothing
  * written, LFM3 often went on reasoning in its answer, most of all when the
  * cut landed inside an open code fence (DeckGen's Gen Pro threads at a
- * budget of 128: 6 of 11 such cuts leaked). A message in words that only
- * says to answer had it reply in text where it still needed a tool call
- * ("Time to answer now.": 0 of 40 card-draw calls). No words, so no
- * language: the period ends the sentence, the closers end the code.
+ * budget of 128: 6 of 11 such cuts leaked). A message that only says to
+ * answer had it reply in text where it still needed a tool call ("Time to
+ * answer now.": 0 of 40 card-draw calls); this one leaves room for either
+ * (40 of 40, no leaks in 110 runs). Punctuation alone (".", ";", "...")
+ * lost 4 to 10 of the 40 calls.
  */
-export const LFM3_BUDGET_MESSAGE = "."
+export const LFM3_BUDGET_MESSAGE = "\n\nI'll act now: a tool call if one is needed, otherwise a reply.\n"
 
 const LFM3_REPO = {
   repo: "LiquidAI/LFM3-1.7B"

@@ -189,8 +189,8 @@ export type WorkerRequest =
        */
       thinkingBudgetMessage?: string
       /**
-       * Whether the budget's close also closes what the thought's text left open (an open double quote,
-       * inline code span or code fence), after the message: a model's own message's (`budgetCloses`).
+       * Whether the budget's close first closes the code the thought's text left open (an open inline code
+       * span or code fence), before the message: a model's own message's (`budgetCloses`).
        */
       thinkingBudgetCloses?: boolean
       /** JSON Schema enforced during answer token selection. */

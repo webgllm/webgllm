@@ -293,7 +293,7 @@ function budgetMessageOf(body: Record<string, unknown>, meta: WebGlModelMeta, bu
   return message || undefined
 }
 
-/** Whether the cut closes what the thought left open: the model's own message's (`budgetCloses`), not a request's. */
+/** Whether the cut closes the code the thought left open: with the model's own message (`budgetCloses`), not a request's. */
 function budgetClosesOf(body: Record<string, unknown>, meta: WebGlModelMeta, budget: number | undefined): boolean {
   return !!budget && (body.reasoning_budget_message === undefined || body.reasoning_budget_message === null) && meta.budgetCloses === true
 }

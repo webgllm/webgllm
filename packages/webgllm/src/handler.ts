@@ -1285,7 +1285,7 @@ async function generate(request: GenerateRequest) {
     // for the budget too, as llama.cpp master's end tags have it (common/parsers/qwen3-coder.cpp: thinking_end_tags
     // { "</think>", "<tool_call>" }): nothing is forced into the call's arguments. LFM2's end tag is `</think>` alone.
     format !== "lfm2" && tokenizer.specialTokens.toolCall !== null ? [tokenizer.specialTokens.toolCall] : [],
-    // What the cut thought left open, closed after the message (a model's `budgetCloses`, webgllm's own).
+    // The code the cut thought left open, closed before the message (a model's `budgetCloses`, webgllm's own).
     request.thinking === false || !request.thinkingBudgetCloses ? undefined : (text) => {
       const closers = openClosers(text)
       return closers ? tokenizer.encode(closers, { addSpecialTokens: false }) : []

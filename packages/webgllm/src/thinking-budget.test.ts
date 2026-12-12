@@ -176,32 +176,31 @@ describe("thinking budget, as llama.cpp's reasoning-budget sampler", () => {
     assert.equal(tagged.ended, true)
   })
 
-  test("a model's budgetCloses: the message, then what the thought's text left open, then </think>", () => {
+  test("a model's budgetCloses: the code the thought's text left open is closed, then the message, then </think>", () => {
     const ascii = (text: string) => [...text].map((c) => c.charCodeAt(0))
     const closers = (text: string) => ascii(openClosers(text))
     const cut = (thought: string, limit = thought.length) => {
-      const b = reading(limit, [THINK], ascii("."), closers)
+      const b = reading(limit, [THINK], ascii("M"), closers)
       for (const t of ascii(thought)) b.observe(t)
       return String.fromCharCode(...drain(b).filter((t) => t !== THINK_END))
     }
-    assert.equal(cut("We call ```\nmove({ cards: "), ".\n```")
-    assert.equal(cut("call `addCardsByName({ cards: "), ".`")
-    assert.equal(cut('the player said "add some'), '."')
-    assert.equal(cut("plain thought"), ".")
+    assert.equal(cut("We call ```\nmove({ cards: "), "\n```M")
+    assert.equal(cut("call `addCardsByName({ cards: "), "`M")
+    assert.equal(cut("in ```\nf(`a"), "`\n```M")
+    assert.equal(cut('the player said "add some'), "M")
+    assert.equal(cut("plain thought"), "M")
     // Without closersOf the message and the close alone.
-    const plain = reading(4, [THINK], ascii("."))
+    const plain = reading(4, [THINK], ascii("M"))
     for (const t of ascii("```a")) plain.observe(t)
-    assert.deepEqual(drain(plain), [...ascii("."), THINK_END])
+    assert.deepEqual(drain(plain), [...ascii("M"), THINK_END])
   })
 
-  test("openClosers: innermost first; a closed fence, span or quote leaves nothing; apostrophes aren't quotes", () => {
+  test("openClosers: code only, innermost first; a closed fence or span leaves nothing; quotes aren't closed", () => {
     assert.equal(openClosers("We need ```\nmoveCardsToBoard = (_: {\n // cards: "), "\n```")
-    assert.equal(openClosers("x ```js\na \"b"), '"\n```')
-    assert.equal(openClosers("in `f(\"a"), '"`')
-    assert.equal(openClosers("done ```a``` and `b` and \"c\" ok"), "")
-    assert.equal(openClosers("first line \"open\nsecond line"), "")
-    assert.equal(openClosers("Let's check what's open"), "")
-    assert.equal(openClosers("she said \u201chello"), "\u201d")
+    assert.equal(openClosers("x ```js\na `b"), "`\n```")
+    assert.equal(openClosers("done ```a``` and `b` ok"), "")
+    assert.equal(openClosers("first line `open\nsecond line"), "")
+    assert.equal(openClosers('she said "hello'), "")
   })
 
   test("a speculative batch stops acceptance immediately at the cap", () => {
