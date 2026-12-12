@@ -211,7 +211,7 @@ const LFM3_SAMPLING = {
  * didn't need (the tool-calling eval's MCP tools at 128: 67 of 80 cases
  * passed without it, 114 of 120 with it; Lofi Agent's tools 52 of 52 both).
  */
-export const LFM3_BUDGET_MESSAGE = "\n\nTime to answer now.\n"
+export const LFM3_BUDGET_MESSAGE = "\n\nI'll act now: a tool call if one is needed, otherwise a reply.\n"
 
 const LFM3_REPO = {
   repo: "LiquidAI/LFM3-1.7B"
