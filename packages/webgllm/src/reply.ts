@@ -573,3 +573,24 @@ export function thoughtTokens(
   }
   return n
 }
+
+/**
+ * Answer text to show, without the thought's tag tokens in it (`tags`: where special tokens' text starts in
+ * `text`): a `</think>` there closes no thought and a `<think>` opens none. A deliberate deviation from llama.cpp
+ * master, whose parser keeps them in the content. Only text shown as content: a tool call's markup and arguments
+ * are read as written. `onTag` gets each one left out, where it starts and ends in `text`.
+ */
+export function withoutThoughtTags(text: string, tags: ReadonlyArray<number>, onTag?: (from: number, to: number) => void): string {
+  let shown = ""
+  let last = 0
+  for (const t of tags) {
+    if (t < last) continue
+    // (Only a whole tag: what a stop leaves of a special token is text, as llama.cpp keeps it, whichever token it was.)
+    const tag = text.startsWith(THINK_CLOSE, t) ? THINK_CLOSE : text.startsWith(THINK_OPEN, t) ? THINK_OPEN : null
+    if (!tag) continue
+    onTag?.(t, t + tag.length)
+    shown += text.slice(last, t)
+    last = t + tag.length
+  }
+  return last === 0 ? text : shown + text.slice(last)
+}

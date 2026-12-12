@@ -26,7 +26,7 @@ import type {
   FinishReason
 } from "./openai.js"
 import type { FinishReason as WorkerFinishReason, RunTimings, TokenLogprob, ToolChoice, WorkerRequest } from "./protocol.js"
-import { createThinkingSplitter } from "./reply.js"
+import { withoutThoughtTags, createThinkingSplitter } from "./reply.js"
 import type { SamplingSettings } from "./sampler.js"
 import type { ChatContentPart, ChatMessage, ChatTool } from "./tokenizer.js"
 import { createToolCallStreamer } from "./tool-call-stream.js"
@@ -582,11 +582,18 @@ export function createReplyReader(options: {
     ? createToolCallStreamer({ tools: options.tools ?? [], parallel: options.parallelToolCalls !== false, newId, tokenTags: (options.format ?? "lfm3") !== "lfm2" })
     : null
 
+  /** The answer's text read so far, as written. */
+  let answerRead = 0
   const read = (pieces: ReturnType<typeof thinking.push>, out: Array<StreamDelta>) => {
     for (const piece of pieces) {
       if (piece.kind === "thinking") out.push({ reasoning_content: piece.text })
       else {
-        const text = tools ? tools.push(piece.text, piece.tags) : piece.text
+        const at = answerFrom + answerRead
+        answerRead += piece.text.length
+        // A thought's tag token in the answer shown isn't shown (see withoutThoughtTags); calls are read as written.
+        const text = tools
+          ? tools.push(piece.text, piece.tags)
+          : piece.tags ? withoutThoughtTags(piece.text, piece.tags, (from, to) => { syntax.push([at + from, at + to]) }) : piece.text
         if (text) out.push({ content: text })
         if (streamer && tools?.added) for (const call of streamer.push(tools.added, tools.addedTags)) out.push({ tool_call: call })
       }
@@ -626,24 +633,31 @@ export function createReplyReader(options: {
       deltas: Array<ReplyDelta>
       calls: Array<ParsedToolCall>
       malformed?: string
+      /** `malformed` as it's shown as content, without a thought's tag tokens (see withoutThoughtTags). */
+      malformedText?: string
       finishReason: WorkerFinishReason
     } {
       // The end streams no call pieces: what's left of the calls goes out with them (see unsent).
       const deltas = read(thinking.flush(), []).filter((d): d is ReplyDelta => !("tool_call" in d))
       let calls: Array<ParsedToolCall> = []
       let malformed: string | undefined
+      let malformedText: string | undefined
       // Out of tokens: a call it cut off is sent as written, as llama.cpp sends it (see
       // finishReasonOf), and nothing in the reply is repaired (see planRepairs).
       const cut = end.finishReason === "length"
       if (tools) {
-        const { text, markup, isTag } = tools.flush()
+        const { text, markup, isTag, tags: markupTags } = tools.flush()
         if (text) deltas.push({ content: text })
         const parsed = markup ? parseToolCalls(markup, cut, options.tools, isTag, options.parallelToolCalls !== false) : null
         calls = parsed?.calls ?? []
         // Markup no call parsed from, or that llama.cpp master's parser rejects (cut off or not): its text.
-        if (markup && ((calls.length === 0 && !cut) || parsed?.rejected)) malformed = markup
+        if (markup && ((calls.length === 0 && !cut) || parsed?.rejected)) {
+          malformed = markup
+          // Shown as content if no repair replaces it: without a thought's tag tokens, as any shown text.
+          malformedText = withoutThoughtTags(markup, markupTags)
+        }
       }
-      return { deltas, calls, ...(malformed !== undefined && { malformed }), finishReason: end.finishReason }
+      return { deltas, calls, ...(malformed !== undefined && { malformed, malformedText: malformedText ?? malformed }), finishReason: end.finishReason }
     },
     /**
      * Checked calls as OpenAI's tool calls (one only when parallel calls are

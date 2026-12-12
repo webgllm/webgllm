@@ -442,7 +442,7 @@ function readAll(pieces: Array<string>, options: Parameters<typeof createReplyRe
   const deltas: Array<StreamDelta> = withTags(pieces).flatMap(([p, tags]) => reader.push(p, tags))
   const done = reader.finish(last)
   // Unrepaired markup shows as text (repair is tested apart: planRepairs).
-  const all: Array<StreamDelta> = [...deltas, ...done.deltas, ...(done.malformed !== undefined ? [{ content: done.malformed }] : [])]
+  const all: Array<StreamDelta> = [...deltas, ...done.deltas, ...(done.malformed !== undefined ? [{ content: done.malformedText ?? done.malformed }] : [])]
   const toolCalls = reader.toolCalls(done.calls)
   return {
     streamed: deltas,
@@ -460,6 +460,76 @@ test("the reader splits thinking from the answer, tags split across pieces", () 
   assert.equal(r.finishReason, "stop")
   // The answer streams as it comes.
   assert.ok(r.streamed.some((d) => "content" in d && d.content === "Hello"))
+})
+
+test("a thought's tag token in the answer isn't shown (llama.cpp master shows it): thinking off, a stray </think>, then a call; the reader's places after it are where they are in the reply", () => {
+  const call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"
+  const pieces = ["Done. Wait, that's the same text.", "</think>", call]
+  const r = readAll(pieces, { format: "lfm3", parseTools: true, tools: [weather] })
+  assert.equal(r.content, "Done. Wait, that's the same text.")
+  assert.equal(r.reasoning, "")
+  assert.deepEqual(r.toolCalls.map((c) => [c.function.name, JSON.parse(c.function.arguments)]), [["get_weather", { city: "Paris" }]])
+  // No stop leaves a piece of the left-out tag, nor of the call's marker after it.
+  const reader = createReplyReader({ newId: ids(), format: "lfm3", parseTools: true, tools: [weather] })
+  for (const [p, tags] of withTags(pieces)) reader.push(p, tags)
+  const at = pieces[0]!.length
+  assert.equal(reader.outside(at + 3), at)
+  assert.equal(reader.outside(at + 8 + 3), at + 8)
+})
+
+test("a thought's tag token is left out of the shown text alone: never out of a call's markup or arguments, and never joining text into a call; a leading one shifts nothing", () => {
+  // Marker pieces with a </think> token between them are text, as on main: no call.
+  const split = readAll(["Hello<|tool_call_", "</think>", "start|>[get_weather(city=\"Oslo\")]<|tool_call_end|>"], { format: "lfm3", parseTools: true, tools: [weather] })
+  assert.equal(split.toolCalls.length, 0)
+  assert.equal(split.content, "Hello<|tool_call_start|>[get_weather(city=\"Oslo\")]<|tool_call_end|>")
+  // A call's argument holding a </think> token is the call's, as written, streamed or not.
+  const call = ["<tool_call>", "\n<function=get_weather>\n<parameter=city>\nOslo", "</think>", "a\n</parameter>\n</function>\n", "</tool_call>"]
+  for (const streamToolCalls of [false, true]) {
+    const r = readAll(call, { format: "lfm3", parseTools: true, tools: [weather], streamToolCalls })
+    assert.deepEqual(r.toolCalls.map((c) => JSON.parse(c.function.arguments)), [{ city: "Oslo</think>a" }], `streamed ${streamToolCalls}`)
+  }
+  // A stray close first: the call's marker is where it is in the reply, for the stop guard.
+  const reader = createReplyReader({ newId: ids(), format: "lfm3", parseTools: true, tools: [weather] })
+  const lead = ["</think>", "<tool_call>", "\n<function=get_weather>\n"]
+  for (const [p, tags] of withTags(lead)) reader.push(p, tags)
+  assert.equal(reader.outside(8 + 5), 8)
+  assert.equal(reader.outside(5), 0)
+  // Without tools the shown text leaves it out too, and its place is a tag's.
+  const plain = createReplyReader({ newId: ids(), format: "lfm3", parseTools: false })
+  const out = withTags(["Hi", "</think>", " there"]).flatMap(([p, tags]) => plain.push(p, tags))
+  assert.equal(out.map((d) => ("content" in d ? d.content : "")).join(""), "Hi there")
+  assert.equal(plain.outside(2 + 4), 2)
+})
+
+test("markup no call parses from is shown without a thought's tag tokens, kept as written for repair; a stop in markup cuts where llama.cpp's would, and what it leaves of a tag is text, as on main", () => {
+  const pieces = ["Hello<|tool_call_start|>oops", "</think>", "Done"]
+  const reader = createReplyReader({ newId: ids(), format: "lfm3", parseTools: true, tools: [weather] })
+  for (const [p, tags] of withTags(pieces)) reader.push(p, tags)
+  // Markup is read as written: a stop may cut inside a tag token there, as on main.
+  const at = pieces[0]!.length
+  assert.equal(reader.outside(at + 5), at + 5)
+  const done = reader.finish(end)
+  assert.equal(done.malformed, "<|tool_call_start|>oops</think>Done")
+  assert.equal(done.malformedText, "<|tool_call_start|>oopsDone")
+  assert.equal(readAll(pieces, { format: "lfm3", parseTools: true, tools: [weather] }).content, "Hello<|tool_call_start|>oopsDone")
+})
+
+test("a stop inside a call's argument cuts it where llama.cpp's would: a thought's tag token there is the argument's text", () => {
+  const pieces = ["<tool_call>", "\n<function=get_weather>\n<parameter=city>\nOslo", "</think>", "a\n</parameter>\n</function>\n", "</tool_call>"]
+  const reader = createReplyReader({ newId: ids(), format: "lfm3", parseTools: true, tools: [weather] })
+  for (const [p, tags] of withTags(pieces)) reader.push(p, tags)
+  const at = pieces[0]!.length + pieces[1]!.length
+  assert.equal(reader.outside(at + 5), at + 5)
+  // What a stop leaves of a special token at the end of markup shown as content is text, as on main, whichever
+  // token it was (a reader can't tell `</t` of `</think>` from `</t` of `</tool_call>`).
+  for (const piece of ["</th", "</t"]) {
+    const cut = createReplyReader({ newId: ids(), format: "lfm3", parseTools: true, tools: [weather] })
+    cut.push("Hello<|tool_call_start|>oops", [])
+    cut.push(piece, [0])
+    const done = cut.finish(end)
+    assert.equal(done.malformed, "<|tool_call_start|>oops" + piece)
+    assert.equal(done.malformedText, "<|tool_call_start|>oops" + piece)
+  }
 })
 
 test("the reader parses LFM3/Qwen XML tool calls and streams the text before them", () => {

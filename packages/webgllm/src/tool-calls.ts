@@ -1,3 +1,4 @@
+import { withoutThoughtTags } from "./reply.js"
 /**
  * Reading and writing tool calls in Liquid AI's formats (and Qwen3.5's):
  *
@@ -1114,7 +1115,10 @@ function partialMarker(text: string, markers: Array<string>) {
 export function createToolCallSplitter(o: {
   markers?: Array<string>
   format?: ToolFormat
-  /** The call's opening marker, where it is in the answer's text given (its characters, counted from the first). */
+  /**
+   * Where a tag it reads is in the answer's text given (its characters, counted from the first): the call's opening
+   * marker, and in the XML format a thought's tag token in the text it shows, which it leaves out (see withoutThoughtTags).
+   */
   onTag?: (from: number, to: number) => void
 } = {}) {
   const markers = o.markers ?? MARKERS
@@ -1137,6 +1141,9 @@ export function createToolCallSplitter(o: {
   let seen = 0
   let pending = -1
   const isTag = (at: number) => !xml || tags.includes(at)
+  /** Text to show from `held`'s start (`from`: where `held` starts in the answer), without a thought's tag tokens. */
+  const shown = (text: string, from: number) =>
+    xml ? withoutThoughtTags(text, tags.filter((t) => t < text.length), (a, b) => o.onTag?.(from + a, from + b)) : text
   return {
     push(text: string, at: ReadonlyArray<number> = []) {
       seen += text.length
@@ -1155,8 +1162,8 @@ export function createToolCallSplitter(o: {
       const start = firstOf(held, 0, markers, isTag)
       if (start) {
         const heldFrom = seen - held.length
+        const before = shown(held.slice(0, start.at - trailing(held, start.at)), heldFrom)
         o.onTag?.(heldFrom + start.at, heldFrom + start.at + start.needle.length)
-        const before = held.slice(0, start.at - trailing(held, start.at))
         markup = added = held.slice(start.at)
         tags = tags.filter((t) => t >= start.at).map((t) => t - start.at)
         addedTags = [...tags]
@@ -1172,19 +1179,21 @@ export function createToolCallSplitter(o: {
       if (partial) pending = seen - partial
       const keep = partial + trailing(held, held.length - partial)
       const out = held.slice(0, held.length - keep)
+      const shownOut = shown(out, seen - held.length)
       held = held.slice(out.length)
       tags = tags.filter((t) => t >= out.length).map((t) => t - out.length)
-      return out
+      return shownOut
     },
     /** Where a marker it waits on may start in the answer's text (-1: none). */
     get pending() {
       return pending
     },
     flush() {
-      const rest = held
+      // (Before a call, `tags` are the held text's; after one, the markup's.)
+      const rest = markup === null ? shown(held, seen - held.length) : held
       held = ""
       pending = -1
-      return { text: rest, markup, isTag: xml ? (at: number) => tags.includes(at) : undefined }
+      return { text: rest, markup, isTag: xml ? (at: number) => tags.includes(at) : undefined, tags: xml ? [...tags] : [] }
     },
     /** The tool-call markup the last push added. */
     get added() {

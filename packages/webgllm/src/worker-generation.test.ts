@@ -1640,11 +1640,11 @@ test("LFM2's call markers are cut by a stop sequence only where its reader reads
   }
 })
 
-test("the XML format's tag tokens are cut by a stop sequence only where its reader reads them as tags: <think> first, the close of that thought, call markers in the answer where calls are read; elsewhere they're text; on every sampling path, speculative or not", async () => {
+test("the XML format's tag tokens are cut by a stop sequence only where its reader reads them as tags: <think> first, the close of that thought, a thought's tag in the answer (left out of it), call markers in the answer where calls are read; elsewhere they're text; on every sampling path, speculative or not", async () => {
   for (const c of [
-    // A </think> or <think> token in the answer is text.
-    { reply: [id("Hello"), THINK_END], stop: "ink", tools: false, posted: "Hello</th" },
-    { reply: [id("Hello"), THINK], stop: "ink", tools: false, posted: "Hello<th" },
+    // A </think> or <think> token in the answer is a tag the reader leaves out of it: no stop leaves a piece of it.
+    { reply: [id("Hello"), THINK_END], stop: "ink", tools: false, posted: "Hello" },
+    { reply: [id("Hello"), THINK], stop: "ink", tools: false, posted: "Hello" },
     // The thought's own tags are tags.
     { reply: [THINK, id("a"), THINK_END, id("Hello")], stop: "ink>H", tools: false, posted: "<think>a" },
     { reply: [THINK, id("a"), THINK_END, id("Hello")], stop: "hin", tools: false, posted: "" },
