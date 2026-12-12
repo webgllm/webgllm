@@ -501,7 +501,7 @@ test("a thought's tag token is left out of the shown text alone: never out of a 
   assert.equal(plain.outside(2 + 4), 2)
 })
 
-test("markup no call parses from is shown without a thought's tag tokens, kept as written for repair; a stop in markup cuts where llama.cpp's would, and what it leaves of a tag isn't shown", () => {
+test("markup no call parses from is shown without a thought's tag tokens, kept as written for repair; a stop in markup cuts where llama.cpp's would, and what it leaves of a tag is text, as on main", () => {
   const pieces = ["Hello<|tool_call_start|>oops", "</think>", "Done"]
   const reader = createReplyReader({ newId: ids(), format: "lfm3", parseTools: true, tools: [weather] })
   for (const [p, tags] of withTags(pieces)) reader.push(p, tags)
@@ -520,13 +520,16 @@ test("a stop inside a call's argument cuts it where llama.cpp's would: a thought
   for (const [p, tags] of withTags(pieces)) reader.push(p, tags)
   const at = pieces[0]!.length + pieces[1]!.length
   assert.equal(reader.outside(at + 5), at + 5)
-  // What a stop leaves of a tag at the end of markup shown as content isn't shown; the markup keeps it.
-  const cut = createReplyReader({ newId: ids(), format: "lfm3", parseTools: true, tools: [weather] })
-  cut.push("Hello<|tool_call_start|>oops", [])
-  cut.push("</th", [0])
-  const done = cut.finish(end)
-  assert.equal(done.malformed, "<|tool_call_start|>oops</th")
-  assert.equal(done.malformedText, "<|tool_call_start|>oops")
+  // What a stop leaves of a special token at the end of markup shown as content is text, as on main, whichever
+  // token it was (a reader can't tell `</t` of `</think>` from `</t` of `</tool_call>`).
+  for (const piece of ["</th", "</t"]) {
+    const cut = createReplyReader({ newId: ids(), format: "lfm3", parseTools: true, tools: [weather] })
+    cut.push("Hello<|tool_call_start|>oops", [])
+    cut.push(piece, [0])
+    const done = cut.finish(end)
+    assert.equal(done.malformed, "<|tool_call_start|>oops" + piece)
+    assert.equal(done.malformedText, "<|tool_call_start|>oops" + piece)
+  }
 })
 
 test("the reader parses LFM3/Qwen XML tool calls and streams the text before them", () => {
