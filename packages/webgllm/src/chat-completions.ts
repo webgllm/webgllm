@@ -654,7 +654,7 @@ export function createReplyReader(options: {
         if (markup && ((calls.length === 0 && !cut) || parsed?.rejected)) {
           malformed = markup
           // Shown as content if no repair replaces it: without a thought's tag tokens, as any shown text.
-          malformedText = withoutThoughtTags(markup, markupTags)
+          malformedText = withoutThoughtTags(markup, markupTags, undefined, { ended: true })
         }
       }
       return { deltas, calls, ...(malformed !== undefined && { malformed, malformedText: malformedText ?? malformed }), finishReason: end.finishReason }

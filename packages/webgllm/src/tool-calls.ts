@@ -1,4 +1,4 @@
-import { THINK_CLOSE, THINK_OPEN, withoutThoughtTags } from "./reply.js"
+import { withoutThoughtTags } from "./reply.js"
 /**
  * Reading and writing tool calls in Liquid AI's formats (and Qwen3.5's):
  *
@@ -1141,13 +1141,6 @@ export function createToolCallSplitter(o: {
   let seen = 0
   let pending = -1
   const isTag = (at: number) => !xml || tags.includes(at)
-  /**
-   * A thought's tag tokens in markup (`from`: where `text` starts in the answer) are tags too, where a stop can't
-   * cut: the markup is read as written, but shown as content if no call parses from it (see withoutThoughtTags).
-   */
-  const thoughtTags = (text: string, at: ReadonlyArray<number>, from: number) => {
-    if (xml) for (const t of at) if (text.startsWith(THINK_CLOSE, t) || text.startsWith(THINK_OPEN, t)) o.onTag?.(from + t, from + t + (text.startsWith(THINK_CLOSE, t) ? THINK_CLOSE : THINK_OPEN).length)
-  }
   /** Text to show from `held`'s start (`from`: where `held` starts in the answer), without a thought's tag tokens. */
   const shown = (text: string, from: number) =>
     xml ? withoutThoughtTags(text, tags.filter((t) => t < text.length), (a, b) => o.onTag?.(from + a, from + b)) : text
@@ -1156,7 +1149,6 @@ export function createToolCallSplitter(o: {
       seen += text.length
       pending = -1
       if (markup !== null) {
-        thoughtTags(text, at, seen - text.length)
         tags.push(...at.map((t) => t + (markup as string).length))
         markup += text
         added = text
@@ -1174,7 +1166,6 @@ export function createToolCallSplitter(o: {
         o.onTag?.(heldFrom + start.at, heldFrom + start.at + start.needle.length)
         markup = added = held.slice(start.at)
         tags = tags.filter((t) => t >= start.at).map((t) => t - start.at)
-        thoughtTags(markup, tags, heldFrom + start.at)
         addedTags = [...tags]
         held = ""
         return before

@@ -578,14 +578,19 @@ export function thoughtTokens(
  * Answer text to show, without the thought's tag tokens in it (`tags`: where special tokens' text starts in
  * `text`): a `</think>` there closes no thought and a `<think>` opens none. A deliberate deviation from llama.cpp
  * master, whose parser keeps them in the content. Only text shown as content: a tool call's markup and arguments
- * are read as written. `onTag` gets each one left out, where it starts and ends in `text`.
+ * are read as written. `onTag` gets each one left out, where it starts and ends in `text`. `ended`: `text` ends the
+ * reply, and the start of a tag token a stop cut off at its end is left out too.
  */
-export function withoutThoughtTags(text: string, tags: ReadonlyArray<number>, onTag?: (from: number, to: number) => void): string {
+export function withoutThoughtTags(text: string, tags: ReadonlyArray<number>, onTag?: (from: number, to: number) => void, o: { ended?: boolean } = {}): string {
   let shown = ""
   let last = 0
   for (const t of tags) {
     if (t < last) continue
-    const tag = text.startsWith(THINK_CLOSE, t) ? THINK_CLOSE : text.startsWith(THINK_OPEN, t) ? THINK_OPEN : null
+    const rest = text.slice(t, t + THINK_CLOSE.length)
+    const tag = text.startsWith(THINK_CLOSE, t) ? THINK_CLOSE : text.startsWith(THINK_OPEN, t) ? THINK_OPEN
+      // (At the end of a reply that ended, the start of one a stop cut off.)
+      : o.ended && t + rest.length === text.length && rest && (THINK_CLOSE.startsWith(rest) || THINK_OPEN.startsWith(rest)) ? rest
+      : null
     if (!tag) continue
     onTag?.(t, t + tag.length)
     shown += text.slice(last, t)
