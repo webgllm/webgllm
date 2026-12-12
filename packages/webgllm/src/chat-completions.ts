@@ -572,10 +572,18 @@ export function createReplyReader(options: {
       if (last && last[1] === from) last[1] = to
       else thought.push([from, to])
     },
-    onAnswer: (from) => { answerFrom = from }
+    onAnswer: (from) => { answerFrom = from },
+    onDropped: (at, length) => { dropped.push([at, length]) }
   })
+  // What the splitter left out of the answer it shows (where, how long): the answer's places after it are further on.
+  const dropped: Array<[number, number]> = []
+  const inReply = (at: number) => {
+    let to = answerFrom + at
+    for (const [d, length] of dropped) if (d <= at) to += length
+    return to
+  }
   const tools = options.parseTools
-    ? createToolCallSplitter({ ...(options.format && { format: options.format }), onTag: (from, to) => { syntax.push([answerFrom + from, answerFrom + to]) } })
+    ? createToolCallSplitter({ ...(options.format && { format: options.format }), onTag: (from, to) => { syntax.push([inReply(from), inReply(from) + (to - from)]) } })
     : null
   const newId = options.newId ?? (() => randomId("call_"))
   const streamer = tools && options.streamToolCalls
@@ -601,7 +609,7 @@ export function createReplyReader(options: {
      */
     outside(end: number): number {
       let at = end
-      const waiting = [thinking.pending, tools && tools.pending >= 0 ? answerFrom + tools.pending : -1].filter((p) => p >= 0)
+      const waiting = [thinking.pending, tools && tools.pending >= 0 ? inReply(tools.pending) : -1].filter((p) => p >= 0)
       for (const p of waiting) if (at > p) at = p
       for (let k = syntax.length - 1; k >= 0; k--) {
         const [from, to] = syntax[k]!

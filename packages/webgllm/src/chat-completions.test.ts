@@ -462,6 +462,21 @@ test("the reader splits thinking from the answer, tags split across pieces", () 
   assert.ok(r.streamed.some((d) => "content" in d && d.content === "Hello"))
 })
 
+test("a thought's tag token in the answer isn't shown (llama.cpp master shows it): thinking off, a stray </think>, then a call; the reader's places after it are where they are in the reply", () => {
+  const call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"
+  const pieces = ["Done. Wait, that's the same text.", "</think>", call]
+  const r = readAll(pieces, { format: "lfm3", parseTools: true, tools: [weather] })
+  assert.equal(r.content, "Done. Wait, that's the same text.")
+  assert.equal(r.reasoning, "")
+  assert.deepEqual(r.toolCalls.map((c) => [c.function.name, JSON.parse(c.function.arguments)]), [["get_weather", { city: "Paris" }]])
+  // No stop leaves a piece of the left-out tag, nor of the call's marker after it.
+  const reader = createReplyReader({ newId: ids(), format: "lfm3", parseTools: true, tools: [weather] })
+  for (const [p, tags] of withTags(pieces)) reader.push(p, tags)
+  const at = pieces[0]!.length
+  assert.equal(reader.outside(at + 3), at)
+  assert.equal(reader.outside(at + 8 + 3), at + 8)
+})
+
 test("the reader parses LFM3/Qwen XML tool calls and streams the text before them", () => {
   const raw = "Checking.<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"
   const r = readAll([...raw], { parseTools: true })

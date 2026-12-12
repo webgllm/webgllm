@@ -11,7 +11,7 @@ import { createRequire } from "node:module"
 import type { WorkerRequest, WorkerResponse } from "./protocol.js"
 import type { Constraint } from "./constraint/index.js"
 import { PrefixStore } from "./prefix-store.js"
-import { createThinkingSplitter, createThinkingTracker, splitThinking } from "./reply.js"
+import { createThinkingSplitter, createThinkingTracker, splitThinking, tagsIn } from "./reply.js"
 import { loadTokenizer } from "./tokenizer.js"
 import { createReplyReader, planCompletion } from "./chat-completions.js"
 import { LFM3_BUDGET_MESSAGE } from "./model-meta.js"
@@ -627,7 +627,8 @@ test("a zero budget near the end of the context still answers", async () => {
 test("a zero budget's reply that spells <think> in ordinary tokens is answer text, not a thought", async () => {
   const s = scripted([id("<thi"), id("nk>"), id(" hm")], { prompt: [2, 20, THINK] })
   await s.generate(request({ thinking: true, thinkingBudgetTokens: 0 }))
-  const reply = splitThinking(text(s.messages))
+  // (The prompt's <think> and the forced </think> are tag tokens; the reply's <think> is ordinary tokens.)
+  const reply = splitThinking(text(s.messages), { tags: tagsIn(text(s.messages)).slice(0, 2) })
   assert.equal(reply.thinking, "")
   assert.equal(reply.answer, "<think> hm")
   assert.equal(done(s.messages).stats.thinkingTokens, 0)
@@ -1640,11 +1641,11 @@ test("LFM2's call markers are cut by a stop sequence only where its reader reads
   }
 })
 
-test("the XML format's tag tokens are cut by a stop sequence only where its reader reads them as tags: <think> first, the close of that thought, call markers in the answer where calls are read; elsewhere they're text; on every sampling path, speculative or not", async () => {
+test("the XML format's tag tokens are cut by a stop sequence only where its reader reads them as tags: <think> first, the close of that thought, a thought's tag in the answer (left out of it), call markers in the answer where calls are read; elsewhere they're text; on every sampling path, speculative or not", async () => {
   for (const c of [
-    // A </think> or <think> token in the answer is text.
-    { reply: [id("Hello"), THINK_END], stop: "ink", tools: false, posted: "Hello</th" },
-    { reply: [id("Hello"), THINK], stop: "ink", tools: false, posted: "Hello<th" },
+    // A </think> or <think> token in the answer is a tag the reader leaves out of it: no stop leaves a piece of it.
+    { reply: [id("Hello"), THINK_END], stop: "ink", tools: false, posted: "Hello" },
+    { reply: [id("Hello"), THINK], stop: "ink", tools: false, posted: "Hello" },
     // The thought's own tags are tags.
     { reply: [THINK, id("a"), THINK_END, id("Hello")], stop: "ink>H", tools: false, posted: "<think>a" },
     { reply: [THINK, id("a"), THINK_END, id("Hello")], stop: "hin", tools: false, posted: "" },
