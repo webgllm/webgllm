@@ -141,7 +141,7 @@ export type WebGlModelMeta = {
   /**
    * Whether the model's own `budgetMessage` comes after closing the code
    * the cut thought's text left open (webgllm's; llama.cpp has nothing like
-   * it): an open inline code span, an open code fence, innermost first.
+   * it): an open code fence, or else an open inline code span.
    * Only with the model's own message: a request's message is written as
    * it is.
    */

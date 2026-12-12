@@ -180,6 +180,7 @@ export class ThinkingBudget {
   }
 
   private startCounting() {
+    this.text = ""
     this.state = "counting"
     this.remaining = this.limit
     if (this.remaining <= 0) this.force()
@@ -208,6 +209,8 @@ export class ThinkingBudget {
           this.state = "done"
           return
         }
+        // (A continued message's thought is the thought too: code it opened is closed at the cut as well.)
+        if (this.closersOf) this.text += this.decoder.decode(this.bytesOf(token), { stream: true })
         const complete = utf8Complete(this.bytesOf(token))
         if (this.state === "waiting") {
           if (complete) this.force()
@@ -313,17 +316,35 @@ export function generationPromptTokens<Message, Options extends { addGenerationP
 }
 
 /**
- * What a cut thought's text left open as code, closed innermost first: an
- * inline code span open on its last line (an odd number of single
- * backticks), then a code fence open in the thought (an odd number of
- * "```"). Cut inside open code, LFM3 picks it back up in its answer.
+ * What a cut thought's text left open as code: a code fence open in the
+ * thought (inside it backticks are code, so only the fence is closed), or
+ * else an inline code span open on its last line, closed by a run of
+ * backticks as long as the one that opened it. Fences are read
+ * as CommonMark reads them: a line opening with three or more backticks
+ * (up to three spaces in) opens one, and only a line of at least as many
+ * backticks and nothing else closes it, so backticks inside the code are
+ * code. Cut inside open code, LFM3 picks it back up in its answer.
  */
 export function openClosers(text: string): string {
-  const fences = text.split("```").length - 1
-  const line = text.slice(text.lastIndexOf("\n") + 1)
-  const ticks = line.replaceAll("```", "").split("`").length - 1
-  let closers = ""
-  if (ticks % 2 === 1) closers += "`"
-  if (fences % 2 === 1) closers += "\n```"
-  return closers
+  let fence = 0
+  const lines = text.split("\n")
+  for (const line of lines.slice(0, -1)) fence = fenceAfter(line, fence)
+  const last = lines[lines.length - 1]!
+  // (A last line that opens a fence, "```js", is in it; one that closes it is out of it.)
+  const open = fenceAfter(last, fence)
+  // Inside a fence backticks are code: only the fence is closed.
+  if (open > 0) return "\n" + "`".repeat(open)
+  // (A last line that closed the fence is its closing line: no span.)
+  if (fence > 0) return ""
+  // A code span opens with a run of backticks and closes with a run as long (CommonMark).
+  let span = 0
+  for (const [run] of last.matchAll(/`+/g)) span = span === 0 ? run.length : span === run.length ? 0 : span
+  return "`".repeat(span)
+}
+
+/** The fence open after a line (its backtick count, 0 for none), given the one open before it. */
+function fenceAfter(line: string, open: number): number {
+  const run = /^ {0,3}(`{3,})(.*)$/.exec(line)
+  if (open > 0) return run && run[1]!.length >= open && run[2]!.trim() === "" ? 0 : open
+  return run && !run[2]!.includes("`") ? run[1]!.length : 0
 }

@@ -184,9 +184,10 @@ describe("thinking budget, as llama.cpp's reasoning-budget sampler", () => {
       for (const t of ascii(thought)) b.observe(t)
       return String.fromCharCode(...drain(b).filter((t) => t !== THINK_END))
     }
-    assert.equal(cut("We call ```\nmove({ cards: "), "\n```M")
+    assert.equal(cut("We call\n```\nmove({ cards: "), "\n```M")
     assert.equal(cut("call `addCardsByName({ cards: "), "`M")
-    assert.equal(cut("in ```\nf(`a"), "`\n```M")
+    // Inside a fence backticks are code: only the fence is closed.
+    assert.equal(cut("in\n```\nf(`a"), "\n```M")
     assert.equal(cut('the player said "add some'), "M")
     assert.equal(cut("plain thought"), "M")
     // Without closersOf the message and the close alone.
@@ -195,12 +196,33 @@ describe("thinking budget, as llama.cpp's reasoning-budget sampler", () => {
     assert.deepEqual(drain(plain), [...ascii("M"), THINK_END])
   })
 
-  test("openClosers: code only, innermost first; a closed fence or span leaves nothing; quotes aren't closed", () => {
-    assert.equal(openClosers("We need ```\nmoveCardsToBoard = (_: {\n // cards: "), "\n```")
-    assert.equal(openClosers("x ```js\na `b"), "`\n```")
-    assert.equal(openClosers("done ```a``` and `b` ok"), "")
+  test("openClosers: fences as CommonMark reads them, else an inline span; a closed fence or span leaves nothing; quotes aren't closed", () => {
+    assert.equal(openClosers("We need\n```\nmoveCardsToBoard = (_: {\n // cards: "), "\n```")
+    assert.equal(openClosers("x\n```js\na `b"), "\n```")
+    assert.equal(openClosers("done `b` ok"), "")
     assert.equal(openClosers("first line `open\nsecond line"), "")
     assert.equal(openClosers('she said "hello'), "")
+    // Backticks inside the code are code, and only a line of at least as many backticks closes the fence.
+    assert.equal(openClosers('```python\nprint("```")\n```\nThen we'), "")
+    assert.equal(openClosers('```python\nprint("```")\nx = 1'), "\n```")
+    assert.equal(openClosers("````md\n```\ninner"), "\n````")
+    assert.equal(openClosers("```js\nfoo\n```  "), "")
+    // Backticks in the middle of a line open no fence: a code span, closed by a run as long.
+    assert.equal(openClosers("Use ``` here inline"), "```")
+    assert.equal(openClosers("a ``x ` y"), "``")
+    assert.equal(openClosers("a ``x`` and `y"), "`")
+  })
+
+  test("a continued message's thought counts for the closers: a fence it opened is closed, one it closed isn't reopened", () => {
+    const ascii = (text: string) => [...text].map((c) => c.charCodeAt(0))
+    const closers = (text: string) => ascii(openClosers(text))
+    const cut = (prompt: string, reply: string) => {
+      const b = reading(prompt.length + reply.length, [THINK, ...ascii(prompt)], ascii("M"), closers)
+      for (const t of ascii(reply)) b.observe(t)
+      return String.fromCharCode(...drain(b).filter((t) => t !== THINK_END))
+    }
+    assert.equal(cut("```js\n", "foo"), "\n```M")
+    assert.equal(cut("```js\nfoo\n", "```\nok"), "M")
   })
 
   test("a speculative batch stops acceptance immediately at the cap", () => {
