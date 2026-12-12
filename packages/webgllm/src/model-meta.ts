@@ -135,11 +135,16 @@ export type WebGlModelMeta = {
    * per-model default): written before the forced `</think>` when a
    * request's budget above 0 cuts a thought the model was writing. Not at a
    * budget of 0, nor with thinking off. The request's own message wins, and
-   * `""` there turns it off. A pair is one message for a request that can
-   * call tools (tools given, `tool_choice` not `"none"`, no JSON answer) and
-   * one for a request that can only reply.
+   * `""` there turns it off. Where the model has a `budgetToolMessage`,
+   * this is the one for a request that can only reply.
    */
-  budgetMessage?: string | { readonly calls: string; readonly reply: string }
+  budgetMessage?: string
+  /**
+   * The model's own message in place of `budgetMessage` for a request that
+   * can call a tool (tools given, `tool_choice` not `"none"`, no JSON
+   * answer). webgllm's, as `budgetMessage` is.
+   */
+  budgetToolMessage?: string
   /**
    * Whether the model's own `budgetMessage` comes after closing the code
    * the cut thought's text left open (webgllm's; llama.cpp has nothing like
@@ -215,21 +220,19 @@ const LFM3_SAMPLING = {
 } as const satisfies SamplingSettings
 
 /**
- * LFM3's budget message (see `budgetMessage` and `budgetCloses`), written
- * after the code the cut thought left open is closed. Cut off with nothing
- * written, LFM3 often went on reasoning in its answer, most of all when the
- * cut landed inside an open code fence (DeckGen's Gen Pro threads at a
- * budget of 128: 6 of 11 such cuts leaked). A message that only says to
- * answer had it reply in text where it still needed a tool call ("Time to
- * answer now.": 0 of 40 card-draw calls); `calls` leaves room for either
- * (40 of 40, no leaks in 110 runs). With no tool to call, `reply`. Punctuation alone (".", ";", "...")
- * lost 4 to 10 of the 40 calls.
+ * LFM3's budget message for a request that can call a tool (see
+ * `budgetToolMessage` and `budgetCloses`), written after the code the cut
+ * thought left open is closed. Cut off with nothing written, LFM3 often went
+ * on reasoning in its answer, most of all when the cut landed inside an
+ * open code fence (DeckGen's Gen Pro threads at a budget of 128: 6 of 11
+ * such cuts leaked). A message that only says to answer had it reply in
+ * text where it still needed a tool call ("Time to answer now.": 0 of 40
+ * card-draw calls); this one leaves room for either (40 of 40, no leaks in
+ * 110 runs). Punctuation alone (".", ";", "...") lost 4 to 10 of the 40.
  */
-export const LFM3_BUDGET_MESSAGE = {
-  calls: "\n\nI'll act now: a tool call if one is needed, otherwise a reply.\n",
-  // With no tool to call, a message that only says to answer: no tool call to stop, and no leaks in 110 runs.
-  reply: "\n\nTime to answer now.\n"
-} as const
+export const LFM3_BUDGET_TOOL_MESSAGE = "\n\nI'll act now: a tool call if one is needed, otherwise a reply.\n"
+/** LFM3's budget message for a request that can only reply: no tool call to stop, and no leaks in 110 runs. */
+export const LFM3_BUDGET_MESSAGE = "\n\nTime to answer now.\n"
 
 const LFM3_REPO = {
   repo: "LiquidAI/LFM3-1.7B"
@@ -261,6 +264,7 @@ const LFM3_1_7B_GGUF = {
   reasoning: THINKING_SWITCH,
   toolFormat: "lfm3",
   budgetMessage: LFM3_BUDGET_MESSAGE,
+  budgetToolMessage: LFM3_BUDGET_TOOL_MESSAGE,
   budgetCloses: true
 } as const satisfies WebGlModelMeta
 
@@ -297,6 +301,7 @@ const LFM3_1_7B_ONNX = {
   sampling: LFM3_SAMPLING,
   toolFormat: "lfm3",
   budgetMessage: LFM3_BUDGET_MESSAGE,
+  budgetToolMessage: LFM3_BUDGET_TOOL_MESSAGE,
   budgetCloses: true
 } as const satisfies WebGlModelMeta
 

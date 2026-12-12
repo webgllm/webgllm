@@ -289,8 +289,8 @@ function budgetOf(body: Record<string, unknown>): number | undefined {
 function budgetMessageOf(body: Record<string, unknown>, meta: WebGlModelMeta, budget: number | undefined, calls: boolean): string | undefined {
   const message = body.reasoning_budget_message
   if (message === undefined || message === null) {
-    const own = budget ? meta.budgetMessage : undefined
-    return typeof own === "object" ? (calls ? own.calls : own.reply) : own
+    if (!budget) return undefined
+    return calls ? meta.budgetToolMessage ?? meta.budgetMessage : meta.budgetMessage
   }
   if (typeof message !== "string") throw new TypeError("reasoning_budget_message must be a string.")
   return message || undefined
