@@ -95,15 +95,15 @@ export class ThinkingBudget {
    */
   prefill(tokens: Iterable<number>) {
     for (const token of tokens) {
-      if (this.state === "forcing" && !this.ends(token) && token !== this.forcing[this.at]) {
-        // (Still the thought's text past the budget: the closers read all of it.)
+      // With closers the forced tokens follow from the whole thought, so the prompt's never take their places:
+      // past the budget they're the thought's text, and what closes all of it is forced after the prompt.
+      if (this.state === "forcing" && !this.ends(token) && (this.closersOf || token !== this.forcing[this.at])) {
         if (this.closersOf) this.text += this.decoder.decode(this.bytesOf(token), { stream: true })
         continue
       }
       this.accept(token)
     }
-    // A budget the prompt spent forces what closes the whole thought it holds, not its text up to the budget.
-    if (this.closersOf && this.state === "forcing" && this.at === 0) this.forcing = [...this.closersOf(this.text), ...this.forced]
+    if (this.closersOf && this.state === "forcing") this.forcing = [...this.closersOf(this.text), ...this.forced]
     // (As llama.cpp's prefill spends it: the reply's thought has what's left, whichever way its tokens are counted.)
     if (this.state === "counting" || this.state === "waiting") this.prefilled = this.limit - this.remaining
   }

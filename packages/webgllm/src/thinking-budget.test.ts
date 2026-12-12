@@ -232,6 +232,12 @@ describe("thinking budget, as llama.cpp's reasoning-budget sampler", () => {
     // A budget the prompt's thought already spent: what closes all of it, not its text up to the budget.
     const spent = reading(1, [THINK, ...ascii("Test\n```js\nfoo")], ascii("M"), closers)
     assert.equal(String.fromCharCode(...drain(spent).filter((t) => t !== THINK_END)), "\n```M")
+    // Even where a token of the prompt's thought is the message's first: the closers come first all the same.
+    const nl = ascii("\n\nM")
+    for (const [thought, closer] of [["Test\n\n```js\nfoo", "\n```"], ["Test\n\ncall `f(", "`"]] as const) {
+      const matched = reading(1, [THINK, ...ascii(thought)], nl, closers)
+      assert.equal(String.fromCharCode(...drain(matched).filter((t) => t !== THINK_END)), closer + "\n\nM", thought)
+    }
   })
 
   test("a speculative batch stops acceptance immediately at the cap", () => {
