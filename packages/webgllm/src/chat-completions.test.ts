@@ -442,7 +442,7 @@ function readAll(pieces: Array<string>, options: Parameters<typeof createReplyRe
   const deltas: Array<StreamDelta> = withTags(pieces).flatMap(([p, tags]) => reader.push(p, tags))
   const done = reader.finish(last)
   // Unrepaired markup shows as text (repair is tested apart: planRepairs).
-  const all: Array<StreamDelta> = [...deltas, ...done.deltas, ...(done.malformed !== undefined ? [{ content: done.malformed }] : [])]
+  const all: Array<StreamDelta> = [...deltas, ...done.deltas, ...(done.malformed !== undefined ? [{ content: done.malformedText ?? done.malformed }] : [])]
   const toolCalls = reader.toolCalls(done.calls)
   return {
     streamed: deltas,
@@ -499,6 +499,18 @@ test("a thought's tag token is left out of the shown text alone: never out of a 
   const out = withTags(["Hi", "</think>", " there"]).flatMap(([p, tags]) => plain.push(p, tags))
   assert.equal(out.map((d) => ("content" in d ? d.content : "")).join(""), "Hi there")
   assert.equal(plain.outside(2 + 4), 2)
+})
+
+test("markup no call parses from is shown without a thought's tag tokens, kept as written for repair; a stop never cuts one in it", () => {
+  const pieces = ["Hello<|tool_call_start|>oops", "</think>", "Done"]
+  const reader = createReplyReader({ newId: ids(), format: "lfm3", parseTools: true, tools: [weather] })
+  for (const [p, tags] of withTags(pieces)) reader.push(p, tags)
+  const at = pieces[0]!.length
+  assert.equal(reader.outside(at + 5), at)
+  const done = reader.finish(end)
+  assert.equal(done.malformed, "<|tool_call_start|>oops</think>Done")
+  assert.equal(done.malformedText, "<|tool_call_start|>oopsDone")
+  assert.equal(readAll(pieces, { format: "lfm3", parseTools: true, tools: [weather] }).content, "Hello<|tool_call_start|>oopsDone")
 })
 
 test("the reader parses LFM3/Qwen XML tool calls and streams the text before them", () => {

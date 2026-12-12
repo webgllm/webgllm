@@ -482,7 +482,7 @@ class Completions {
    */
   private async settleToolCalls(
     plan: CompletionPlan,
-    last: { calls: Array<ParsedToolCall>; malformed?: string; finishReason: FinishReason },
+    last: { calls: Array<ParsedToolCall>; malformed?: string; malformedText?: string; finishReason: FinishReason },
     signal: AbortSignal | undefined
   ): Promise<{ calls: Array<ParsedToolCall>; deltas: Array<ReplyDelta>; repairs: Array<RunTimings>; finishReason: FinishReason }> {
     let calls = [...last.calls]
@@ -531,7 +531,8 @@ class Completions {
       const callable = callableTools(plan.generate.tools, plan.generate.toolChoice)
       calls = calls.filter((c) => callable.some((t) => t.function.name === c.name))
     }
-    return { calls, deltas: malformed !== undefined ? [{ content: malformed }] : [], repairs, finishReason }
+    // (Unrepaired, it's shown as content without a thought's tag tokens, as any shown text.)
+    return { calls, deltas: malformed !== undefined ? [{ content: last.malformedText ?? malformed }] : [], repairs, finishReason }
   }
 
   /**

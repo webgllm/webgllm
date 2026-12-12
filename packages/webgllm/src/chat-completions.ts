@@ -633,24 +633,31 @@ export function createReplyReader(options: {
       deltas: Array<ReplyDelta>
       calls: Array<ParsedToolCall>
       malformed?: string
+      /** `malformed` as it's shown as content, without a thought's tag tokens (see withoutThoughtTags). */
+      malformedText?: string
       finishReason: WorkerFinishReason
     } {
       // The end streams no call pieces: what's left of the calls goes out with them (see unsent).
       const deltas = read(thinking.flush(), []).filter((d): d is ReplyDelta => !("tool_call" in d))
       let calls: Array<ParsedToolCall> = []
       let malformed: string | undefined
+      let malformedText: string | undefined
       // Out of tokens: a call it cut off is sent as written, as llama.cpp sends it (see
       // finishReasonOf), and nothing in the reply is repaired (see planRepairs).
       const cut = end.finishReason === "length"
       if (tools) {
-        const { text, markup, isTag } = tools.flush()
+        const { text, markup, isTag, tags: markupTags } = tools.flush()
         if (text) deltas.push({ content: text })
         const parsed = markup ? parseToolCalls(markup, cut, options.tools, isTag, options.parallelToolCalls !== false) : null
         calls = parsed?.calls ?? []
         // Markup no call parsed from, or that llama.cpp master's parser rejects (cut off or not): its text.
-        if (markup && ((calls.length === 0 && !cut) || parsed?.rejected)) malformed = markup
+        if (markup && ((calls.length === 0 && !cut) || parsed?.rejected)) {
+          malformed = markup
+          // Shown as content if no repair replaces it: without a thought's tag tokens, as any shown text.
+          malformedText = withoutThoughtTags(markup, markupTags)
+        }
       }
-      return { deltas, calls, ...(malformed !== undefined && { malformed }), finishReason: end.finishReason }
+      return { deltas, calls, ...(malformed !== undefined && { malformed, malformedText: malformedText ?? malformed }), finishReason: end.finishReason }
     },
     /**
      * Checked calls as OpenAI's tool calls (one only when parallel calls are
