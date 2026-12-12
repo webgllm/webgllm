@@ -35,6 +35,9 @@ export class ThinkingBudget {
   /** The thought's tokens the generation prompt holds (a continued message's reasoning), which spend the budget too. */
   private prefilled = 0
   private exhausted = false
+  /** The thought's text the reply has written, for `closersOf` (kept only with it). */
+  private text = ""
+  private readonly decoder = new TextDecoder()
 
   constructor(
     readonly limit: number,
@@ -48,7 +51,12 @@ export class ThinkingBudget {
      * Other tokens that end the thought, never forced: the chat format's other end tags, as llama.cpp's
      * server passes them (reasoning_budget_end_tags; the XML format's `<tool_call>`, common/parsers/qwen3-coder.cpp).
      */
-    private readonly otherEnds: readonly number[] = []
+    private readonly otherEnds: readonly number[] = [],
+    /**
+     * The tokens that close the code the thought's text left open (`openClosers`), forced before the message
+     * and the end tag: a model's `budgetCloses`, webgllm's own. Unset, the message and the end tag alone.
+     */
+    private readonly closersOf?: (text: string) => readonly number[]
   ) {
     this.remaining = limit
     this.forced = [...message, thinkEnd]
@@ -87,9 +95,15 @@ export class ThinkingBudget {
    */
   prefill(tokens: Iterable<number>) {
     for (const token of tokens) {
-      if (this.state === "forcing" && !this.ends(token) && token !== this.forcing[this.at]) continue
+      // With closers the forced tokens follow from the whole thought, so the prompt's never take their places:
+      // past the budget they're the thought's text, and what closes all of it is forced after the prompt.
+      if (this.state === "forcing" && !this.ends(token) && (this.closersOf || token !== this.forcing[this.at])) {
+        if (this.closersOf) this.text += this.decoder.decode(this.bytesOf(token), { stream: true })
+        continue
+      }
       this.accept(token)
     }
+    if (this.closersOf && this.state === "forcing") this.forcing = [...this.closersOf(this.text), ...this.forced]
     // (As llama.cpp's prefill spends it: the reply's thought has what's left, whichever way its tokens are counted.)
     if (this.state === "counting" || this.state === "waiting") this.prefilled = this.limit - this.remaining
   }
@@ -153,6 +167,7 @@ export class ThinkingBudget {
   /** The thought's tokens so far, as the reader counts them: at the budget, after a whole UTF-8 character, the forcing. */
   private count(token: number, thought: { tokens: number; held: number; closing: number }, completeClose: (held: number) => readonly number[]) {
     // (Its tokens the reader knows are the thought's: not those held as the start of a close.)
+    if (this.closersOf) this.text += this.decoder.decode(this.bytesOf(token), { stream: true })
     this.tokens = thought.tokens - thought.held
     this.remaining = this.limit - this.prefilled - this.tokens
     if (thought.closing > 0) {
@@ -171,6 +186,7 @@ export class ThinkingBudget {
   }
 
   private startCounting() {
+    this.text = ""
     this.state = "counting"
     this.remaining = this.limit
     if (this.remaining <= 0) this.force()
@@ -178,7 +194,8 @@ export class ThinkingBudget {
 
   private force() {
     this.state = "forcing"
-    this.forcing = this.forced
+    // (The closers first, then the message: the code ends, then the message is written outside it.)
+    this.forcing = this.closersOf ? [...this.closersOf(this.text), ...this.forced] : this.forced
     this.at = 0
   }
 
@@ -198,6 +215,8 @@ export class ThinkingBudget {
           this.state = "done"
           return
         }
+        // (A continued message's thought is the thought too: code it opened is closed at the cut as well.)
+        if (this.closersOf) this.text += this.decoder.decode(this.bytesOf(token), { stream: true })
         const complete = utf8Complete(this.bytesOf(token))
         if (this.state === "waiting") {
           if (complete) this.force()
@@ -249,7 +268,9 @@ export function createThinkingBudget(
   /** Forced before the end tag at the budget (llama.cpp's reasoning_budget_message, tokenized). */
   message: readonly number[] = [],
   /** Other tokens that end the thought (llama.cpp's other reasoning_budget_end_tags), never forced. */
-  otherEnds: readonly number[] = []
+  otherEnds: readonly number[] = [],
+  /** The tokens closing the code the thought's text left open, forced before the message (a model's `budgetCloses`). */
+  closersOf?: (text: string) => readonly number[]
 ): ThinkingBudget | null {
   if (limit === undefined) return null
   if (!Number.isSafeInteger(limit) || limit < 0) {
@@ -263,7 +284,7 @@ export function createThinkingBudget(
   ) {
     throw new Error("A thinking budget requires distinct single-token <think> and </think> markers.")
   }
-  const budget = new ThinkingBudget(limit, think, thinkEnd, bytesOf, message, otherEnds)
+  const budget = new ThinkingBudget(limit, think, thinkEnd, bytesOf, message, otherEnds, closersOf)
   budget.prefill(prefill())
   return budget
 }
@@ -298,4 +319,40 @@ export function generationPromptTokens<Message, Options extends { addGenerationP
   const ids = tokenizer.encode(text, { addSpecialTokens: false })
   if (ids.length && /^\s/.test(tokenizer.decode([ids[0]!])) && !/^\s/.test(text)) ids.shift()
   return ids
+}
+
+/**
+ * What a cut thought's text left open as code: a code fence open in the
+ * thought (inside it backticks are code, so only the fence is closed), or
+ * else an inline code span open on its last line, closed by a run of
+ * backticks as long as the one that opened it. Fences are read
+ * as CommonMark reads them: a line opening with three or more backticks
+ * (up to three spaces in) opens one, and only a line of at least as many
+ * backticks and nothing else closes it, so backticks inside the code are
+ * code. Cut inside open code, LFM3 picks it back up in its answer.
+ */
+export function openClosers(text: string): string {
+  let fence = 0
+  // (Windows' and old Macs' line ends are line ends too.)
+  const lines = text.replace(/\r\n?/g, "\n").split("\n")
+  for (const line of lines.slice(0, -1)) fence = fenceAfter(line, fence)
+  const last = lines[lines.length - 1]!
+  // (A last line that opens a fence, "```js", is in it; one that closes it is out of it.)
+  const open = fenceAfter(last, fence)
+  // Inside a fence backticks are code: only the fence is closed.
+  if (open > 0) return "\n" + "`".repeat(open)
+  // (A last line that closed the fence is its closing line: no span.)
+  if (fence > 0) return ""
+  // A code span opens with a run of backticks and closes with a run as long (CommonMark).
+  let span = 0
+  for (const [run] of last.matchAll(/`+/g)) span = span === 0 ? run.length : span === run.length ? 0 : span
+  // (Apart from a backtick the thought ends in, or the two runs would read as one.)
+  return span === 0 ? "" : (last.endsWith("`") ? " " : "") + "`".repeat(span)
+}
+
+/** The fence open after a line (its backtick count, 0 for none), given the one open before it. */
+function fenceAfter(line: string, open: number): number {
+  const run = /^ {0,3}(`{3,})(.*)$/.exec(line)
+  if (open > 0) return run && run[1]!.length >= open && run[2]!.trim() === "" ? 0 : open
+  return run && !run[2]!.includes("`") ? run[1]!.length : 0
 }

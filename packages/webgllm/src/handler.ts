@@ -34,7 +34,7 @@ import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWit
 import { createReplyReader, readsToolCalls } from "./chat-completions.js"
 import { withSpaceBeforeCalls } from "./tool-calls.js"
 import { callVocab, ToolCallGrammar } from "./tool-call-grammar.js"
-import { createThinkingBudget, generationPromptTokens } from "./thinking-budget.js"
+import { openClosers, createThinkingBudget, generationPromptTokens } from "./thinking-budget.js"
 import { outputTokenLimit } from "./generation-limits.js"
 import { createConstraint, tokenAllowed } from "./constraint/index.js"
 import { StructuredGeneration, maskLogits } from "./structured-generation.js"
@@ -1284,7 +1284,12 @@ async function generate(request: GenerateRequest) {
     // In the XML format a call's opening marker ends the thought for the reply reader and the call's grammar, and
     // for the budget too, as llama.cpp master's end tags have it (common/parsers/qwen3-coder.cpp: thinking_end_tags
     // { "</think>", "<tool_call>" }): nothing is forced into the call's arguments. LFM2's end tag is `</think>` alone.
-    format !== "lfm2" && tokenizer.specialTokens.toolCall !== null ? [tokenizer.specialTokens.toolCall] : []
+    format !== "lfm2" && tokenizer.specialTokens.toolCall !== null ? [tokenizer.specialTokens.toolCall] : [],
+    // The code the cut thought left open, closed before the message (a model's `budgetCloses`, webgllm's own).
+    request.thinking === false || !request.thinkingBudgetCloses ? undefined : (text) => {
+      const closers = openClosers(text)
+      return closers ? tokenizer.encode(closers, { addSpecialTokens: false }) : []
+    }
   )
   // LFM2.5 Thinking writes its opening marker itself; its template ends at
   // assistant\n. Seed that expected marker so the answer grammar never suppresses reasoning.

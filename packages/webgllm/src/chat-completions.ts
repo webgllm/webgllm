@@ -286,11 +286,19 @@ function budgetOf(body: Record<string, unknown>): number | undefined {
  * Unset, the model's own (`budgetMessage`, webgllm's), only for a budget
  * above 0: a budget of 0 cuts no thought.
  */
-function budgetMessageOf(body: Record<string, unknown>, meta: WebGlModelMeta, budget: number | undefined): string | undefined {
+function budgetMessageOf(body: Record<string, unknown>, meta: WebGlModelMeta, budget: number | undefined, calls: boolean): string | undefined {
   const message = body.reasoning_budget_message
-  if (message === undefined || message === null) return budget ? meta.budgetMessage : undefined
+  if (message === undefined || message === null) {
+    if (!budget) return undefined
+    return calls ? meta.budgetToolMessage ?? meta.budgetMessage : meta.budgetMessage
+  }
   if (typeof message !== "string") throw new TypeError("reasoning_budget_message must be a string.")
   return message || undefined
+}
+
+/** Whether the cut closes the code the thought left open: with the model's own message (`budgetCloses`), not a request's. */
+function budgetClosesOf(body: Record<string, unknown>, meta: WebGlModelMeta, budget: number | undefined): boolean {
+  return !!budget && (body.reasoning_budget_message === undefined || body.reasoning_budget_message === null) && meta.budgetCloses === true
 }
 
 /**
@@ -442,7 +450,6 @@ export function planCompletion(params: ChatCompletionCreateParams): CompletionPl
   const templateVariables = kwargs.variables
   // A budget for a model that doesn't think is skipped, as llama.cpp skips it for a template without thinking tags.
   const budget = meta.reasoning ? budgetTokens : undefined
-  const budgetMessage = budgetMessageOf(body, meta, budget)
 
   const maxTokens =
     numberField(body, "max_completion_tokens", { min: 0, integer: true }) ??
@@ -454,6 +461,9 @@ export function planCompletion(params: ChatCompletionCreateParams): CompletionPl
   }
   const stops = (stop ?? []).filter(Boolean) as Array<string>
   const outputSchema = outputSchemaFor(body.response_format)
+  // The model's own message for a request that can call a tool, or for one that can only reply.
+  const budgetMessage = budgetMessageOf(body, meta, budget, readsToolCalls({ tools, outputSchema, toolChoice }))
+  const budgetCloses = budgetClosesOf(body, meta, budget)
   // A required or named call and a JSON answer can't both be the reply: refused, not one quietly dropped.
   const optional = toolChoice === "auto" || toolChoice === "none" || (typeof toolChoice === "object" && "mode" in toolChoice && toolChoice.mode === "auto")
   if (outputSchema && tools.length && !optional) {
@@ -479,6 +489,7 @@ export function planCompletion(params: ChatCompletionCreateParams): CompletionPl
     // (a deliberate deviation from llama.cpp, see the handler): a request's budget has nothing to cap.
     ...(budget !== undefined && thinking !== false && { thinkingBudgetTokens: budget }),
     ...(budget !== undefined && thinking !== false && budgetMessage !== undefined && { thinkingBudgetMessage: budgetMessage }),
+    ...(budget !== undefined && thinking !== false && budgetCloses && { thinkingBudgetCloses: true }),
     ...(outputSchema && { outputSchema }),
     ...(maxTokens !== undefined && { maxTokens }),
     ...(stops.length && { stop: stops }),
@@ -797,7 +808,7 @@ export async function planRepairs(
  * thought in the reply being repaired.
  */
 export function repairRequest(plan: CompletionPlan, repair: ToolRepair): GenerateFields {
-  const { thinkingBudgetTokens: _budget, thinkingBudgetMessage: _message, ...rest } = plan.generate
+  const { thinkingBudgetTokens: _budget, thinkingBudgetMessage: _message, thinkingBudgetCloses: _closes, ...rest } = plan.generate
   const meta = modelMeta(plan.model)
   // Every tool stays in the prompt, as in the request; the note names only those the repair may call.
   const names = callableTools(plan.generate.tools, plan.generate.toolChoice).map((t) => t.function.name).join(", ")

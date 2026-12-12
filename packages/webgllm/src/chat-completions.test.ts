@@ -17,7 +17,7 @@ import type { StreamDelta } from "./chat-completions.js"
 import { WebGLLMError } from "./errors.js"
 import { tagsIn } from "./reply.js"
 import type { ChatCompletionCreateParams } from "./openai.js"
-import { LFM3_BUDGET_MESSAGE } from "./model-meta.js"
+import { LFM3_BUDGET_MESSAGE, LFM3_BUDGET_TOOL_MESSAGE } from "./model-meta.js"
 import type { RunTimings } from "./protocol.js"
 
 const QWEN = "unsloth/Qwen3.5-2B-GGUF"
@@ -162,12 +162,32 @@ test("LFM3's own budget message: forced when a budget above 0 cuts a thought; no
     assert.equal(message(model, { reasoning_budget_tokens: 128, reasoning_budget_message: "Go." }), "Go.", model)
     assert.equal(message(model, { reasoning_budget_tokens: 128, reasoning_budget_message: "" }), undefined, model)
     assert.equal(message(model, { reasoning_budget_tokens: 128, reasoning_budget_message: null }), LFM3_BUDGET_MESSAGE, model)
+    // With a tool it can call, the message that leaves room for the call; with none, or tool_choice "none", or a JSON answer, the reply's.
+    assert.equal(message(model, { reasoning_budget_tokens: 128, tools: [weather] }), LFM3_BUDGET_TOOL_MESSAGE, model)
+    assert.equal(message(model, { reasoning_budget_tokens: 128, tools: [weather], tool_choice: "required" }), LFM3_BUDGET_TOOL_MESSAGE, model)
+    assert.equal(message(model, { reasoning_budget_tokens: 128, tools: [weather], tool_choice: "none" }), LFM3_BUDGET_MESSAGE, model)
+    assert.equal(message(model, { reasoning_budget_tokens: 128, tools: [] }), LFM3_BUDGET_MESSAGE, model)
+    assert.equal(message(model, { reasoning_budget_tokens: 128, tools: [weather], response_format: { type: "json_object" } }), LFM3_BUDGET_MESSAGE, model)
     // The request's own message at a budget of 0 is forced, as llama.cpp forces it.
     assert.equal(message(model, { reasoning_budget_tokens: 0, reasoning_budget_message: "Go." }), "Go.", model)
   }
   for (const model of [QWEN, LFM2_THINKING, "LiquidAI/LFM3-VL-2B-GGUF", "LiquidAI/LFM3-VL-2B-ONNX"]) {
     assert.equal(message(model, { reasoning_budget_tokens: 128 }), undefined, model)
   }
+})
+
+test("LFM3's own message closes what the cut thought left open; a request's message doesn't", () => {
+  const closes = (model: string, extra: Partial<ChatCompletionCreateParams>) => planCompletion({ model, messages: hi, ...extra } as ChatCompletionCreateParams).generate.thinkingBudgetCloses === true
+  for (const model of [LFM3, "onnx-community/LFM3-1.7B-ONNX"]) {
+    assert.equal(closes(model, { reasoning_budget_tokens: 128 }), true, model)
+    assert.equal(closes(model, { reasoning_budget_tokens: 128, reasoning_budget_message: null }), true, model)
+    assert.equal(closes(model, { reasoning_budget_tokens: 128, reasoning_budget_message: "Go." }), false, model)
+    assert.equal(closes(model, { reasoning_budget_tokens: 128, reasoning_budget_message: "" }), false, model)
+    assert.equal(closes(model, { reasoning_budget_tokens: 0 }), false, model)
+    assert.equal(closes(model, {}), false, model)
+    assert.equal(closes(model, { reasoning_effort: "none", reasoning_budget_tokens: 128 }), false, model)
+  }
+  for (const model of [QWEN, LFM2_THINKING, "LiquidAI/LFM3-VL-2B-GGUF"]) assert.equal(closes(model, { reasoning_budget_tokens: 128 }), false, model)
 })
 
 test("chat_template_kwargs go to the template, enable_thinking too, as llama.cpp passes them", () => {

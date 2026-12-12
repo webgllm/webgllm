@@ -32,7 +32,7 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
   import { adaptivePrefixFor } from './checkpoint-policy.js';
   import { modelMeta } from './model-meta.js';
   import { anchorFor, readPrompt, systemPrefixFor, templateFramingFor } from './prompt.js';
-  import { createThinkingBudget as createThinkingBudgetOf, generationPromptTokens } from './thinking-budget.js';
+  import { createThinkingBudget as createThinkingBudgetOf, generationPromptTokens, openClosers } from './thinking-budget.js';
   import { outputTokenLimit } from './generation-limits.js';
   import { StructuredGeneration, maskLogits } from './structured-generation.js';
   import { tokenAllowed } from './constraint/index.js';
@@ -88,7 +88,7 @@ const TEXT: Record<number, string> = { [THINK]: "<think>", [THINK_END]: "</think
 // Tokens that are bytes, not whole characters (a character's first bytes, the rest of one): their bytes.
 const BYTES: Record<number, Uint8Array> = {}
 const words = ["Hello", " world", ".", " STOP", " more", "{", "\"city\"", ":", "\"Oslo\"", "}", " hm", "\n\n", "a", "b", "c", "d", "<thi", "nk>", "</thi",
-  "\n<function=get_weather>\n", "<parameter=city>\n", "Oslo", "\n</parameter>\n", "</function>\n", "nk>{", "<tool_c", "all>", "\"", "<", "thi", "</", "think", ">", ">The", "The", "/", "hink>", "ink>", "k>"]
+  "\n<function=get_weather>\n", "<parameter=city>\n", "Oslo", "\n</parameter>\n", "</function>\n", "nk>{", "<tool_c", "all>", "\"", "<", "thi", "</", "think", ">", ">The", "The", "/", "hink>", "ink>", "k>", "```", "\n"]
 words.forEach((w, i) => { TEXT[10 + i] = w })
 const id = (w: string) => 10 + words.indexOf(w)
 const GENERATION = "\u0000generation prompt"
@@ -1223,18 +1223,24 @@ test("LFM3's own budget message, through chat completions to the worker: forced 
     const s = scripted([], { ranked, prompt })
     const encode = s.model.tokenizer.encode
     s.model.tokenizer.encode = ((text: string) =>
-      text === LFM3_BUDGET_MESSAGE ? MESSAGE : text === "Go." ? [id("c")] : encode(text)) as typeof encode
+      text === LFM3_BUDGET_MESSAGE ? MESSAGE : text === "Go." ? [id("c")] : text === "\n```" ? [id("\n"), id("```")] : encode(text)) as typeof encode
     await s.generate(request({
       ...(generate.thinking !== undefined && { thinking: generate.thinking }),
       ...(generate.thinking === undefined && { thinking: true }),
       ...(generate.thinkingBudgetTokens !== undefined && { thinkingBudgetTokens: generate.thinkingBudgetTokens }),
-      ...(generate.thinkingBudgetMessage !== undefined && { thinkingBudgetMessage: generate.thinkingBudgetMessage })
+      ...(generate.thinkingBudgetMessage !== undefined && { thinkingBudgetMessage: generate.thinkingBudgetMessage }),
+      ...(generate.thinkingBudgetCloses !== undefined && { thinkingBudgetCloses: generate.thinkingBudgetCloses })
     }))
     return text(s.messages)
   }
   // Two thought tokens, then a place for each forced token, then the answer.
   const thought = (forced: number) => [[id("a")], [id("b")], ...Array.from({ length: forced }, () => [id("c")]), [id("Hello")], [id(" world")]]
   assert.equal(await run({ reasoning_budget_tokens: 2 }, thought(3)), "<think>ab\n\nd</think>Hello world")
+  // A thought cut inside an open code fence: the fence is closed, then the message, then </think>.
+  const fenced = [[id("a")], [id("\n")], [id("```")], [id("\n")], [id("b")], ...Array.from({ length: 5 }, () => [id("c")]), [id("Hello")], [id(" world")]]
+  assert.equal(await run({ reasoning_budget_tokens: 5 }, fenced), "<think>a\n```\nb\n```\n\nd</think>Hello world")
+  // A request's own message closes nothing.
+  assert.equal(await run({ reasoning_budget_tokens: 5, reasoning_budget_message: "Go." }, fenced.slice(0, 7).concat([[id("Hello")], [id(" world")]])), "<think>a\n```\nbc</think>Hello world")
   assert.equal(await run({ reasoning_budget_tokens: 2, reasoning_budget_message: "Go." }, thought(2)), "<think>abc</think>Hello world")
   assert.equal(await run({ reasoning_budget_tokens: 2, reasoning_budget_message: "" }, thought(1)), "<think>ab</think>Hello world")
   // A budget of 0 cuts no thought: the close alone.

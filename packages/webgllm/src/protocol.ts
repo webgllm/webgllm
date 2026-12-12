@@ -188,6 +188,11 @@ export type WorkerRequest =
        * `reasoning_budget_message`, tokenized with special tokens' text read as those tokens). Not with `thinking: false`.
        */
       thinkingBudgetMessage?: string
+      /**
+       * Whether the budget's close first closes the code the thought's text left open (an open inline code
+       * span or code fence), before the message: a model's own message's (`budgetCloses`).
+       */
+      thinkingBudgetCloses?: boolean
       /** JSON Schema enforced during answer token selection. */
       outputSchema?: object
       /** What the request and the model's table set: the worker resolves the rest (see model-sampling.ts). */
