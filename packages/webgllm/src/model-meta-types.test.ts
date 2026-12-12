@@ -29,5 +29,5 @@ test("the catalog's runtime reasoning matches its types", () => {
 test("a budget message of the model's own: LFM3's text builds only (its VL model wasn't measured with one)", () => {
   const withMessage = WEBGL_TEXT_MODELS.filter((model) => "budgetMessage" in WEBGL_MODEL_META[model])
   assert.deepEqual(withMessage, ["LiquidAI/LFM3-1.7B-GGUF", "onnx-community/LFM3-1.7B-ONNX"])
-  for (const model of withMessage) assert.equal((WEBGL_MODEL_META[model] as { budgetMessage?: string }).budgetMessage, LFM3_BUDGET_MESSAGE)
+  for (const model of withMessage) assert.deepEqual((WEBGL_MODEL_META[model] as { budgetMessage?: unknown }).budgetMessage, LFM3_BUDGET_MESSAGE)
 })

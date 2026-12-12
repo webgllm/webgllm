@@ -135,9 +135,11 @@ export type WebGlModelMeta = {
    * per-model default): written before the forced `</think>` when a
    * request's budget above 0 cuts a thought the model was writing. Not at a
    * budget of 0, nor with thinking off. The request's own message wins, and
-   * `""` there turns it off.
+   * `""` there turns it off. A pair is one message for a request that can
+   * call tools (tools given, `tool_choice` not `"none"`, no JSON answer) and
+   * one for a request that can only reply.
    */
-  budgetMessage?: string
+  budgetMessage?: string | { readonly calls: string; readonly reply: string }
   /**
    * Whether the model's own `budgetMessage` comes after closing the code
    * the cut thought's text left open (webgllm's; llama.cpp has nothing like
@@ -219,11 +221,15 @@ const LFM3_SAMPLING = {
  * cut landed inside an open code fence (DeckGen's Gen Pro threads at a
  * budget of 128: 6 of 11 such cuts leaked). A message that only says to
  * answer had it reply in text where it still needed a tool call ("Time to
- * answer now.": 0 of 40 card-draw calls); this one leaves room for either
- * (40 of 40, no leaks in 110 runs). Punctuation alone (".", ";", "...")
+ * answer now.": 0 of 40 card-draw calls); `calls` leaves room for either
+ * (40 of 40, no leaks in 110 runs). With no tool to call, `reply`. Punctuation alone (".", ";", "...")
  * lost 4 to 10 of the 40 calls.
  */
-export const LFM3_BUDGET_MESSAGE = "\n\nI'll act now: a tool call if one is needed, otherwise a reply.\n"
+export const LFM3_BUDGET_MESSAGE = {
+  calls: "\n\nI'll act now: a tool call if one is needed, otherwise a reply.\n",
+  // With no tool to call, a message that only says to answer: no tool call to stop, and no leaks in 110 runs.
+  reply: "\n\nTime to answer now.\n"
+} as const
 
 const LFM3_REPO = {
   repo: "LiquidAI/LFM3-1.7B"

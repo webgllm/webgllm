@@ -152,8 +152,8 @@ test("the thinking budget: llama.cpp's reasoning_budget_tokens or thinking_budge
 test("LFM3's own budget message: forced when a budget above 0 cuts a thought; not at 0, without a budget or with thinking off; the request's message wins and \"\" turns it off; LFM3 text models only", () => {
   const message = (model: string, extra: Partial<ChatCompletionCreateParams>) => planCompletion({ model, messages: hi, ...extra } as ChatCompletionCreateParams).generate.thinkingBudgetMessage
   for (const model of [LFM3, "onnx-community/LFM3-1.7B-ONNX"]) {
-    assert.equal(message(model, { reasoning_budget_tokens: 128 }), LFM3_BUDGET_MESSAGE, model)
-    assert.equal(message(model, { reasoning_budget_tokens: 128, reasoning_effort: "high" }), LFM3_BUDGET_MESSAGE, model)
+    assert.equal(message(model, { reasoning_budget_tokens: 128 }), LFM3_BUDGET_MESSAGE.reply, model)
+    assert.equal(message(model, { reasoning_budget_tokens: 128, reasoning_effort: "high" }), LFM3_BUDGET_MESSAGE.reply, model)
     // A budget of 0 cuts no thought: the close alone, as before.
     assert.equal(message(model, { reasoning_budget_tokens: 0 }), undefined, model)
     assert.equal(message(model, {}), undefined, model)
@@ -161,7 +161,13 @@ test("LFM3's own budget message: forced when a budget above 0 cuts a thought; no
     assert.equal(message(model, { reasoning_effort: "none", reasoning_budget_tokens: 128 }), undefined, model)
     assert.equal(message(model, { reasoning_budget_tokens: 128, reasoning_budget_message: "Go." }), "Go.", model)
     assert.equal(message(model, { reasoning_budget_tokens: 128, reasoning_budget_message: "" }), undefined, model)
-    assert.equal(message(model, { reasoning_budget_tokens: 128, reasoning_budget_message: null }), LFM3_BUDGET_MESSAGE, model)
+    assert.equal(message(model, { reasoning_budget_tokens: 128, reasoning_budget_message: null }), LFM3_BUDGET_MESSAGE.reply, model)
+    // With a tool it can call, the message that leaves room for the call; with none, or tool_choice "none", or a JSON answer, the reply's.
+    assert.equal(message(model, { reasoning_budget_tokens: 128, tools: [weather] }), LFM3_BUDGET_MESSAGE.calls, model)
+    assert.equal(message(model, { reasoning_budget_tokens: 128, tools: [weather], tool_choice: "required" }), LFM3_BUDGET_MESSAGE.calls, model)
+    assert.equal(message(model, { reasoning_budget_tokens: 128, tools: [weather], tool_choice: "none" }), LFM3_BUDGET_MESSAGE.reply, model)
+    assert.equal(message(model, { reasoning_budget_tokens: 128, tools: [] }), LFM3_BUDGET_MESSAGE.reply, model)
+    assert.equal(message(model, { reasoning_budget_tokens: 128, tools: [weather], response_format: { type: "json_object" } }), LFM3_BUDGET_MESSAGE.reply, model)
     // The request's own message at a budget of 0 is forced, as llama.cpp forces it.
     assert.equal(message(model, { reasoning_budget_tokens: 0, reasoning_budget_message: "Go." }), "Go.", model)
   }

@@ -1223,7 +1223,7 @@ test("LFM3's own budget message, through chat completions to the worker: forced 
     const s = scripted([], { ranked, prompt })
     const encode = s.model.tokenizer.encode
     s.model.tokenizer.encode = ((text: string) =>
-      text === LFM3_BUDGET_MESSAGE ? MESSAGE : text === "Go." ? [id("c")] : encode(text)) as typeof encode
+      text === LFM3_BUDGET_MESSAGE.reply ? MESSAGE : text === "Go." ? [id("c")] : encode(text)) as typeof encode
     await s.generate(request({
       ...(generate.thinking !== undefined && { thinking: generate.thinking }),
       ...(generate.thinking === undefined && { thinking: true }),
