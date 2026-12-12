@@ -95,9 +95,15 @@ export class ThinkingBudget {
    */
   prefill(tokens: Iterable<number>) {
     for (const token of tokens) {
-      if (this.state === "forcing" && !this.ends(token) && token !== this.forcing[this.at]) continue
+      if (this.state === "forcing" && !this.ends(token) && token !== this.forcing[this.at]) {
+        // (Still the thought's text past the budget: the closers read all of it.)
+        if (this.closersOf) this.text += this.decoder.decode(this.bytesOf(token), { stream: true })
+        continue
+      }
       this.accept(token)
     }
+    // A budget the prompt spent forces what closes the whole thought it holds, not its text up to the budget.
+    if (this.closersOf && this.state === "forcing" && this.at === 0) this.forcing = [...this.closersOf(this.text), ...this.forced]
     // (As llama.cpp's prefill spends it: the reply's thought has what's left, whichever way its tokens are counted.)
     if (this.state === "counting" || this.state === "waiting") this.prefilled = this.limit - this.remaining
   }
@@ -327,7 +333,8 @@ export function generationPromptTokens<Message, Options extends { addGenerationP
  */
 export function openClosers(text: string): string {
   let fence = 0
-  const lines = text.split("\n")
+  // (Windows' and old Macs' line ends are line ends too.)
+  const lines = text.replace(/\r\n?/g, "\n").split("\n")
   for (const line of lines.slice(0, -1)) fence = fenceAfter(line, fence)
   const last = lines[lines.length - 1]!
   // (A last line that opens a fence, "```js", is in it; one that closes it is out of it.)
@@ -339,7 +346,8 @@ export function openClosers(text: string): string {
   // A code span opens with a run of backticks and closes with a run as long (CommonMark).
   let span = 0
   for (const [run] of last.matchAll(/`+/g)) span = span === 0 ? run.length : span === run.length ? 0 : span
-  return "`".repeat(span)
+  // (Apart from a backtick the thought ends in, or the two runs would read as one.)
+  return span === 0 ? "" : (last.endsWith("`") ? " " : "") + "`".repeat(span)
 }
 
 /** The fence open after a line (its backtick count, 0 for none), given the one open before it. */

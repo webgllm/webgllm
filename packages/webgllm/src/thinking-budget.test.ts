@@ -211,6 +211,12 @@ describe("thinking budget, as llama.cpp's reasoning-budget sampler", () => {
     assert.equal(openClosers("Use ``` here inline"), "```")
     assert.equal(openClosers("a ``x ` y"), "``")
     assert.equal(openClosers("a ``x`` and `y"), "`")
+    // A run the thought ends in stays apart from the closing one.
+    assert.equal(openClosers("a ``x `"), " ``")
+    // Windows' and old Macs' line ends.
+    assert.equal(openClosers("x\r\n```js\r\nfoo"), "\n```")
+    assert.equal(openClosers("```js\r\nfoo\r\n```\r\nok"), "")
+    assert.equal(openClosers("x\r```js\rfoo"), "\n```")
   })
 
   test("a continued message's thought counts for the closers: a fence it opened is closed, one it closed isn't reopened", () => {
@@ -223,6 +229,9 @@ describe("thinking budget, as llama.cpp's reasoning-budget sampler", () => {
     }
     assert.equal(cut("```js\n", "foo"), "\n```M")
     assert.equal(cut("```js\nfoo\n", "```\nok"), "M")
+    // A budget the prompt's thought already spent: what closes all of it, not its text up to the budget.
+    const spent = reading(1, [THINK, ...ascii("Test\n```js\nfoo")], ascii("M"), closers)
+    assert.equal(String.fromCharCode(...drain(spent).filter((t) => t !== THINK_END)), "\n```M")
   })
 
   test("a speculative batch stops acceptance immediately at the cap", () => {
