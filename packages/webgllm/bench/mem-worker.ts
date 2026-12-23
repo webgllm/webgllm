@@ -331,7 +331,7 @@ async function turn(engine: Engine, tokenizer: Tokenizer, messages: Array<ChatMe
     const more = reply.length < Math.min(params.reply, room)
     if (engine.guessing) {
       if (engine.guessedToken === token) {
-        engine.keepGuess()
+        await engine.keepGuess()
         cached.push(token)
         if (!more) break
         token = top(await engine.candidates(0, k, penalty, true))

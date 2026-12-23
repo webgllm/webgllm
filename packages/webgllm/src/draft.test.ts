@@ -407,3 +407,15 @@ describe("GuessPolicy", () => {
     }
   })
 })
+
+test("read-ahead waits for representative timings and shrinks on slow steps", () => {
+  const policy = new GuessPolicy()
+  for (const ms of [25, 25, 25, 300]) policy.time(true, true, ms)
+  assert.equal(policy.lookahead(), undefined)
+  policy.time(false, true, 40)
+  assert.equal(policy.lookahead(), undefined)
+  policy.time(true, true, 24)
+  assert.equal(policy.lookahead(), 4 / 25)
+  for (let i = 0; i < 5; i++) policy.time(true, true, 6)
+  assert.equal(policy.lookahead(), undefined)
+})

@@ -287,6 +287,22 @@ export class GuessPolicy {
     if (costs.length > 9) costs.shift()
   }
 
+  /**
+   * For slow steps, get about 4 ms ahead while the draw comes back.
+   * More than that makes a wrong guess expensive. Keep the full overlap
+   * on fast steps and until we have timings from this reply.
+   */
+  lookahead() {
+    if (this.hits.length < 5) return
+    const ms = this.median(this.hits)
+    if (ms < 16) return
+    return 4 / ms
+  }
+
+  private median(xs: number[]) {
+    return xs.slice().sort((a, b) => a - b)[xs.length >> 1]
+  }
+
   guessing() {
     const n = this.recent.length
     if (n < 8) return true
@@ -299,9 +315,8 @@ export class GuessPolicy {
     if (misses < 3 || this.hits.length < 3 || this.misses.length < 2) return true
     // A single stalled step shouldn't flip the decision. Keep guessing
     // when the predicted times are within 3%.
-    const middle = (xs: number[]) => xs.slice().sort((a, b) => a - b)[xs.length >> 1]
-    const hit = middle(this.hits)
-    const guess = hit + misses / n * (middle(this.misses) - hit)
-    return guess <= middle(this.plain) * 1.03
+    const hit = this.median(this.hits)
+    const guess = hit + misses / n * (this.median(this.misses) - hit)
+    return guess <= this.median(this.plain) * 1.03
   }
 }

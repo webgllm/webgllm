@@ -14,7 +14,7 @@ import { WEBGPU_CODE, type NativeSpec, type WebGpu } from "./gpu/webgpu.js"
 import * as NATIVE from "./gpu/native.js"
 import { WGSL_CODE } from "./gpu/wgsl.js"
 import { PacedGpu } from "./gpu/paced.js"
-import { attentionPrep, bufferDequant, bufferMatvec, bufferPairMatmul, bufferPairs, chunkArgmax, linChunkLoop, linRecurrence, promptConv, promptMatmul, promptMatmulBuffer, promptPrep, chunkMax, expandedHead, FLASH_KEYS, flashChunks, flashCombine, flashFits, fusedAdd, q4WordHead, streamSite, streamSiteFits, wordHead } from "./gpu/native.js"
+import { attentionPrep, bufferDequant, bufferMatvec, bufferPairMatmul, bufferPairs, chunkArgmax, linChunkLoop, linRecurrence, promptConv, promptMatmul, promptMatmulBuffer, promptPrep, chunkGather, chunkMax, expandedHead, FLASH_KEYS, flashChunks, flashCombine, flashFits, fusedAdd, q4WordHead, streamSite, streamSiteFits, wordHead } from "./gpu/native.js"
 import type { PendingRead, Texture } from "./gpu/gl.js"
 import * as K from "./gpu/kernels.js"
 import * as R from "./gpu/raon-kernels.js"
@@ -5601,6 +5601,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
     }
     return {
       max: spec("max", chunkMax),
+      gather: () => spec(`gather ${chunks}`, () => chunkGather(chunks)),
       argmax: spec(`argmax ${chunks}`, () => chunkArgmax({ chunks, rows: false })),
       rows: spec(`rows ${chunks}`, () => chunkArgmax({ chunks, rows: true }))
     }
@@ -8193,7 +8194,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       this.saving = saveAt !== undefined ? [] : null
       this.prefixSaving = learned ? { row: prefixAt!, state: learned } : null
       try {
-        const last = await this.forwardBatch(Array.from(tokens), undefined, false, saveAt, fullRows)
+        const last = await this.forwardBatch(Array.from(tokens), undefined, undefined, saveAt, fullRows)
         if (saveAt !== undefined) {
           const saved: Snapshot = { conv: [], windows: [], linear: this.saving! }
           this.keepSnapshot(pos0 + saveAt, saved, true)
@@ -8223,7 +8224,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       const from = start
       start += size
       const batch = Array.from({ length: size }, (_, i) => tokens[from + i])
-      last = await this.forwardBatch(batch, undefined, false, undefined, fullRows)
+      last = await this.forwardBatch(batch, undefined, undefined, undefined, fullRows)
     }
     return last
   }
@@ -8343,7 +8344,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
   guessedToken = -1
 
   /** Where a guessed token was read (see `forwardGuess`), while it's pending. */
-  private guessAt: number | null = null
+  private guessAt: { position: number; layers: number } | null = null
 
   /** Whether a guessed token's forward is pending (keepGuess or dropGuess). */
   get guessing() {
@@ -8353,25 +8354,31 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
   /**
    * Reads the token in the ids texture (CHUNK_ARGMAX's pick) as one
    * more token, without the CPU: it runs while the candidates are read back
-   * and a token drawn from them. If that's the token, keepGuess, and the
-   * GPU never waited; if not, dropGuess forgets it.
+   * and a token drawn from them. On a hit keepGuess finishes the token.
+   * On a miss dropGuess rolls back the layers already submitted.
    */
-  private async forwardGuess() {
+  private async forwardGuess(limit?: number) {
     if (this.position + 1 > this.contextLength) return
     // A token's per-layer table row is read from the file, by its id: nothing to read ahead of the pick.
     if (this.config.perLayer) return
     // Its state pass would overwrite the state accept replays a draft batch from.
     if (this.draft && this.config.linear) return
-    const at = this.position
-    await this.forwardBatch([0], undefined, true)
-    this.guessAt = at
+    // A sampled guess can be wrong. Only run enough layers to overlap
+    // the readback, leaving their residual in place until the draw.
+    const position = this.position
+    const partial = "nativeProgram" in this.gpu && !this.draft && !this.config.linear && !this.config.streams
+    const layers = partial && limit !== undefined && limit > 0 && limit < 1
+      ? Math.ceil(limit * this.layers.length)
+      : this.layers.length
+    await this.forwardBatch([0], undefined, { end: layers })
+    this.guessAt = { position, layers }
     this.gpu.flush()
   }
 
   /** forwardGuess while `read` goes back: a guess that throws frees the read. */
-  private async guessWhile(read: PendingRead) {
+  private async guessWhile(read: PendingRead, limit?: number) {
     try {
-      await this.forwardGuess()
+      await this.forwardGuess(limit)
     } catch (error) {
       read.cancel()
       throw error
@@ -8379,8 +8386,13 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
   }
 
   /** The guessed token was the one drawn: it stays in the cache. */
-  keepGuess() {
+  async keepGuess() {
+    const guess = this.guessAt
     this.guessAt = null
+    if (guess && guess.layers < this.layers.length) {
+      await this.forwardBatch([0], undefined, { from: guess.layers })
+      this.gpu.flush()
+    }
   }
 
   /**
@@ -8390,12 +8402,14 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
    */
   dropGuess() {
     if (this.guessAt === null) return
-    for (const layer of this.layers) {
+    // The untouched layers still hold their pre-guess state.
+    for (let i = 0; i < this.guessAt.layers; i++) {
+      const layer = this.layers[i]
       layer.conv?.state.reverse()
       layer.linear?.convState.reverse()
       layer.linear?.state.reverse()
     }
-    this.position = this.guessAt
+    this.position = this.guessAt.position
     this.guessAt = null
   }
 
@@ -8520,9 +8534,10 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
     penalty: number,
     guess = false,
     presencePenalty = 0,
-    unmaskedToo = false
+    unmaskedToo = false,
+    guessFraction?: number
   ): Promise<{ ids: Int32Array; logits: Float32Array; unmasked?: { ids: Int32Array; logits: Float32Array } }> {
-    return (await this.pick(row, 1, chunks, penalty, [], guess, 0, presencePenalty, unmaskedToo))[0]
+    return (await this.pick(row, 1, chunks, penalty, [], guess, 0, presencePenalty, unmaskedToo, guessFraction))[0]
   }
 
   private greedyOut: Texture | null = null
@@ -8624,7 +8639,8 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
     guess = false,
     penaltyRow0 = 0,
     presencePenalty = 0,
-    unmaskedToo = false
+    unmaskedToo = false,
+    guessFraction?: number
   ): Promise<Array<{ ids: Int32Array; logits: Float32Array; unmasked?: { ids: Int32Array; logits: Float32Array } }>> {
     const c = this.config
     const b = this.buffers
@@ -8675,6 +8691,17 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
           output: b.ids,
           rect: { x: 0, y: 0, width: 1, height: 1 }
         })
+      }
+      if (rows === 1 && native) {
+        this.gpu.run({
+          name: "pick",
+          program: native.gather(),
+          inputs: { uLogits: head.logits, uMask: b.mask, uAllowed: this.allowedTokens ?? b.mask, uMax: b.chunkMax },
+          uniforms: { ...uniforms, uCount: { int: count } },
+          output: b.candidates,
+          rect: { x: 0, y: 0, width: CHUNK / 4 + 2, height: count }
+        })
+        return
       }
       this.gpu.run({
         name: "pick",
@@ -8731,7 +8758,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       if (guess || TUNING.blockingReads <= 0 || both) {
         pending = this.gpu.readStart(b.candidates, rect)
         // Read it forward while the candidates go back to the CPU (see guess).
-        if (guess) await this.guessWhile(pending)
+        if (guess) await this.guessWhile(pending, guessFraction)
         unmaskedData = await unmaskedRead?.()
         data = await pending()
       } else {
@@ -9172,11 +9199,14 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
   private async forwardBatch(
     batch: Array<number>,
     probe: LayerProbe | undefined,
-    idsOnGpu = false,
+    /** Read the id from the GPU. A sampled guess may pause between layers. */
+    guess?: { from?: number; end?: number },
     /** Gated DeltaNet layers copy their state after this many rows into `saving`. */
     saveAt?: number,
     fullRows = false
   ) {
+    const firstLayer = guess?.from ?? 0
+    const endLayer = guess?.end ?? this.layers.length
     const c = this.config
     const b = this.buffers
     const rows = batch.length
@@ -9207,7 +9237,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
         ? Math.min(this.contextLength, pos0 + rows * (1 + this.querySlots()))
         : pos0 + rows
     )
-    if (!idsOnGpu) {
+    if (!guess) {
       this.gpu.write(
         b.ids,
         { x: 0, y: 0, width: 1, height: rows },
@@ -9255,7 +9285,10 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       prescaled &&
       (e.rgba4 || this.q4WordsHead(e) || (e.bits === 6 && !e.bytes && !e.q6Split && TUNING.q6FoldNorm > 0)) &&
       foldFfn(this.layers.length - 1)
-    if (embedFolded) {
+    if (firstLayer > 0) {
+      // Resuming a sampled guess. The preceding layer already wrote
+      // the residual and any folded norm for this layer.
+    } else if (embedFolded) {
       const texels = c.hiddenSize / 4
       const embedInputs = {
         uIds: b.ids,
@@ -9402,8 +9435,8 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
     this.lastRowOnly = lastRowOnly
     // A WebGPU guess runs ahead of the CPU, with forwardGuess flushing
     // its last layer. Let the adaptive fences submit the groups in between.
-    const groupGuess = idsOnGpu && "nativeProgram" in this.gpu
-    for (let i = 0; i < this.layers.length; i++) {
+    const groupGuess = !!guess && "nativeProgram" in this.gpu
+    for (let i = firstLayer; i < endLayer; i++) {
       const layer = this.layers[i]
       const groupEnd = i > 0 && decodeLayers > 0 &&
         this.gpu.readsPerSlice > 0 && i % decodeLayers === 0
@@ -9598,7 +9631,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       await look(i, "l_out", h, c.hiddenSize)
       if (paced) this.unpaced += rows * this.layerWork(i)
     }
-    this.position += rows
+    if (endLayer === this.layers.length) this.position += rows
     return lastRowOnly ? 0 : rows - 1
   }
 

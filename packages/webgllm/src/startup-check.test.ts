@@ -329,3 +329,49 @@ test("a WebGPU guess submits at the paced boundaries and once at the end", async
   assert.deepEqual(await run(false, true), [...perLayer, "flush"])
   assert.deepEqual(await run(true, false), perLayer)
 })
+
+test("a partial guess embeds once and finishes only the remaining layers on a hit", async () => {
+  const { engine, gpu, layer } = attentionHarness()
+  const calls: number[] = []
+  let embeds = 0
+  engine.layers = Array.from({ length: 5 }, (_, i) => ({
+    ...layer, down: { ...layer.down, name: i }
+  }))
+  const project = engine.project as (...args: unknown[]) => Promise<number>
+  engine.project = (a: unknown, w: { name: number }, ...rest: unknown[]) => {
+    if (typeof w.name === "number") calls.push(w.name)
+    return project(a, w, ...rest)
+  }
+  const run = gpu.run as (o: unknown) => void
+  gpu.nativeProgram = () => ({})
+  gpu.run = (o: { inputs?: { uIds?: unknown } }) => {
+    if (o.inputs?.uIds) embeds++
+    run(o)
+  }
+  await Reflect.get(Engine.prototype, "forwardGuess").call(engine, 0.4)
+  assert.deepEqual(calls, [0, 1])
+  assert.equal(engine.position, 0)
+  assert.throws(() => Engine.prototype.snapshot.call(engine as unknown as Engine), /pending/)
+  await Engine.prototype.keepGuess.call(engine as unknown as Engine)
+  assert.deepEqual(calls, [0, 1, 2, 3, 4])
+  assert.equal(embeds, 1)
+  assert.equal(engine.position, 1)
+  assert.equal(engine.guessAt, null)
+  Engine.prototype.dropGuess.call(engine as unknown as Engine)
+  assert.equal(engine.position, 1)
+})
+
+test("a rejected partial guess reverses only the layers already advanced", async () => {
+  const { engine, gpu, layer } = attentionHarness()
+  gpu.nativeProgram = () => ({})
+  const layers = Array.from({ length: 5 }, () => ({ ...layer, conv: { state: [0, 1] } }))
+  engine.layers = layers
+  engine.position = 9
+  engine.convolve = async (conv: { state: number[] }) => { conv.state.reverse(); return 0 }
+  await Reflect.get(Engine.prototype, "forwardGuess").call(engine, 0.4)
+  assert.deepEqual(layers.map(l => l.conv.state[0]), [1, 1, 0, 0, 0])
+  Engine.prototype.dropGuess.call(engine as unknown as Engine)
+  assert.deepEqual(layers.map(l => l.conv.state[0]), [0, 0, 0, 0, 0])
+  assert.equal(engine.position, 9)
+  assert.equal(engine.guessAt, null)
+})

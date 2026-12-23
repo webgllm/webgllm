@@ -1782,7 +1782,8 @@ async function generate(request: GenerateRequest) {
         penalty(),
         guess,
         presence(),
-        !!mask
+        !!mask,
+        guess ? pipeline.lookahead() : undefined
       )
       if (guess && engine.guessing) guessed = engine.guessedToken
       return mixed(ids, logits, unmasked, mask)
@@ -2027,8 +2028,8 @@ async function generate(request: GenerateRequest) {
     if (hit !== undefined) {
       pipeline.observe(hit)
       if (hit) {
-        // Already read: draw the next token (and guess the one after).
-        engine.keepGuess()
+        // Finish the guessed token before drawing its successor.
+        await engine.keepGuess()
         model.cached.push(token)
         // Guess the next token unless drafts follow (then a batch of them
         // gets more done than overlapping the wait).

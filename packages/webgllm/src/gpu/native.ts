@@ -832,20 +832,37 @@ fn main(@builtin(local_invocation_index) li: u32, @builtin(workgroup_id) w: vec3
  * draft batches), which the GLSL pass keeps.
  */
 export function chunkMax(): NativeSpec {
+  return chunkPass()
+}
+
+/**
+ * Single-row sampled pick. Rank each chunk by its maximum, breaking
+ * ties by index, and write the winning chunks directly in rank order.
+ * Only rank zero's token id is used (the guess). Share the exact same
+ * per-logit penalties with the pass that found the maxima.
+ */
+export function chunkGather(chunks: number): NativeSpec {
+  return chunkPass(chunks)
+}
+
+function chunkPass(chunks = 0): NativeSpec {
   const inputs: NativeSpec["inputs"] = [
     { name: "uLogits", kind: "f" },
     { name: "uMask", kind: "u" },
     { name: "uAllowed", kind: "u" }
   ]
+  if (chunks) inputs.push({ name: "uMax", kind: "f" })
   const code = `
-struct Uni { rect: vec4<u32>, outW: i32, logitRows: i32, headSplit: i32, headStride: i32, penaltyRow0: i32, allowedEnabled: i32, allowedWidth: i32, allowedRows: i32, allowedStride: i32, penalty: f32, presence: f32 }
+struct Uni { rect: vec4<u32>, outW: i32, logitRows: i32, headSplit: i32, headStride: i32, penaltyRow0: i32, allowedEnabled: i32, allowedWidth: i32, allowedRows: i32, allowedStride: i32, penalty: f32, presence: f32${chunks ? ", count: i32" : ""} }
 @group(0) @binding(0) var<uniform> u: Uni;
 @group(0) @binding(1) var tLogits: texture_2d<f32>;
 @group(0) @binding(2) var tMask: texture_2d<u32>;
 @group(0) @binding(3) var tAllowed: texture_2d<u32>;
-@group(0) @binding(4) var out0: texture_storage_2d<rgba32float, write>;
+${chunks ? `@group(0) @binding(4) var tMax: texture_2d<f32>;
+@group(0) @binding(5) var out0: texture_storage_2d<rgba32float, write>;
+var<workgroup> ahead: atomic<u32>;` : `@group(0) @binding(4) var out0: texture_storage_2d<rgba32float, write>;
 var<workgroup> bv: array<f32, 64>;
-var<workgroup> bi: array<i32, 64>;
+var<workgroup> bi: array<i32, 64>;`}
 fn penalized(v0: f32, m: u32, id: i32, r: i32) -> f32 {
   var v = v0;
   if (u.allowedEnabled != 0) {
@@ -865,7 +882,17 @@ fn main(@builtin(local_invocation_index) l: u32, @builtin(workgroup_id) w: vec3<
   let c = i32(w.x);
   let r = i32(w.y);
   let t = i32(l);
-  let texel = c * 64 + t;
+  ${chunks ? `let top = textureLoad(tMax, vec2<i32>(c, r), 0);
+  var n = 0u;
+  for (var i = t; i < ${chunks}; i += 64) {
+    let v = textureLoad(tMax, vec2<i32>(i, r), 0).x;
+    n += select(0u, 1u, v > top.x || (v == top.x && i < c));
+  }
+  if (n > 0u) { atomicAdd(&ahead, n); }
+  workgroupBarrier();
+  let rank = i32(atomicLoad(&ahead));
+  if (rank >= u.count) { return; }
+  ` : ""}let texel = c * 64 + t;
   let p = vec2<i32>(texel % u.outW, texel / u.outW);
   var v = vec4<f32>(0.0);
   for (var s = 0; s < 4; s++) {
@@ -880,7 +907,11 @@ fn main(@builtin(local_invocation_index) l: u32, @builtin(workgroup_id) w: vec3<
     penalized(v.y, textureLoad(tMask, vec2<i32>(base + 1, p.y), 0).x, id + 1, pr),
     penalized(v.z, textureLoad(tMask, vec2<i32>(base + 2, p.y), 0).x, id + 2, pr),
     penalized(v.w, textureLoad(tMask, vec2<i32>(base + 3, p.y), 0).x, id + 3, pr));
-  // (As the GLSL scan: strictly larger replaces, so the first of equals stays.)
+  ${chunks ? `textureStore(out0, vec2<i32>(t, rank), q);
+  if (l == 0u) {
+    textureStore(out0, vec2<i32>(64, rank), vec4<f32>(f32(c), 0.0, 0.0, 0.0));
+    textureStore(out0, vec2<i32>(65, rank), vec4<f32>(f32(c * 256) + top.y, 0.0, 0.0, 0.0));
+  }` : `// (As the GLSL scan: strictly larger replaces, so the first of equals stays.)
   var mx = -3e38;
   var at = 0;
   if (q.x > mx) { mx = q.x; at = 4 * t; }
@@ -898,7 +929,7 @@ fn main(@builtin(local_invocation_index) l: u32, @builtin(workgroup_id) w: vec3<
     }
     workgroupBarrier();
   }
-  if (l == 0u) { textureStore(out0, vec2<i32>(c, r), vec4<f32>(bv[0], f32(bi[0]), 0.0, 0.0)); }
+  if (l == 0u) { textureStore(out0, vec2<i32>(c, r), vec4<f32>(bv[0], f32(bi[0]), 0.0, 0.0)); }`}
 }
 `
   return {
@@ -907,9 +938,10 @@ fn main(@builtin(local_invocation_index) l: u32, @builtin(workgroup_id) w: vec3<
     uniforms: [
       { name: "uOutW", type: "int" }, { name: "uLogitRows", type: "int" }, { name: "uHeadSplit", type: "int" }, { name: "uHeadStride", type: "int" },
       { name: "uPenaltyRow0", type: "int" }, { name: "uAllowedEnabled", type: "int" }, { name: "uAllowedWidth", type: "int" }, { name: "uAllowedRows", type: "int" },
-      { name: "uAllowedStride", type: "int" }, { name: "uPenalty", type: "float" }, { name: "uPresencePenalty", type: "float" }
+      { name: "uAllowedStride", type: "int" }, { name: "uPenalty", type: "float" }, { name: "uPresencePenalty", type: "float" },
+      ...(chunks ? [{ name: "uCount", type: "int" as const }] : [])
     ],
-    groups: (rect) => [rect.width, rect.height]
+    groups: (rect) => chunks ? [chunks, 1] : [rect.width, rect.height]
   }
 }
 

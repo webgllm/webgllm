@@ -124,3 +124,37 @@ test("top-k with the unmasked candidates too frees the masked readback when the 
   await assert.rejects(engine.pick(0, 1, 1, 1, [], false, 0, 0, true), /unmasked read failed/)
   assert.deepEqual(live, { buffers: 0, syncs: 0 })
 })
+
+test("one WebGPU row gathers by chunk rank, including both sides of an allowed mask", async () => {
+  const { engine } = fakeEngine()
+  Object.assign(engine, { pickSpecs: new Map(), allowedEnabled: true, allowedRows: 1 })
+  const passes: string[][] = []
+  const flags: number[] = []
+  Object.assign(engine.gpu, {
+    nativeProgram: (spec: unknown) => spec,
+    run: ({ program, uniforms, rect }: {
+      program: { inputs?: { name: string }[]; groups: (rect: unknown) => number[] }
+      uniforms: { uAllowedEnabled: { int: number }; uCount: { int: number } }
+      rect: { width: number; height: number }
+    }) => {
+      const inputs = program.inputs?.map(input => input.name) ?? []
+      passes.push(inputs)
+      if (inputs.includes("uMax")) {
+        flags.push(uniforms.uAllowedEnabled.int)
+        assert.equal(uniforms.uCount.int, 2)
+        assert.deepEqual([rect.width, rect.height], [66, 2])
+        // Four input chunks compete for the two result rows.
+        assert.deepEqual(program.groups(rect), [4, 1])
+      }
+    },
+    readStart: () => async () => new Float32Array(2 * 66 * 4),
+    readNow: async () => new Float32Array(4 * 66 * 4)
+  })
+  await engine.pick(0, 1, 2, 1, [], false, 0, 0, true)
+  assert.equal(passes.length, 4)
+  assert.deepEqual(flags, [0, 1])
+  passes.length = 0
+  await engine.pick(0, 2, 2, 1, [])
+  assert.equal(passes.length, 4)
+  assert.deepEqual(flags, [0, 1])
+})
