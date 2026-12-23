@@ -129,3 +129,65 @@ test("short prompt calibration needs a win in both orders and reuses either resu
     assert.deepEqual(calls, [])
   }
 })
+
+test("slow short prompts sample real forwards once in both orders, separately by batch count", async t => {
+  let now = 0
+  t.mock.method(performance, "now", () => now)
+  for (const [cost, win] of [[2, true], [4, false], [5, false]] as const) {
+    const batches: number[] = []
+    let waits = 0
+    const engine = Object.assign(Object.create(Engine.prototype), {
+      gpu: { nativeProgram() {}, expectedFrameMs: 16, finish: async () => { waits++ } },
+      position: 0, contextLength: 1024, capacity: 64, batchSize: 512, guessAt: null,
+      tuned: { splitPrompt: false, submissionMs: 120 }, shortTimings: new Map(),
+      forwardBatch: async (tokens: number[]) => {
+        batches.push(tokens.length)
+        now += tokens.length <= 8 ? cost : 12
+        return tokens.length - 1
+      }
+    }) as Engine
+    const run = async (n: number, expected: number[], prompt = true) => {
+      batches.length = 0
+      const row = await engine.forwardHidden(Array(n).fill(0), { prompt })
+      assert.equal(row, expected.at(-1)! - 1)
+      assert.deepEqual(batches, expected)
+    }
+    await run(19, [19])
+    await run(19, [19], false)
+    await run(15, [15])
+    await run(24, [8, 8, 8])
+    await run(19, [8, 8, 3])
+    await run(17, [17])
+    await run(20, win ? [8, 8, 4] : [20])
+    await run(16, [8, 8])
+    await run(8, [8])
+    await run(25, [25])
+    assert.equal(waits, 6)
+  }
+})
+
+test("short prompt timing leaves fast pipelines, WebGL, long contexts and full rows alone", async () => {
+  const calls: number[] = []
+  const gpu = { nativeProgram() {}, expectedFrameMs: 16, finish: async () => assert.fail("unexpected timing fence") }
+  const state = {
+    gpu: {} as Partial<typeof gpu>,
+    position: 0, contextLength: 1024, capacity: 64, batchSize: 512, guessAt: null,
+    tuned: { splitPrompt: false, submissionMs: 120 }, shortTimings: new Map<number, number[]>(),
+    forwardBatch: async (tokens: number[]) => {
+      calls.push(tokens.length)
+      return tokens.length - 1
+    }
+  }
+  const engine = Object.assign(Object.create(Engine.prototype), state) as Engine
+  const prompt = Array(19).fill(0)
+  await engine.forwardHidden(prompt, { prompt: true })
+  Object.assign(engine, { gpu })
+  state.tuned.submissionMs = 32
+  await engine.forwardHidden(prompt, { prompt: true })
+  state.tuned.submissionMs = 120
+  await engine.forwardHidden(prompt, { prompt: true, fullRows: true })
+  Object.assign(engine, { position: 513 })
+  await engine.forwardHidden(prompt, { prompt: true })
+  assert.equal(state.shortTimings.size, 0)
+  assert.deepEqual(calls, [19, 19, 19, 19])
+})

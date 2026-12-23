@@ -1043,6 +1043,9 @@ export class Engine {
   private bytes: boolean
   private ringCache: boolean
   private layers: Array<GpuLayer> = []
+  // At most two samples per path and batch count. Keep the decision local
+  // to this loaded engine, independent of prompt contents and KV state.
+  private shortTimings = new Map<number, number[]>()
   private embedding!: GpuMatrix
   private quadMatmuls: boolean
   /**
@@ -8215,8 +8218,27 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
     let start = 0
     // Keep checkpoint boundaries and full-row reads intact. Only split
     // the work inside a single prompt step, never the snapshot plan.
-    const split = options.prompt && !fullRows && this.tuned.splitPrompt &&
-      tokens.length > SPLIT_ROWS && tokens.length <= SHORT_PROMPT_ROWS
+    const short = options.prompt && !fullRows && tokens.length > SPLIT_ROWS && tokens.length <= SHORT_PROMPT_ROWS
+    let split = short && this.tuned.splitPrompt
+    let sample: number[] | undefined
+    // A brief warm-up can overestimate the cost of small batches. On slow
+    // pipelines compare real short forwards in both orders, without running
+    // extra tokens. Distinguish two batches from three. Long contexts can
+    // make attention dominate, so leave them out of this comparison.
+    if (short && this.tuned.splitPrompt === false && "nativeProgram" in this.gpu &&
+        (this.tuned.submissionMs ?? 0) > this.gpu.expectedFrameMs * 2 && this.position <= this.batchSize) {
+      const count = Math.ceil(tokens.length / SPLIT_ROWS)
+      let times = this.shortTimings.get(count)
+      if (!times) this.shortTimings.set(count, (times = []))
+      if (times.length < 4) {
+        sample = times
+        split = times.length === 1 || times.length === 2
+      } else {
+        const whole = [times[0], times[3]], parts = [times[1], times[2]]
+        split = replaces(parts, whole, Math.min(0.8, keepMargin([whole, parts])))
+      }
+    }
+    const timingStart = sample ? performance.now() : 0
     const sizes = split
       ? Array.from({ length: Math.ceil(tokens.length / SPLIT_ROWS) }, (_, i) => Math.min(SPLIT_ROWS, tokens.length - i * SPLIT_ROWS))
       : this.batchSizes(tokens.length)
@@ -8225,6 +8247,10 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       start += size
       const batch = Array.from({ length: size }, (_, i) => tokens[from + i])
       last = await this.forwardBatch(batch, undefined, undefined, undefined, fullRows)
+    }
+    if (sample) {
+      await this.gpu.finish()
+      sample.push(performance.now() - timingStart)
     }
     return last
   }

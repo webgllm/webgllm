@@ -288,15 +288,16 @@ export class GuessPolicy {
   }
 
   /**
-   * For slow steps, get about 4 ms ahead while the draw comes back.
-   * More than that makes a wrong guess expensive. Keep the full overlap
+   * Start the next token while the draw comes back. Use the largest
+   * tested overlap (4 or 8 ms) that fits in a quarter of a typical hit.
+   * Too little can leave the GPU idle on slower steps. Keep full overlap
    * on fast steps and until we have timings from this reply.
    */
   lookahead() {
     if (this.hits.length < 5) return
     const ms = this.median(this.hits)
     if (ms < 16) return
-    return 4 / ms
+    return (ms >= 32 ? 8 : 4) / ms
   }
 
   private median(xs: number[]) {
