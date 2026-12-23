@@ -208,9 +208,9 @@ test("a context too small for the startup checks fails before the GPU is touched
 /**
  * forwardBatch on one attention layer with a GPU that only tracks what each
  * texture holds: `project` writes a split matmul's partials for a few rows,
- * else the pair tensor. Returns what the qkvg probe read.
+ * else the pair tensor.
  */
-async function probedQkvg(rows: number) {
+function attentionHarness() {
   type Tex = { id: number; width: number; height: number; holds?: string }
   let ids = 0
   const tex = (): Tex => ({ id: ++ids, width: 64, height: 64 })
@@ -288,6 +288,11 @@ async function probedQkvg(rows: number) {
       return typeof real === "function" ? real : undefined
     }
   })
+  return { engine, gpu, layer }
+}
+
+async function probedQkvg(rows: number) {
+  const { engine } = attentionHarness()
   let seen: string | undefined
   const forwardBatch = Reflect.get(Engine.prototype, "forwardBatch") as (...a: unknown[]) => Promise<number>
   await forwardBatch.call(engine, Array(rows).fill(1), async (_l: number, name: string, read: () => Promise<{ data: { holds?: string } }>) => {
@@ -299,4 +304,28 @@ async function probedQkvg(rows: number) {
 test("the attention probe reads the q|k|v|gate projection the GPU computed, split or not", async () => {
   // (A short probe, for a small context, takes the split matmul.)
   for (const rows of [1, 8, 9, 40]) assert.equal(await probedQkvg(rows), "qkvg", `${rows} rows`)
+})
+
+test("a WebGPU guess submits at the paced boundaries and once at the end", async () => {
+  const run = async (webgpu: boolean, guess: boolean, layers = 2, reads = 1024) => {
+    const { engine, gpu, layer } = attentionHarness()
+    const calls: string[] = []
+    engine.layers = Array(5).fill(layer)
+    Object.assign(gpu, {
+      ...(webgpu && { nativeProgram: () => ({}) }),
+      groupsDecode: false, decodeLayers: layers, readsPerSlice: reads,
+      pace: async () => { calls.push("pace") },
+      flush: () => { calls.push("flush") }
+    })
+    if (guess) await Reflect.get(Engine.prototype, "forwardGuess").call(engine)
+    else await Reflect.get(Engine.prototype, "forwardBatch").call(engine, [1, 2])
+    return calls
+  }
+  assert.deepEqual(await run(true, true), ["pace", "pace", "flush"])
+  assert.deepEqual(await run(true, true, 8), ["flush"])
+  assert.deepEqual(await run(true, true, 0), Array(5).fill("flush"))
+  assert.deepEqual(await run(true, true, 2, 0), Array(5).fill("flush"))
+  const perLayer = ["flush", "pace", "flush", "flush", "pace", "flush"]
+  assert.deepEqual(await run(false, true), [...perLayer, "flush"])
+  assert.deepEqual(await run(true, false), perLayer)
 })

@@ -9355,6 +9355,9 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
     // Only the last row's logits are asked for (see lastRowOnly).
     const lastRowOnly = TUNING.lastRowOnly > 0 && rows > SPLIT_ROWS && !probe && !fullRows
     this.lastRowOnly = lastRowOnly
+    // A WebGPU guess runs ahead of the CPU, with forwardGuess flushing
+    // its last layer. Let the adaptive fences submit the groups in between.
+    const groupGuess = idsOnGpu && "nativeProgram" in this.gpu
     for (let i = 0; i < this.layers.length; i++) {
       const layer = this.layers[i]
       const groupEnd = i > 0 && decodeLayers > 0 &&
@@ -9363,7 +9366,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       else {
         if (groupEnd) await this.gpu.pace(2, true, 0, decodeLayers)
         // Grouped decode's fence flushes its own layers.
-        if ((!this.gpu.groupsDecode || decodeLayers <= 0 || this.gpu.readsPerSlice <= 0) &&
+        if (((!groupGuess && !this.gpu.groupsDecode) || decodeLayers <= 0 || this.gpu.readsPerSlice <= 0) &&
           TUNING.flushLayers > 0 && i > 0 && i % TUNING.flushLayers === 0)
           this.gpu.flush()
       }
