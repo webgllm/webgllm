@@ -213,13 +213,20 @@ test("native prompt rows are timed once in both orders on the feed-forward down 
     })
     return { engine, seen }
   }
-  // First use can compile a program. Discard it for both candidates.
-  for (const [a, b, expected] of [[90, 95, 2], [90, 102, 1], [99, 99, 1]] as const) {
-    const { engine, seen } = probe([300, 600, 100, a, b, 100])
+  // The first two rounds warm both orders. A split vote repeats only
+  // the order in which the challenger failed to clear the margin.
+  for (const [costs, retry, expected] of [
+    [[100, 90, 95, 100], [], 2],
+    [[100, 99, 99, 100], [], 1],
+    [[100, 90, 102, 100, 99, 100], [2, 1], 1],
+    [[100, 90, 102, 100, 94, 100], [2, 1], 2],
+    [[100, 105, 90, 100, 100, 93], [1, 2], 2]
+  ] as const) {
+    const { engine, seen } = probe([300, 600, 130, 105, ...costs])
     await engine.measurePromptRows()
     assert.equal(engine.tuned.gemmRowGroups, expected)
     await engine.measurePromptRows()
-    assert.deepEqual(seen, [1, 2, 1, 2, 2, 1])
+    assert.deepEqual(seen, [1, 2, 2, 1, 1, 2, 2, 1, ...retry])
   }
   for (const skip of [
     { f16: null }, { f16: {} }, { layers: [] }, { contextLength: 8 }, { capacity: 8 },

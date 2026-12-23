@@ -4533,13 +4533,23 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
         delete this.tuned.gemmRowGroups
       }
     }
-    // Exclude compilation and first use, then require a win in both orders.
+    // First use compiles each layout. On a cold GPU the next pair still
+    // runs at changing clocks. Warm both orders before comparing them.
     await sample(1)
     await sample(2)
-    const single = [await sample(1)]
-    const double = [await sample(2), await sample(2)]
-    single.push(await sample(1))
-    this.tuned.gemmRowGroups = replaces(double, single, 0.98) ? 2 : 1
+    await sample(2)
+    await sample(1)
+    const wins = async (reverse: boolean) => {
+      const first = await sample(reverse ? 2 : 1)
+      const second = await sample(reverse ? 1 : 2)
+      return reverse ? first < second * 0.98 : second < first * 0.98
+    }
+    // A stall in one round can hide a small gain. Retry only the losing
+    // order on a split decision. Two groups still have to win both ways.
+    const forward = await wins(false)
+    const reverse = await wins(true)
+    const useTwo = forward === reverse ? forward : await wins(forward)
+    this.tuned.gemmRowGroups = useTwo ? 2 : 1
   }
 
   /**
