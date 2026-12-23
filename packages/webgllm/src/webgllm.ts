@@ -123,10 +123,26 @@ export type DownloadModelOptions = {
 }
 
 export type RequestOptions = {
+  /** Set false to wait for the sampler before running the next token. Prompt lookup is independent. */
+  pipeline?: boolean
+  /** Target average writing rate (at least 1 token/s). Unlimited by default. */
+  targetTokensPerSecond?: number
   /** Aborting rejects with an AbortError and stops the generation. */
   signal?: AbortSignal
   /** The model's load progress, when this call loads it. */
   onProgress?: (progress: LoadProgress) => void
+}
+
+function configureDecode(generate: CompletionPlan["generate"], { pipeline, targetTokensPerSecond }: RequestOptions) {
+  if (pipeline !== undefined) {
+    if (typeof pipeline !== "boolean") throw new TypeError("pipeline must be a boolean.")
+    generate.pipeline = pipeline
+  }
+  if (targetTokensPerSecond !== undefined) {
+    if (!Number.isFinite(targetTokensPerSecond) || targetTokensPerSecond < 1)
+      throw new RangeError("targetTokensPerSecond must be a finite number of at least 1.")
+    generate.targetTokensPerSecond = targetTokensPerSecond
+  }
 }
 
 const LEVELS: Record<LogLevel, number> = { debug: 0, info: 1, warn: 2, error: 3, silent: 4 }
@@ -426,6 +442,7 @@ class Completions {
     const since = named === undefined ? undefined : this.pool.unloadMark(named)
     if (named !== undefined && !knownModelMeta(named)) await resolveModel(named, signal)
     const plan = planCompletion(body)
+    configureDecode(plan.generate, options)
     if (this.llm.promptCacheBytes !== undefined) plan.generate.promptCacheBytes = this.llm.promptCacheBytes
     if (this.llm.promptCacheDiskBytes !== undefined) plan.generate.promptCacheDiskBytes = this.llm.promptCacheDiskBytes
     if (!this.pool.isLoaded(plan.model)) this.llm.checkSupport()
@@ -678,6 +695,7 @@ class TextCompletions {
     const since = named === undefined ? undefined : this.pool.unloadMark(named)
     if (named !== undefined && !knownModelMeta(named)) await resolveModel(named, signal)
     const plan = planTextCompletion(body)
+    configureDecode(plan.generate, options)
     if (!this.pool.isLoaded(plan.model)) this.llm.checkSupport()
     const end = await this.pool.turn(signal)
     try {

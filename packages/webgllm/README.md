@@ -40,6 +40,8 @@ await webgllm.loadModel("unsloth/Qwen3.5-2B-GGUF", {
 
 `loadModel` is optional: `create()` loads its model on demand, and takes `{ onProgress }` in its second argument for that case. `downloadModel(model)` fetches the files without loading them.
 
+To give the GPU breaks during longer replies, pass `{ targetTokensPerSecond: 24 }` as the second argument to chat or text `create()`. The rate is an average target, and batches can arrive together. Add `pipeline: false` to wait for the sampler before computing the next token. This avoids wasted guesses on unpredictable text and can slow down predictable text. Prompt lookup still runs. By default generation is unpaced and the worker can guess ahead.
+
 ### Events
 
 ```ts

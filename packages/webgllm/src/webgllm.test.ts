@@ -930,3 +930,18 @@ test("a call's tags as the worker posts them (special offsets) reach the reader,
   assert.equal(text.choices[0]?.message.content, posts.map((p) => p.text).join(""))
   assert.equal(text.choices[0]?.message.tool_calls, undefined)
 })
+
+test("decode options are per request for both chat and raw completions", async () => {
+  const { llm: client, workers } = llm({ reply: () => ({ tokens: ["Hello"] }) })
+  const chat = { model: LFM2, messages: hi }
+  const raw = { model: LFM2, prompt: "hi" }
+  for (const targetTokensPerSecond of [0, -1, NaN, Infinity, 0.5])
+    await assert.rejects(client.chat.completions.create(chat, { targetTokensPerSecond }), /targetTokensPerSecond/)
+  await assert.rejects(client.completions.create(raw, { pipeline: 1 as never }), /pipeline/)
+  const options = { pipeline: false, targetTokensPerSecond: 24 }
+  await collect(await client.chat.completions.create({ ...chat, stream: true }, options))
+  await client.completions.create(raw, options)
+  await client.chat.completions.create(chat)
+  const requests = workers.of(LFM2)!.generations()
+  assert.deepEqual(requests.map(r => [r.pipeline, r.targetTokensPerSecond]), [[false, 24], [false, 24], [undefined, undefined]])
+})
