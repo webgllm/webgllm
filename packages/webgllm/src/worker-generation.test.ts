@@ -414,6 +414,17 @@ const callText = "<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n<
 const blocksEnd = (mask: Uint32Array | null) => !!mask && (mask[EOS >>> 5] & (1 << (EOS & 31))) === 0
 const allows = (mask: Uint32Array | null, token: number) => !mask || (mask[token >>> 5] & (1 << (token & 31))) !== 0
 
+test("offering tools only indexes the vocabulary when a call needs it", async (t) => {
+  for (const call of [false, true]) {
+    const s = scripted(call ? CALL : [id("Hello")])
+    const bytes = t.mock.method(s.model.tokenizer, "tokenBytes")
+    await s.generate(request({ tools: [weather] }))
+    assert.equal(text(s.messages), call ? callText : "Hello")
+    // " more" is in the vocabulary, never in either reply.
+    assert.equal(bytes.mock.calls.some(({ arguments: [token] }) => token === id(" more")), call)
+  }
+})
+
 test("a named tool's call is written in the model's format, held to that tool, and read from the text", async () => {
   const s = scripted([...CALL])
   await s.generate(request({ tools: [weather], toolChoice: { name: "get_weather" } }))

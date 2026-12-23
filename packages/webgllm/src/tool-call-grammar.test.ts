@@ -252,6 +252,29 @@ test("XML: a call to an offered tool, required parameters first, strings raw, ot
   assert.ok(allowed(one.mask(), EOS) && !allowed(one.mask(), "x".charCodeAt(0)))
 })
 
+test("XML: a split parameter close checks what follows its final newline", async () => {
+  const end = "\n</parameter>\n"
+  for (let cut = 1; cut < end.length; cut++) {
+    const rest = end.slice(cut)
+    const extra = [rest + "</function>\n", rest + "x", "x" + end + "x", "x" + end + "</function>\n"]
+    const vocab = callVocab({
+      ...tokenizer,
+      tokenBytes: (id) => extra[id - 500] ? new TextEncoder().encode(extra[id - 500]) : tokenizer.tokenBytes(id)
+    })
+    const g = new ToolCallGrammar({
+      format: "lfm3", tools: [weather], parallel: true, vocab, start: START, end: END, eog: [EOS],
+      think: THINK, thinkEnd: THINK_END, startsInThinking: false, json: async () => digits()
+    })
+    g.observe(START)
+    await write(g, ["\n<function=", "get_weather", ">\n", "<parameter=", "city", ">", "Oslo", end.slice(0, cut)])
+    await g.ready()
+    const mask = g.mask()
+    assert.deepEqual(extra.map((_, i) => allowed(mask, 500 + i)), [true, false, false, true])
+    assert.ok(allowed(mask, idOf("Oslo")) && !allowed(mask, END))
+    await write(g, [500, END, EOS])
+  }
+})
+
 test("XML: a string value needn't start with a newline; a JSON value does (llama.cpp's grammar)", async () => {
   const g = grammar("lfm3")
   g.observe(START)

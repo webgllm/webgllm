@@ -1332,7 +1332,7 @@ async function generate(request: GenerateRequest) {
       restricted: toolPlan.callable !== undefined,
       // Unset, as llama.cpp defaults it: whether the template writes a turn's second call.
       parallel: request.parallelToolCalls ?? tokenizer.writesParallelToolCalls(),
-      vocab: callVocab(tokenizer),
+      get vocab() { return callVocab(tokenizer) },
       start: callStart,
       end: callEnd,
       eog: [...tokenizer.endOfGeneration],
