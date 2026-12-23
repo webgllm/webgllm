@@ -5421,11 +5421,14 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
         : 1
       const bits = w.bits === 8 ? 8 : 4
       const zeros = w.packed
-      const key = `${normed} ${format} ${lanes} ${bits} ${zeros}`
+      // A thread can take all four outputs when the batch provides
+      // enough parallel work. Pairs still win for very short batches.
+      const whole = lanes > 1 && bits === 4 && rows >= 4
+      const key = `${normed} ${format} ${lanes} ${bits} ${zeros} ${whole}`
       let spec = this.bufferSpecs.get(key)
       if (!spec)
         this.bufferSpecs.set(key, (spec = lanes > 1
-          ? bufferPairs({ normed, lanes, format, bits, zeros })
+          ? bufferPairs({ normed, lanes, format, bits, zeros, whole })
           : bufferMatvec({ normed, wg: TUNING.bufferMatvecThreads, format, bits, zeros })))
       this.gpu.run({
         name: "matmul",

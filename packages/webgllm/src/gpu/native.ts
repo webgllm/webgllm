@@ -1295,12 +1295,13 @@ ${rms ? `    var s = vec4<f32>(0.0);
 }
 
 /**
- * bufferMatvec's work as split partial sums, a slice a lane (TUNING.bufferPairs): a thread a row pair (rows p, p + 2)
- * and block, `lanes` of them over K a row group, so that neighbouring threads
- * read neighbouring 16-byte words; a workgroup of 64 threads holds 32 / lanes
- * row groups (x) of one token (y). Neighbours on neighbouring words reads a
- * Pixel 10 Pro's buffers at ~30 GB/s where its byte texels gave ~19, and an M3
- * Ultra's past 800 where texels gave ~360; an iPhone's alike. Row r's block
+ * bufferMatvec's work as split partial sums, one K-slice per lane.
+ * A lane takes a group of four output rows. Two threads take a pair
+ * each (p, p + 2), or one thread takes the whole group for a 4-bit
+ * batch. A workgroup of 64 threads holds 32 / lanes or 64 / lanes row
+ * groups (x) of one token (y). With paired rows, neighbouring threads
+ * read neighbouring words at ~30 GB/s on a Pixel 10 Pro (byte texels
+ * gave ~19) and over 800 on an M3 Ultra (texels gave ~360). Row r's block
  * is 16 bytes: byte i of word w holds weight 4w + i in its low nibble and
  * 16 + 4w + i in its high one (unpack4x8unorm splits them); zero points are
  * 8. `normed`: "weights" reads the f32 residual times the norm weights
@@ -1308,10 +1309,18 @@ ${rms ? `    var s = vec4<f32>(0.0);
  * either way each slice is times the row's 1 / RMS, from uR's partial sums of
  * squares (kernels.ts's matmulSplitRgba4 alike).
  */
-export function bufferPairs(o: { normed: false | "weights" | "prescaled"; lanes: number; format: "rgba16float" | "rgba32float"; bits?: 4 | 8; zeros?: boolean }): NativeSpec {
+export function bufferPairs(o: { normed: false | "weights" | "prescaled"; lanes: number; format: "rgba16float" | "rgba32float"; bits?: 4 | 8; zeros?: boolean; whole?: boolean }): NativeSpec {
   const weights = o.normed === "weights"
   const rms = !!o.normed
-  const T = 2 * o.lanes
+  // With multiple tokens there are enough workgroups for a thread to
+  // write all four rows itself. This shares the activation loads between
+  // the two pairs and eliminates their workgroup exchange and barrier.
+  const whole = o.whole && o.bits !== 8
+  const offsets = whole ? [0, 1, 2, 3] : [0, 2]
+  const dots = offsets.map((r) =>
+    `rd(bW[base + kb * 4${r ? ` + ${r}` : ""}], A0, A1, A2, A3, A4, A5, A6, A7)`
+  ).join(", ")
+  const T = whole ? o.lanes : 2 * o.lanes
   const G = 64 / T
   const A = weights
     ? Array.from({ length: 8 }, (_, j) => `      let A${j} = textureLoad(tA, vec2<i32>(kb * 8 + ${j}, m), 0) * textureLoad(tNorm, vec2<i32>(kb * 8 + ${j}, 0), 0);`).join("\n")
@@ -1327,7 +1336,7 @@ ${weights ? "@group(0) @binding(3) var tNorm: texture_2d<f32>;" : ""}
 ${rms ? `@group(0) @binding(${weights ? 4 : 3}) var tR: texture_2d<f32>;` : ""}
 @group(0) @binding(${2 + (weights ? 1 : 0) + (rms ? 1 : 0) + 1}) var<storage, read> bW: array<vec4<u32>>;
 @group(0) @binding(${2 + (weights ? 1 : 0) + (rms ? 1 : 0) + 2}) var out0: texture_storage_2d<${o.format}, write>;
-var<workgroup> pairs: array<vec2<f32>, 64>;
+${whole ? "" : "var<workgroup> pairs: array<vec2<f32>, 64>;"}
 fn lo(w: vec4<u32>) -> vec4<f32> { return vec4<f32>(unpack2x16float(w.x), unpack2x16float(w.y)); }
 fn hi(w: vec4<u32>) -> vec4<f32> { return vec4<f32>(unpack2x16float(w.z), unpack2x16float(w.w)); }
 fn rd(q: vec4<u32>, A0: vec4<f32>, A1: vec4<f32>, A2: vec4<f32>, A3: vec4<f32>, A4: vec4<f32>, A5: vec4<f32>, A6: vec4<f32>, A7: vec4<f32>) -> f32 {
@@ -1342,16 +1351,16 @@ fn rd8(q0: vec4<u32>, q1: vec4<u32>, A0: vec4<f32>, A1: vec4<f32>, A2: vec4<f32>
 @compute @workgroup_size(64)
 fn main(@builtin(local_invocation_index) l: u32, @builtin(workgroup_id) w: vec3<u32>) {
   let t = i32(l % ${T}u);
-  let lane = t / 2;
-  let p = t % 2;
+${whole ? `  let lane = t;` : `  let lane = t / 2;
+  let p = t % 2;`}
   let g = i32(w.x) * ${G} + i32(l / ${T}u);
   let m = i32(w.y);
   let live = g < u.groups;
   let col = g / u.h;
   let gr = g - col * u.h;
-  let base = (gr * u.width + col * u.rowTexels) / 4${o.bits === 8 ? "" : " + p"};
+  let base = (gr * u.width + col * u.rowTexels) / 4${whole || o.bits === 8 ? "" : " + p"};
   let sx = col * u.kb;
-  var acc = vec2<f32>(0.0);
+  var acc = vec${offsets.length}<f32>(0.0);
   if (live) {
     for (var kb = lane; kb < u.kb; kb += ${o.lanes}) {
 ${A}
@@ -1360,25 +1369,27 @@ ${o.zeros
     ? `      let sz = textureLoad(tS, vec2<i32>(sx + kb, gr), 0);
       let d4 = vec4<f32>(unpack2x16float(sz.x), unpack2x16float(sz.y));
       let z4 = vec4<f32>(unpack2x16float(sz.z), unpack2x16float(sz.w));
-      let z = select(z4.xz, z4.yw, p == 1);`
+      let z = ${whole ? "z4" : "select(z4.xz, z4.yw, p == 1)"};`
     : "      let d4 = textureLoad(tS, vec2<i32>(sx + kb, gr), 0);"}
-      let d = select(d4.xz, d4.yw, p == 1);
+      let d = ${whole ? "d4" : "select(d4.xz, d4.yw, p == 1)"};
 ${o.bits === 8
     ? `      let r0 = base + kb * 8 + 2 * p;
       let r2 = r0 + 4;
       acc += d * vec2<f32>(rd8(bW[r0], bW[r0 + 1], A0, A1, A2, A3, A4, A5, A6, A7), rd8(bW[r2], bW[r2 + 1], A0, A1, A2, A3, A4, A5, A6, A7));`
-    : `      acc += d * (vec2<f32>(rd(bW[base + kb * 4], A0, A1, A2, A3, A4, A5, A6, A7), rd(bW[base + kb * 4 + 2], A0, A1, A2, A3, A4, A5, A6, A7)) - ${o.zeros ? "z" : "8.0"} * sa);`}
+    : `      acc += d * (vec${offsets.length}<f32>(${dots}) - ${o.zeros ? "z" : "8.0"} * sa);`}
     }
   }
 ${rms ? `  var s = vec4<f32>(0.0);
   for (var q = 0; q < u.parts; q++) { s += textureLoad(tR, vec2<i32>(u.rOff + q, m), 0); }
   acc *= inverseSqrt(dot(s, vec4<f32>(1.0)) / f32(u.texels * 4) + u.eps)${o.normed === "prescaled" ? " * 32.0" : ""};` : ""}
-  pairs[l] = acc;
+${whole ? `  if (live) {
+    textureStore(out0, vec2<i32>(g + i32(u.rect.x), m * ${o.lanes} + lane), acc);
+  }` : `  pairs[l] = acc;
   workgroupBarrier();
   if (live && p == 0) {
     let b = pairs[l + 1u];
     textureStore(out0, vec2<i32>(g + i32(u.rect.x), m * ${o.lanes} + lane), vec4<f32>(acc.x, b.x, acc.y, b.y));
-  }
+  }`}
 }`
   return {
     code,
