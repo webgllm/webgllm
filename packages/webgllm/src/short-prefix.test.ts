@@ -13,7 +13,7 @@ function harness(limit = 8, inside = false) {
   let fail = false
   const texture = () => { const t = { width: 1, height: 1, bytes: 4 }; live.add(t); return t }
   Object.defineProperties(engine, { snapshotLimit: { value: limit }, canSaveInside: { value: inside } })
-  Object.assign(engine, { position: 0, guessAt: null, draft: null, layers: [], config: { slidingWindow: 0 }, snapshots, gpu: { delete(t: object) { live.delete(t) } } })
+  Object.assign(engine, { tuned: { shortSplit: null }, position: 0, guessAt: null, draft: null, layers: [], config: { slidingWindow: 0 }, snapshots, gpu: { delete(t: object) { live.delete(t) } } })
   Reflect.set(engine, "copyHidden", texture)
   Reflect.set(engine, "reset", () => { for (const saved of snapshots.values()) Reflect.get(engine, "freeSnapshot").call(engine, saved); snapshots.clear(); engine.position = 0 })
   Reflect.set(engine, "batchSizes", (n: number) => { const out = []; while (n > 576) { out.push(512); n -= 512 }; if (n) out.push(n); return out })
@@ -29,6 +29,30 @@ function harness(limit = 8, inside = false) {
   })
   return { engine, snapshots, calls, live, fail() { fail = true } }
 }
+
+test("splitting a short prompt keeps its final snapshot and preserves in-batch checkpoints", async () => {
+  for (const inside of [false, true]) {
+    const { engine, snapshots } = harness(4, inside)
+    engine.tuned.splitPrompt = true
+    const batches: number[] = []
+    const forward = Reflect.get(engine, "forwardBatch")
+    Reflect.set(engine, "forwardBatch", async (tokens: number[], ...args: unknown[]) => {
+      batches.push(tokens.length)
+      return forward(tokens, ...args)
+    })
+    const cached: number[] = []
+    const prompt = Array.from({ length: 19 }, (_, i) => i)
+    await readPrompt(engine, prompt, 0, cached, inside ? { anchor: 9, observedPrefix: 6 } : {})
+    assert.deepEqual(cached, prompt)
+    assert.equal(engine.position, 19)
+    assert.deepEqual(batches, inside ? [19] : [8, 8, 3])
+    assert.ok(engine.canResume(19))
+    if (inside) {
+      assert.ok(snapshots.get(6)?.prefix)
+      assert.ok(snapshots.get(9)?.anchor)
+    }
+  }
+})
 
 test("a one-off short or long request retains original forwards and allocates no learned state", async () => {
   for (const length of [1, 67, 256, 560, 800, 1800]) {

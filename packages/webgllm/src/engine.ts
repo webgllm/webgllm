@@ -700,6 +700,8 @@ const PACKING_PROBE_PAIRS = 4
 /** See Engine.tuned. */
 export type Tuned = {
   shortSplit: number | null
+  /** Use decode-sized batches for short prompts, timed during WebGPU warm-up. */
+  splitPrompt?: boolean
   streamMatvec?: boolean
   submissionReads?: number
   /** Measured overlap; zero records that larger submissions missed rendering deadlines. */
@@ -957,6 +959,7 @@ const HALF_INT = Uint16Array.from({ length: 256 }, (_, n) => {
 
 /** Batches this small split their matmuls along K (see TUNING). */
 const SPLIT_ROWS = 8
+const SHORT_PROMPT_ROWS = 3 * SPLIT_ROWS
 /** A few rows' selector reads the streams divided by this (halves' range), as the add's prescaled input is. */
 const STREAM_PRESCALE = 32
 /** Per-layer table rows kept after they're read (24 KB each for Raon-1 nano). */
@@ -2169,6 +2172,7 @@ export class Engine {
       if (forwards) this.reset()
       picked = {
         matvec,
+        splitPrompt: before.splitPrompt,
         shortSplit,
         f16Matmul,
         f16Pack,
@@ -4471,6 +4475,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
           this.gpu.deferPipelines = false
           await this.gpu.settlePipelines()
         }
+        if (!options.shortOnly) await this.measureShortPrompt()
         // Full draft batches' pipelines go on compiling after the load (the
         // next forward waits for any still compiling): awaited here they
         // cost a Pixel 10 Pro 330 ms more load; left to its first draft
@@ -4492,6 +4497,37 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       this.work = null
       this.reset()
     }
+  }
+
+  /**
+   * A short prompt (often the part after cached tools) can spend longer
+   * unpacking weights for a matrix multiply than reading them directly
+   * several times. Compare on the warm-up layers, at the longest prompt
+   * we would split. Both orders must win. Cache the decision with tuning.
+   */
+  private async measureShortPrompt() {
+    if (this.tuned.splitPrompt !== undefined || this.capacity < SHORT_PROMPT_ROWS ||
+        this.contextLength < SHORT_PROMPT_ROWS || this.config.linear || this.config.streams ||
+        this.config.perLayer || !this.layers.every(layer => layer.gateUp.stored)) return
+    const tokens = new Array<number>(SHORT_PROMPT_ROWS).fill(0)
+    const sample = async (split: boolean) => {
+      this.reset()
+      await this.gpu.finish()
+      const start = performance.now()
+      const size = split ? SPLIT_ROWS : tokens.length
+      for (let i = 0; i < tokens.length; i += size)
+        await this.forwardBatch(tokens.slice(i, i + size), undefined)
+      await this.gpu.finish()
+      return performance.now() - start
+    }
+    // The first use can compile a variant, so exclude it for both paths.
+    await sample(false)
+    await sample(true)
+    const whole = [await sample(false)]
+    const split = [await sample(true), await sample(true)]
+    whole.push(await sample(false))
+    this.tuned.splitPrompt = replaces(split, whole, keepMargin([whole, split]))
+    this.reset()
   }
 
   /** A full draft batch, plain and with chunked attention, its rows read both ways with a guess (see warmUp). */
@@ -8116,6 +8152,8 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
     tokens: ArrayLike<number>,
     options: {
       draft?: boolean
+      /** Only the last hidden row of this prompt step will be read. */
+      prompt?: boolean
       /** Retain all final hidden rows for a calibration checksum. */
       fullRows?: boolean
       /**
@@ -8174,7 +8212,14 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
     }
     let last = 0
     let start = 0
-    for (const size of this.batchSizes(tokens.length)) {
+    // Keep checkpoint boundaries and full-row reads intact. Only split
+    // the work inside a single prompt step, never the snapshot plan.
+    const split = options.prompt && !fullRows && this.tuned.splitPrompt &&
+      tokens.length > SPLIT_ROWS && tokens.length <= SHORT_PROMPT_ROWS
+    const sizes = split
+      ? Array.from({ length: Math.ceil(tokens.length / SPLIT_ROWS) }, (_, i) => Math.min(SPLIT_ROWS, tokens.length - i * SPLIT_ROWS))
+      : this.batchSizes(tokens.length)
+    for (const size of sizes) {
       const from = start
       start += size
       const batch = Array.from({ length: size }, (_, i) => tokens[from + i])

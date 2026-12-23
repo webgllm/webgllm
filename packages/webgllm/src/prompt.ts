@@ -251,6 +251,7 @@ export async function readPrompt(
     const observed = options.checkpoints === false || engine.snapshotLimit < 2 ? undefined : options.observedPrefix
     const prefixAt = observed !== undefined && observed > i - size && observed < i ? observed - (i - size) : undefined
     row = await engine.forwardHidden(batch, {
+      prompt: true,
       ...(saveAt !== undefined && { saveAt }),
       ...(prefixAt !== undefined && { prefixAt })
     })

@@ -80,3 +80,52 @@ test("tuning's token forwards stay inside a small context: a stretch holds no mo
     }
   }
 })
+
+test("only a short prompt with a measured win is split, preserving token order and the last row", async () => {
+  const batches: number[][] = []
+  const engine = Object.assign(Object.create(Engine.prototype), {
+    gpu: {}, contextLength: 256, capacity: 64, position: 0, guessAt: null, tuned: { splitPrompt: true },
+    forwardBatch: async (tokens: number[]) => {
+      batches.push(tokens)
+      return tokens.length - 1
+    }
+  }) as Engine
+  const check = async (n: number, expected: number[], options = { prompt: true }) => {
+    batches.length = 0
+    const tokens = Array.from({ length: n }, (_, i) => i)
+    const row = await engine.forwardHidden(tokens, options)
+    assert.deepEqual(batches.map(batch => batch.length), expected)
+    assert.deepEqual(batches.flat(), tokens)
+    assert.equal(row, expected.at(-1)! - 1)
+  }
+  await check(8, [8])
+  await check(9, [8, 1])
+  await check(19, [8, 8, 3])
+  await check(24, [8, 8, 8])
+  await check(25, [25])
+  await check(19, [19], { prompt: false })
+  engine.tuned.splitPrompt = false
+  await check(19, [19])
+})
+
+test("short prompt calibration needs a win in both orders and reuses either result", async (t) => {
+  let now = 0
+  t.mock.method(performance, "now", () => now)
+  for (const [cost, win] of [[2, true], [4, false], [5, false]] as const) {
+    const calls: number[] = []
+    const probe = Object.assign(Object.create(Engine.prototype), {
+      contextLength: 24, capacity: 64, config: {}, layers: [{ gateUp: { stored: {} } }], tuned: {},
+      gpu: { finish: async () => undefined }, reset() {},
+      forwardBatch: async (tokens: number[]) => {
+        calls.push(tokens.length)
+        now += tokens.length === 8 ? cost : 12
+      }
+    })
+    await probe.measureShortPrompt()
+    assert.equal(probe.tuned.splitPrompt, win)
+    assert.deepEqual(calls, [24, 8, 8, 8, 24, 8, 8, 8, 8, 8, 8, 24])
+    calls.length = 0
+    await probe.measureShortPrompt()
+    assert.deepEqual(calls, [])
+  }
+})
