@@ -65,6 +65,20 @@ describe("lookupDraft", () => {
     assert.deepEqual(lookupDraft([1, 2, 3, 1, 2, 3], 0), [])
   })
 
+  test("a single replacement can resume a long match, with the usual draft limit", () => {
+    const edited = [1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4, 42]
+    assert.deepEqual(lookupDraft(edited, 2, 2), [])
+    assert.deepEqual(lookupDraft(edited, 2, 2, 32, 4), [6, 7])
+    assert.deepEqual(lookupDraft(edited, 0, 2, 32, 4), [])
+    assert.deepEqual(lookupDraft(edited, 2, 2, 32, 5), [])
+    assert.deepEqual(lookupDraft([...edited, 43], 2, 2, 32, 4), [])
+  })
+
+  test("a direct match wins over resuming the passage before the last token", () => {
+    const tokens = [1, 2, 3, 4, 5, 6, 7, 4, 42, 9, 10, 1, 2, 3, 4, 42]
+    assert.deepEqual(lookupDraft(tokens, 2, 2, 32, 4), [9, 10])
+  })
+
   test("drafts stop at the end of the text", () => {
     assert.deepEqual(lookupDraft([1, 2, 1, 2], 8, 2), [1, 2])
   })

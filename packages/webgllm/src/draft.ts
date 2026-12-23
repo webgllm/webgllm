@@ -1,9 +1,8 @@
 /**
  * Drafts for speculative decoding by prompt lookup: guesses at the next
  * tokens, taken from the text so far. The engine checks a token and its
- * drafts in one batch, as fast as one token alone (writing is bound by the
- * number of GPU passes, not their width), and keeps the drafts the model
- * agrees with.
+ * drafts in one batch and keeps the drafts the model agrees with.
+ * DraftPolicy measures whether that saves time on this GPU.
  */
 
 /**
@@ -12,15 +11,26 @@
  * equally long ones), or none below `minMatch`. In repeated code, the latest
  * few matching tokens are often another copy's boilerplate. A longer match
  * is likelier to go on, so it drafts more: up to 2^(n−1) tokens after an
- * n-token match, and at most `max`.
+ * n-token match, and at most `max`. During a run of successful drafts,
+ * `resumeMatch` lets the caller try resuming after a one-token edit.
  */
 export function lookupDraft(
   tokens: ArrayLike<number>,
   max: number,
   minMatch = 1,
-  longest = 32
+  longest = 32,
+  resumeMatch = 0
 ): Array<number> {
   const end = tokens.length
+  const direct = lookupAt(tokens, end, max, minMatch, longest)
+  if (direct.length || resumeMatch <= 0 || max <= 0) return direct
+  // The model may have replaced one token in a passage it was copying.
+  // Find the match just before that token, then skip its old spelling.
+  // Only the proposed tokens change. The model still checks each one.
+  return lookupAt(tokens, end - 1, max + 1, resumeMatch, longest).slice(1)
+}
+
+function lookupAt(tokens: ArrayLike<number>, end: number, max: number, minMatch: number, longest: number) {
   if (max <= 0 || end < 2) return []
   const last = tokens[end - 1]
   let best = 0

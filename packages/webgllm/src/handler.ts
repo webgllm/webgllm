@@ -1662,7 +1662,9 @@ async function generate(request: GenerateRequest) {
   // drafts keep being right, shorter ones carry on.)
   let rolling = false
   const lookup = (max: number) =>
-    untilCallEnd(lookupDraft(history, max, rolling ? TUNING.draftMatch : TUNING.draftStart))
+    untilCallEnd(rolling
+      ? lookupDraft(history, max, TUNING.draftMatch, undefined, TUNING.draftStart)
+      : lookupDraft(history, max, TUNING.draftStart))
   // (Not every model reads draft batches: see Engine.canDraft.)
   const drafting = () => request.speculative !== false && engine.canDraft
   const draftsFor = async (max: number) => {
@@ -1838,7 +1840,10 @@ async function generate(request: GenerateRequest) {
       rowMasks = mask ? [mask] : null
     }
     // Each row's penalties as drawing the drafts one by one would give them.
-    const seenRows = penalize() ? seen.ahead(drafts) : []
+    // Without either penalty the per-row overrides cannot affect a pick.
+    // Keeping them empty also lets WebGPU use its native picker. The
+    // mask still excludes padding and tokens refused by the grammar.
+    const seenRows = penalty() !== 1 || presence() !== 0 ? seen.ahead(drafts) : []
     if (greedy) {
       const tokens = await engine.argmax(
         0,

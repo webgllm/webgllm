@@ -111,7 +111,7 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
   const seen: number[][] = [], penalties: Array<[number, number]> = []
   let position = 0
   // Whole-logit readbacks, and raw prompts tokenized.
-  const reads = { logits: 0, raw: [] as string[], forwards: [] as number[], unmaskedToo: [] as boolean[] }
+  const reads = { batches: [] as number[][], penaltyRows: [] as number[], logits: 0, raw: [] as string[], forwards: [] as number[], unmaskedToo: [] as boolean[] }
   const claims: number[] = []
   // With `ranked`, the model's picks by the reply's position, each the first its mask allows (what argmax over
   // masked logits does): row r of a batch starting at reply token i picks for position i + r + 1.
@@ -153,6 +153,7 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
     setImages() {},
     // The first forward is the prompt's (in one batch: see batchSizes); the ones after it the reply's.
     async forwardHidden(batch: number[]) {
+      if (promptEnd >= 0 && batch.length > 1) reads.batches.push(batch.slice())
       if (promptEnd >= 0) batchStart = position
       position += batch.length
       if (promptEnd < 0) promptEnd = position
@@ -162,6 +163,7 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
     refuse(token: number) { refused.add(token) },
     async argmax(_row: number, _rows: number, penalty: number, _seenRows: unknown[], _guess: boolean, presence = 0) {
       penalties.push([penalty, presence])
+      if (_rows > 1) reads.penaltyRows.push(_seenRows.length)
       stepMasks.push(current)
       if (options.ranked) {
         const first = batchStart < 0 ? 0 : batchStart - promptEnd + _row + 1
@@ -278,6 +280,24 @@ const done = (messages: WorkerResponse[]) => {
   assert.ok(d?.type === "done")
   return d
 }
+
+test("drafts resume after an edit and a wrong continuation still rolls back", async () => {
+  const start = ["a", "b", "c", "d", "Hello"].map(id)
+  const rest = [" world", ".", " more"].map(id)
+  const prompt = [2, ...start, id(" STOP"), ...rest, 2, 20, 21]
+  for (const continuation of [rest, [id(" hm"), id(".")]]) {
+    const tokens = [...start, id("The"), ...continuation]
+    const ranked = tokens.map(t => [t])
+    for (const [repetition_penalty, presence_penalty] of [[1, 0], [1.1, 0], [1, 0.5]]) {
+      const s = scripted([], { ranked, prompt, drafting: true })
+      await s.generate(request({ sampling: { temperature: 0, top_k: 1, repetition_penalty, presence_penalty } }))
+      assert.equal(text(s.messages), tokens.map(t => TEXT[t]).join(""))
+      assert.ok(s.reads.batches.some(b => b[0] === id("The") && b[1] === rest[0]))
+      const active = repetition_penalty !== 1 || presence_penalty !== 0
+      assert.equal(s.reads.penaltyRows.some(n => n > 0), active)
+    }
+  }
+})
 
 test("any end-of-generation token ends the reply, not only the eos, and writes no text", async () => {
   const a = scripted([id("Hello"), END_OF_TEXT, id(" world")])
