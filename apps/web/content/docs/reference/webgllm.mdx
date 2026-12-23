@@ -61,10 +61,6 @@ OpenAI's Chat Completions. Returns a `ChatCompletion`, or an async iterable of `
 | --- | --- | --- |
 | `signal` | `AbortSignal` | Stops the generation; rejects with an `AbortError`. |
 | `onProgress` | `(progress: LoadProgress) => void` | The model's load progress, when this call loads it. |
-| `pipeline` | `boolean` | Set to `false` to wait for each sampled token before computing its successor. By default the worker can guess ahead. Prompt lookup stays enabled either way. |
-| `targetTokensPerSecond` | `number` | Target average generation rate of at least 1 token/s. Omit for full speed. |
-
-Both options also work on text completions. For example, `create(body, { pipeline: false, targetTokensPerSecond: 24 })` avoids wasted guesses and gives the GPU time between decode steps when it can write faster than 24 tokens/s. The first token goes out immediately. Verified batches can arrive together. The wait counts toward decode time. A lower rate can reduce GPU load while extending the time spent generating.
 
 ## `completions.create(body, options?)`
 

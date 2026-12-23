@@ -35,7 +35,7 @@ import { createReplyReader, readsToolCalls } from "./chat-completions.js"
 import { withSpaceBeforeCalls } from "./tool-calls.js"
 import { callVocab, ToolCallGrammar } from "./tool-call-grammar.js"
 import { openClosers, createThinkingBudget, generationPromptTokens } from "./thinking-budget.js"
-import { decodePacer, outputTokenLimit } from "./generation-limits.js"
+import { outputTokenLimit } from "./generation-limits.js"
 import { createConstraint, tokenAllowed } from "./constraint/index.js"
 import { StructuredGeneration, maskLogits } from "./structured-generation.js"
 import { withPromptCachePolicy } from "./prompt-cache-policy.js"
@@ -1628,7 +1628,7 @@ async function generate(request: GenerateRequest) {
     d: { ids: Int32Array; p: Float32Array },
     drawn: number
   ) => {
-    if (!onGpu || request.pipeline === false || guessing()) return
+    if (!onGpu || guessing()) return
     let best = 0
     for (let j = 1; j < d.p.length; j++) if (d.p[j] > d.p[best]) best = j
     guesses.push(d.ids[best] === drawn)
@@ -2032,16 +2032,8 @@ async function generate(request: GenerateRequest) {
     if (text && !send(text, special)) return false
     return stats.outputTokens < maxTokens
   }
-  // Space GPU work, not just the text sent to the page. Charge a batch for
-  // all tokens it emitted and exclude the wait from the draft cost model.
-  const pace = request.targetTokensPerSecond === undefined ? null : decodePacer(request.targetTokensPerSecond, signal)
   let going = emit(token)
   while (going && !stopped.has(id)) {
-    if (pace) {
-      const wait = pace(stats.outputTokens)
-      if (wait) await wait
-      if (stopped.has(id)) break
-    }
     const stepStart = performance.now()
     if (engine.guessing) {
       const hit = guessed === token

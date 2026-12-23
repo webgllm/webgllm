@@ -33,7 +33,7 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
   import { modelMeta } from './model-meta.js';
   import { anchorFor, readPrompt, systemPrefixFor, templateFramingFor } from './prompt.js';
   import { createThinkingBudget as createThinkingBudgetOf, generationPromptTokens, openClosers } from './thinking-budget.js';
-  import { decodePacer, outputTokenLimit } from './generation-limits.js';
+  import { outputTokenLimit } from './generation-limits.js';
   import { StructuredGeneration, maskLogits } from './structured-generation.js';
   import { tokenAllowed } from './constraint/index.js';
   import { withPromptCachePolicy } from './prompt-cache-policy.js';
@@ -111,7 +111,7 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
   const seen: number[][] = [], penalties: Array<[number, number]> = []
   let position = 0
   // Whole-logit readbacks, and raw prompts tokenized.
-  const reads = { guesses: [] as boolean[], batches: [] as number[][], penaltyRows: [] as number[], logits: 0, raw: [] as string[], forwards: [] as number[], unmaskedToo: [] as boolean[] }
+  const reads = { batches: [] as number[][], penaltyRows: [] as number[], logits: 0, raw: [] as string[], forwards: [] as number[], unmaskedToo: [] as boolean[] }
   const claims: number[] = []
   // With `ranked`, the model's picks by the reply's position, each the first its mask allows (what argmax over
   // masked logits does): row r of a batch starting at reply token i picks for position i + r + 1.
@@ -162,7 +162,6 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
     setSeen(tokens: Iterable<number>) { seen.push([...tokens]); refused.clear() }, markSeen() {}, setSeenState() {},
     refuse(token: number) { refused.add(token) },
     async argmax(_row: number, _rows: number, penalty: number, _seenRows: unknown[], _guess: boolean, presence = 0) {
-      reads.guesses.push(_guess)
       penalties.push([penalty, presence])
       if (_rows > 1) reads.penaltyRows.push(_seenRows.length)
       stepMasks.push(current)
@@ -281,19 +280,6 @@ const done = (messages: WorkerResponse[]) => {
   assert.ok(d?.type === "done")
   return d
 }
-
-test("pacing with the pipeline off still verifies prompt drafts and writes the same tokens", async () => {
-  const tokens = ["a", "b", "c", "d", "Hello", " world", ".", " more"].map(id)
-  const prompt = [2, ...tokens, 2, 20, 21]
-  for (const options of [{}, { pipeline: false, targetTokensPerSecond: 100 }]) {
-    const s = scripted([], { ranked: tokens.map(t => [t]), prompt, drafting: true })
-    await s.generate(request(options))
-    assert.equal(text(s.messages), "abcdHello world. more")
-    assert.equal(s.reads.guesses.some(Boolean), options.pipeline !== false)
-    assert.ok(s.reads.batches.length > 0)
-    assert.equal(done(s.messages).stats.outputTokens, tokens.length + 1)
-  }
-})
 
 test("drafts resume after an edit and a wrong continuation still rolls back", async () => {
   const start = ["a", "b", "c", "d", "Hello"].map(id)

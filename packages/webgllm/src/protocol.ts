@@ -216,8 +216,6 @@ export type WorkerRequest =
        * (lossless); on by default.
        */
       pipeline?: boolean
-      /** Space decode steps to target this average number of tokens per second. */
-      targetTokensPerSecond?: number
     }
   /**
    * WebLLM's forwardTokensAndSample: read `inputIds` into the model's cache
