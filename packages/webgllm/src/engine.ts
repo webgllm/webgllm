@@ -219,8 +219,8 @@ export const TUNING = {
   bufferGemm8: 1,
   /**
    * bufferGemm's matmul: row groups a thread (see gpu/native.ts's
-   * promptMatmulBuffer); 0: one where tune's lanes won (threads sharing K
-   * loops: a GPU that wants more threads), else two. Two read LFM3's
+   * promptMatmulBuffer); 0: time both where lanes won (threads sharing K
+   * loops), else two. Two read LFM3's
    * prompts 1.42x as fast on a Pixel 10 Pro (bench/gemm-exact.html), 3%
    * faster on an iPhone 16 Pro Max, and LFM2.5 350M's 5% slower on an M3
    * Ultra, whose lanes win.
@@ -702,6 +702,8 @@ export type Tuned = {
   shortSplit: number | null
   /** Use decode-sized batches for short prompts, timed during WebGPU warm-up. */
   splitPrompt?: boolean
+  /** Row groups per thread in the native WebGPU prompt matmul, timed once. */
+  gemmRowGroups?: 1 | 2
   streamMatvec?: boolean
   submissionReads?: number
   /** Measured overlap; zero records that larger submissions missed rendering deadlines. */
@@ -2176,6 +2178,7 @@ export class Engine {
       picked = {
         matvec,
         splitPrompt: before.splitPrompt,
+        gemmRowGroups: before.gemmRowGroups,
         shortSplit,
         f16Matmul,
         f16Pack,
@@ -4478,7 +4481,10 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
           this.gpu.deferPipelines = false
           await this.gpu.settlePipelines()
         }
-        if (!options.shortOnly) await this.measureShortPrompt()
+        if (!options.shortOnly) {
+          await this.measurePromptRows()
+          await this.measureShortPrompt()
+        }
         // Full draft batches' pipelines go on compiling after the load (the
         // next forward waits for any still compiling): awaited here they
         // cost a Pixel 10 Pro 330 ms more load; left to its first draft
@@ -4500,6 +4506,40 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       this.work = null
       this.reset()
     }
+  }
+
+  /**
+   * Sharing one token's dot products across threads doesn't predict how
+   * many rows a thread should read during prefill. Time both layouts on
+   * the feed-forward down projection, using the warm-up scratch. On an M4
+   * iPad a short forward hid the difference in the other layer work.
+   */
+  private async measurePromptRows() {
+    const rows = Math.min(512, this.batchSize, this.capacity, this.contextLength)
+    if (TUNING.gemmRowGroups > 0 || this.tuned.gemmRowGroups !== undefined ||
+        !this.f16 || !this.f16.wbuf || this.gpu.coopThreads <= 0 ||
+        rows < Math.max(TUNING.f16MinRows, SPLIT_ROWS + 1)) return
+    const layer = this.layers.find(l => l.down.bits === 4 && l.down.stored)
+    if (!layer) return
+    const b = this.buffers
+    const sample = async (groups: 1 | 2) => {
+      this.tuned.gemmRowGroups = groups
+      try {
+        const start = performance.now()
+        await this.matmul(b.act, layer.down, b.ffnOut, rows)
+        await this.gpu.finish()
+        return performance.now() - start
+      } finally {
+        delete this.tuned.gemmRowGroups
+      }
+    }
+    // Exclude compilation and first use, then require a win in both orders.
+    await sample(1)
+    await sample(2)
+    const single = [await sample(1)]
+    const double = [await sample(2), await sample(2)]
+    single.push(await sample(1))
+    this.tuned.gemmRowGroups = replaces(double, single, 0.98) ? 2 : 1
   }
 
   /**
@@ -5688,7 +5728,8 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
     return spec
   }
   private promptBufferSpec(trips: number) {
-    const rowGroups = TUNING.gemmRowGroups > 0 ? TUNING.gemmRowGroups : this.gpu.coopThreads > 0 ? 1 : 2
+    const rowGroups = TUNING.gemmRowGroups > 0 ? TUNING.gemmRowGroups
+      : this.gpu.coopThreads > 0 ? this.tuned.gemmRowGroups ?? 1 : 2
     const key = `gemm ${trips} ${rowGroups}`
     let spec = this.bufferSpecs.get(key)
     if (!spec) this.bufferSpecs.set(key, (spec = promptMatmulBuffer({ trips, rowGroups })))

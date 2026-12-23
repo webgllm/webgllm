@@ -191,3 +191,56 @@ test("short prompt timing leaves fast pipelines, WebGL, long contexts and full r
   assert.equal(state.shortTimings.size, 0)
   assert.deepEqual(calls, [19, 19, 19, 19])
 })
+
+test("native prompt rows are timed once in both orders on the feed-forward down projection", async (t) => {
+  let now = 0
+  t.mock.method(performance, "now", () => now)
+  const probe = (costs: number[]) => {
+    const seen: number[] = []
+    const engine = Object.assign(Object.create(Engine.prototype), {
+      tuned: {}, batchSize: 512, contextLength: 160, capacity: 256,
+      layers: [{ down: { bits: 4, stored: {} } }],
+      buffers: { act: {}, ffnOut: {} },
+      f16: { wbuf: {} }, gpu: { coopThreads: 32768, finish: async () => {} },
+      async matmul(input: unknown, matrix: unknown, out: unknown, rows: number) {
+        assert.equal(rows, 160)
+        assert.equal(input, engine.buffers.act)
+        assert.equal(matrix, engine.layers[0].down)
+        assert.equal(out, engine.buffers.ffnOut)
+        seen.push(engine.tuned.gemmRowGroups)
+        now += costs[seen.length - 1]
+      }
+    })
+    return { engine, seen }
+  }
+  // First use can compile a program. Discard it for both candidates.
+  for (const [a, b, expected] of [[90, 95, 2], [90, 102, 1], [99, 99, 1]] as const) {
+    const { engine, seen } = probe([300, 600, 100, a, b, 100])
+    await engine.measurePromptRows()
+    assert.equal(engine.tuned.gemmRowGroups, expected)
+    await engine.measurePromptRows()
+    assert.deepEqual(seen, [1, 2, 1, 2, 2, 1])
+  }
+  for (const skip of [
+    { f16: null }, { f16: {} }, { layers: [] }, { contextLength: 8 }, { capacity: 8 },
+    { gpu: { coopThreads: 0 } }, { tuned: { gemmRowGroups: 2 } },
+    { layers: [{ down: { bits: 8, stored: {} } }] }
+  ]) {
+    const { engine, seen } = probe([])
+    Object.assign(engine, skip)
+    await engine.measurePromptRows()
+    assert.deepEqual(seen, [])
+  }
+  const { engine, seen } = probe([])
+  const pin = TUNING.gemmRowGroups
+  try {
+    TUNING.gemmRowGroups = 1
+    await engine.measurePromptRows()
+    assert.deepEqual(seen, [])
+  } finally {
+    TUNING.gemmRowGroups = pin
+  }
+  engine.gpu.finish = async () => { throw new Error("interrupted") }
+  await assert.rejects(engine.measurePromptRows(), /interrupted/)
+  assert.equal(engine.tuned.gemmRowGroups, undefined)
+})
