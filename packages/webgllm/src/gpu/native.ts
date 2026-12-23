@@ -212,13 +212,19 @@ fn hi(w: vec4<u32>) -> vec4<f32> { return vec4<f32>(unpack2x16float(w.z), unpack
 @compute @workgroup_size(64)
 fn main(@builtin(local_invocation_index) l: u32, @builtin(workgroup_id) w: vec3<u32>) {
   let x = i32(u.rect.x + w.x * 64u + l);
-  var y = i32(u.rect.y + w.y);
-  var m = y / u.logitRows;
-  y -= m * u.logitRows;
-${o.split ? `  let slice = m / u.rows;
-  m -= slice * u.rows;
+  // Visit each vocabulary stripe for all tokens while its weights are hot.
+  // The dispatch may be paced in bands. Transpose the absolute row within
+  // each K-slice back to the token-major layout the pick passes expect.
+  let at = i32(u.rect.y + w.y);
+  let m = at % u.rows;
+  let stripe = at / u.rows;
+${o.split ? `  let slice = stripe / u.logitRows;
+  let y = stripe - slice * u.logitRows;
+  let dst = (slice * u.rows + m) * u.logitRows + y;
   let sb0 = slice * u.kbSlice;
-  let sb1 = min(u.kb, sb0 + u.kbSlice);` : `  let sb0 = 0;
+  let sb1 = min(u.kb, sb0 + u.kbSlice);` : `  let y = stripe;
+  let dst = m * u.logitRows + y;
+  let sb0 = 0;
   let sb1 = u.kb;`}
   let row = ${o.prescaled ? "u.rowA0 + m" : "m"};
   // The slice's activations, once for the workgroup.
@@ -259,7 +265,7 @@ ${o.prescaled ? `    var s = vec4<f32>(0.0);
     for (var p = 0; p < u.parts; p++) { s += textureLoad(tR, vec2<i32>(u.rOff + p, u.rowA0 + m), 0); }
     o = acc * (inverseSqrt(dot(s, vec4<f32>(1.0)) / f32(u.texels * 4) + u.eps) * 32.0);` : "    o = acc;"}
   }
-  if (x < i32(u.rect.x + u.rect.z)) { textureStore(out0, vec2<i32>(x, i32(u.rect.y + w.y)), o); }
+  if (x < i32(u.rect.x + u.rect.z)) { textureStore(out0, vec2<i32>(x, dst), o); }
 }
 `
   return {
