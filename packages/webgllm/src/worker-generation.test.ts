@@ -48,11 +48,11 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
   import { CodedError } from './worker-errors.js';
   import { createSampler, draw, drawAt, grammarMixture, logprobsOf, verify, verifyAt } from './sampler.js';
   import { resolveSampling } from './model-sampling.js';
-  import { DraftPolicy, draftTimes, lookupDraft } from './draft.js';
+  import { DraftPolicy, GuessPolicy, draftTimes, lookupDraft } from './draft.js';
   import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, placeTokens, textOf, THINK_OPEN, thoughtTokens } from './reply.js';
   import { createReplyReader, readsToolCalls } from './chat-completions.js';
   const MAX_CHUNKS = 64, TUNING = { draftMatch: 2, draftStart: 4, guessDrafts: 0 };
-  const DRAFTS = 7, GUESS_MIN_HITS = 0.6, GUESS_WINDOW = 16;
+  const DRAFTS = 7;
   // (Text prompts: the image steps pass the prompt through; image-input.test.ts covers them.)
   const promptImages = async (_model, prompt) => ({ prompt, keys: prompt, images: [] }), encodeImages = async () => 0;
   const abortFor = () => new AbortController().signal;
@@ -2217,4 +2217,37 @@ test("LFM2's reply ending partway through a </think> written in text: the unfini
           assert.equal(readLfm2(s.messages).reasoning, end.reasoning, label)
           assert.equal(done(s.messages).stats.thinkingTokens, end.tokens, label)
         }
+})
+
+test("the pipeline can stop and resume during a seeded reply without changing any picks", async () => {
+  const a = id("a"), b = id("b")
+  const sampling = { temperature: 1, top_k: 2, repetition_penalty: 1 }
+  const run = async (pipeline: boolean) => {
+    const s = scripted([], { candidates: [[a, b], [0, 0]] })
+    const engine = s.model.engine
+    const guesses: boolean[] = []
+    const candidates = engine.candidates.bind(engine)
+    engine.candidates = async (row, k, penalty, guess, presence, unmaskedToo) => {
+      guesses.push(!!guess)
+      engine.guessing = !!guess
+      engine.guessedToken = guess ? a : -1
+      const result = await candidates(row, k, penalty, guess, presence, unmaskedToo)
+      if (guesses.length > 40) result.logits[1] = -Infinity
+      return result
+    }
+    engine.dropGuess = engine.keepGuess = () => { engine.guessing = false }
+    const pick = engine.pick.bind(engine)
+    engine.pick = async (row, rows, k, penalty, seen, guess, row0, presence, both) => {
+      if (rows === 1) return [await engine.candidates(row, k, penalty, guess, presence, both)]
+      return pick(row, rows, k, penalty, seen, guess, row0, presence, both)
+    }
+    await s.generate(request({ sampling, seed: 133, maxTokens: 96, pipeline }))
+    return { answer: text(s.messages), guesses }
+  }
+  const normal = await run(false)
+  const adaptive = await run(true)
+  assert.equal(adaptive.answer, normal.answer)
+  assert.equal(adaptive.guesses[0], true)
+  assert.ok(adaptive.guesses.slice(8, 40).includes(false))
+  assert.ok(adaptive.guesses.slice(80, 90).every(Boolean))
 })

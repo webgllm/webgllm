@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { describe, test } from "node:test"
-import { DraftPolicy, draftTimes, lookupDraft } from "./draft.js"
+import { DraftPolicy, GuessPolicy, draftTimes, lookupDraft } from "./draft.js"
 
 describe("DraftPolicy.watch", () => {
   const remembered = () => {
@@ -369,6 +369,41 @@ describe("DraftPolicy", () => {
     for (let i = 0; i < 200; i++) p.checkedBatch(7, i % 8, 10)
     for (let i = 1; i <= 7; i++) {
       assert.ok(p.rate(i) >= 0 && p.rate(i) <= 1, `rate(${i}) = ${p.rate(i)}`)
+    }
+  })
+})
+
+describe("GuessPolicy", () => {
+  test("keeps guessing predictable text without a trial", () => {
+    const policy = new GuessPolicy()
+    for (let i = 0; i < 80; i++) {
+      policy.observe(i % 24 !== 3)
+      assert.equal(policy.guessing(), true)
+    }
+  })
+
+  test("a missed guess must cost more than the wait it saves", () => {
+    for (const wait of [28, 40]) {
+      const policy = new GuessPolicy()
+      for (let i = 0; i < 20; i++) {
+        const hit = i % 4 !== 3
+        policy.observe(hit)
+        policy.time(hit, true, hit ? 27 : 48)
+      }
+      assert.equal(policy.guessing(), false)
+      // A step that starts or stops guessing isn't a plain step.
+      for (let i = 0; i < 10; i++) {
+        policy.time(undefined, true, 1)
+        policy.time(true, false, 1)
+      }
+      for (let i = 0; i < 5; i++) {
+        assert.equal(policy.guessing(), false)
+        policy.time(undefined, false, i === 0 ? 1000 : wait)
+      }
+      assert.equal(policy.guessing(), wait === 40)
+      // Even while waiting, correctly predicted draws restore the pipeline.
+      for (let i = 0; i < 32; i++) policy.observe(true)
+      assert.equal(policy.guessing(), true)
     }
   })
 })

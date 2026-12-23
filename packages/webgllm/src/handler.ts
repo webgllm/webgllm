@@ -23,7 +23,7 @@ import { repackTime } from "./repack.js"
 import type { ModelFile } from "./model-meta.js"
 import { WEBGLLM } from "./protocol.js"
 import type { FinishReason, RunTimings, TokenLogprob, WorkerRequest, WorkerResponse } from "./protocol.js"
-import { DraftPolicy, draftTimes, lookupDraft, type DraftTimes } from "./draft.js"
+import { DraftPolicy, GuessPolicy, draftTimes, lookupDraft, type DraftTimes } from "./draft.js"
 import { createSampler, draw, drawAt, grammarMixture, logprobsOf, verify, verifyAt, type Sampling } from "./sampler.js"
 import { resolveSampling, samplingFromGenerationConfig, samplingFromGgufKeys } from "./model-sampling.js"
 import { download, incumbentGpuTuning, previousGpuTuning, readGpuNotes, saveManifest, sharedGpuTuning, storedFile, writeGpuNote } from "./storage.js"
@@ -254,13 +254,6 @@ let stopping: Promise<unknown> | undefined
  * without drafts.
  */
 const DRAFTS = 7
-/**
- * Guessing (see Engine.forwardGuess) stops while fewer than this share of
- * the last GUESS_WINDOW guesses were the token drawn: a wrong guess holds
- * the GPU up for the next token.
- */
-const GUESS_MIN_HITS = 0.6
-const GUESS_WINDOW = 16
 /**
  * What tokens and draft batches have cost on each loaded engine, kept from
  * reply to reply (see DraftPolicy). On a Pixel 10 Pro a batch of a token
@@ -1613,12 +1606,8 @@ async function generate(request: GenerateRequest) {
   }
   // The likeliest token is read forward while each token is drawn (see
   // Engine.forwardGuess), while that's usually the token drawn.
-  const guesses: Array<boolean> = []
-  const guessing = () =>
-    onGpu &&
-    request.pipeline !== false &&
-    (guesses.length < GUESS_WINDOW / 2 ||
-      guesses.filter(Boolean).length >= GUESS_MIN_HITS * guesses.length)
+  const pipeline = new GuessPolicy()
+  const guessing = () => onGpu && request.pipeline !== false && pipeline.guessing()
   // The token guessed with the last distribution, or -1.
   let guessed = -1
   // While guessing is off, what it would have guessed (the likeliest
@@ -1631,8 +1620,7 @@ async function generate(request: GenerateRequest) {
     if (!onGpu || guessing()) return
     let best = 0
     for (let j = 1; j < d.p.length; j++) if (d.p[j] > d.p[best]) best = j
-    guesses.push(d.ids[best] === drawn)
-    if (guesses.length > GUESS_WINDOW) guesses.shift()
+    pipeline.observe(d.ids[best] === drawn)
   }
   // Drafts stop short of a call's closing marker until a call is written:
   // the rows after it may end the reply, which the batch's one mask (no
@@ -2035,10 +2023,9 @@ async function generate(request: GenerateRequest) {
   let going = emit(token)
   while (going && !stopped.has(id)) {
     const stepStart = performance.now()
-    if (engine.guessing) {
-      const hit = guessed === token
-      guesses.push(hit)
-      if (guesses.length > GUESS_WINDOW) guesses.shift()
+    const hit = engine.guessing ? guessed === token : undefined
+    if (hit !== undefined) {
+      pipeline.observe(hit)
       if (hit) {
         // Already read: draw the next token (and guess the one after).
         engine.keepGuess()
@@ -2053,7 +2040,9 @@ async function generate(request: GenerateRequest) {
         const d = await distribution(0, guess)
         token = await budgetForced() ?? pick(d)
         if (!guess) scoreGuess(d, token)
-        policy.alone(performance.now() - stepStart)
+        const stepMs = performance.now() - stepStart
+        pipeline.time(hit, engine.guessing, stepMs)
+        policy.alone(stepMs)
         going = emit(token)
         continue
       }
@@ -2137,7 +2126,10 @@ async function generate(request: GenerateRequest) {
       stats.draftsChecked =
         (stats.draftsChecked ?? 0) + (going ? drafts.length : kept - 1)
       stats.draftsKept = (stats.draftsKept ?? 0) + kept - 1
-    } else policy.alone(stepMs)
+    } else {
+      pipeline.time(hit, engine.guessing, stepMs)
+      policy.alone(stepMs)
+    }
     // A draft turned down: the guess (made for all drafts kept) goes first,
     // then the batch back to the tokens kept.
     if (drafts.length) {

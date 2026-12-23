@@ -262,3 +262,46 @@ export class DraftPolicy {
     this.checked[i] = this.decay * this.checked[i] + 1
   }
 }
+
+/**
+ * Pipelining the next token hides the wait for a pick. A miss does an
+ * extra forward. Compare that cost at the recent hit rate to waiting for
+ * the pick first, using only single-token steps from this reply.
+ */
+export class GuessPolicy {
+  private readonly recent: boolean[] = []
+  private readonly hits: number[] = []
+  private readonly misses: number[] = []
+  private readonly plain: number[] = []
+
+  observe(hit: boolean) {
+    this.recent.push(hit)
+    if (this.recent.length > 32) this.recent.shift()
+  }
+
+  /** Ignore the steps that fill or drain the pipeline. */
+  time(hit: boolean | undefined, next: boolean, ms: number) {
+    if (next !== (hit !== undefined) || !(ms > 0)) return
+    const costs = hit === undefined ? this.plain : hit ? this.hits : this.misses
+    costs.push(ms)
+    if (costs.length > 9) costs.shift()
+  }
+
+  guessing() {
+    const n = this.recent.length
+    if (n < 8) return true
+    const misses = n - this.recent.filter(Boolean).length
+    // Keep the original 60% hit-rate floor. Don't interrupt a run of
+    // mostly correct guesses to time waiting after a few isolated misses.
+    if (misses > 0.4 * n) return false
+    // Sample waiting on tokens we need anyway after five misses.
+    if (this.plain.length < 5) return misses < 5
+    if (misses < 3 || this.hits.length < 3 || this.misses.length < 2) return true
+    // A single stalled step shouldn't flip the decision. Keep guessing
+    // when the predicted times are within 3%.
+    const middle = (xs: number[]) => xs.slice().sort((a, b) => a - b)[xs.length >> 1]
+    const hit = middle(this.hits)
+    const guess = hit + misses / n * (middle(this.misses) - hit)
+    return guess <= middle(this.plain) * 1.03
+  }
+}
