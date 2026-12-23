@@ -431,3 +431,13 @@ test("read-ahead doubles only when 8 ms fits within a quarter of a hit", () => {
   for (let i = 0; i < 5; i++) policy.time(true, true, 32)
   assert.equal(policy.lookahead(), 8 / 32)
 })
+
+test("read-ahead covers 4 ms when that fits in half a hit", () => {
+  for (const ms of [7.9, 8, 12, 15.9, 16]) {
+    const policy = new GuessPolicy()
+    for (let i = 0; i < 4; i++) policy.time(true, true, ms)
+    assert.equal(policy.lookahead(), undefined)
+    policy.time(true, true, ms)
+    assert.equal(policy.lookahead(), ms < 8 ? undefined : 4 / ms)
+  }
+})
