@@ -3013,8 +3013,11 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
         for (let i = 0; i < options.length; i++)
           await sample(i, Math.min(probeRows, Math.max(64, TUNING.f16MinRows)))
       }
-      await Engine.preparePipelines(this.gpu, warmAll)
-      await warmAll()
+      // A WebGPU dry run already built both pipelines. On a fresh
+      // two-layout comparison let the first full pair warm them up.
+      const prepared = await Engine.preparePipelines(this.gpu, warmAll)
+      const coldPair = prepared && !native && options.length === 2 && !this.incumbent?.tuned
+      if (!coldPair) await warmAll()
       const verification = options.map(() => NaN)
       const verificationRows = Math.min(probeRows, Math.max(64, TUNING.f16MinRows))
       const timed = async (i: number) => {
@@ -3027,9 +3030,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
         work[i].push(this.gpu.submittedWork - beforeWork)
         return (this.gpu.compiled?.count ?? 0) !== beforeCompile
       }
-      // The short warm-up compiles the same kernels and touches their full
-      // weight scratch. Observe compilation rather than always repeating
-      // every full-batch candidate before measuring it.
+      // A full batch can still need a specialization the short one missed.
       trial = true
       let compiled = false
       for (let i = 0; i < options.length; i++) compiled = await timed(i) || compiled
@@ -3046,7 +3047,12 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
         for (const row of work) row.length = 0
         trial = true
         for (let i = 0; i < options.length; i++) await timed(i)
-      } else if (options.length === 2 && verificationRows < probeRows) {
+      } else if (
+        options.length === 2 && verificationRows < probeRows &&
+        // A short check can reverse a slow full trial. A cold first
+        // win by the challenger also needs full-size confirmation.
+        (!coldPair || (samples[0][0] <= 2 * this.gpu.expectedFrameMs && samples[0][0] <= samples[1][0]))
+      ) {
         const winner = samples[1][0] < samples[0][0] ? 1 : 0, other = 1 - winner
         if (samples[winner][0] < samples[other][0] * 0.8) {
           let shortCompiled = false
@@ -3064,6 +3070,14 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       }
       if (verifiedWinner < 0) {
         for (let i = options.length - 1; i >= 0; i--) await timed(i)
+        // Only two warm comparisons may replace the default. If the
+        // challenger wins the reverse pair, repeat the cold pair last.
+        const repeatFirst = coldPair && !compiled && samples[1][1] < samples[0][1]
+        if (repeatFirst) {
+          for (const row of samples) row.shift()
+          for (const row of work) row.shift()
+          for (let i = 0; i < options.length; i++) await timed(i)
+        }
         // Two pairs settle it where a timing is long (a phone's pipeline is
         // half a second, its two ways a tenth apart). On a fast GPU it is
         // 26 ms, timed to within a few ms, and the ways are a millisecond
@@ -3076,7 +3090,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
         const spent = () => samples.reduce((sum, row) => sum + row.reduce((a, ms) => a + ms, 0), 0)
         const pair = () => samples.reduce((sum, row) => sum + row[row.length - 1], 0)
         while (samples[0].length < PACKING_PROBE_PAIRS && spent() + pair() <= PACKING_PROBE_MS) {
-          const forward = samples[0].length % 2 === 0
+          const forward = samples[0].length % 2 === (repeatFirst ? 1 : 0)
           for (let k = 0; k < options.length; k++) await timed(forward ? k : options.length - 1 - k)
         }
       }
@@ -4561,7 +4575,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
    * background compilation before issuing real uploads, timings or reads.
    */
   private static async preparePipelines(gpu: Gpu | WebGpu, visit: () => void | Promise<void>) {
-    if (TUNING.deferWarmUp <= 0 || !("startDryRun" in gpu) || gpu.deferPipelines) return
+    if (TUNING.deferWarmUp <= 0 || !("startDryRun" in gpu) || gpu.deferPipelines) return false
     gpu.startDryRun()
     try {
       await visit()
@@ -4569,6 +4583,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       gpu.endDryRun()
       await gpu.settlePipelines()
     }
+    return true
   }
 
   /**

@@ -434,3 +434,62 @@ for (const fail of [false, true]) {
     assert.equal(state.layers, layers)
   })
 }
+
+async function preparedTrials(t: import("node:test").TestContext, ms: number[], incumbent = false) {
+  let clock = 0
+  t.mock.method(performance, "now", () => clock)
+  const { state } = fixture()
+  let dry = false
+  Object.assign(state.gpu, {
+    startDryRun() { dry = true },
+    endDryRun() { dry = false },
+    async settlePipelines() {}
+  })
+  if (incumbent) Object.assign(state, { incumbent: { tuned: { f16Pack: 0 } } })
+  const forward = state.forwardHidden.bind(state)
+  const trials: number[][] = []
+  state.forwardHidden = async (...args) => {
+    await forward(...args)
+    if (dry) return
+    trials.push([state.tuned.f16Pack!, args[0].length])
+    const elapsed = ms.shift()
+    assert.ok(elapsed !== undefined, "unexpected extra packing trial")
+    clock += elapsed
+  }
+  await state.choosePromptPacking()
+  assert.equal(ms.length, 0)
+  return { trials, tuned: state.tuned as Tuned }
+}
+
+test("precompiled WebGPU packing uses reversed full trials on a slow pipeline", async (t) => {
+  const { trials, tuned } = await preparedTrials(t, [220, 330, 335, 225])
+  assert.deepEqual(trials, [[3, 512], [0, 512], [0, 512], [3, 512]])
+  assert.equal(tuned.f16Pack, 3)
+  assert.equal(tuned.submissionMs, 220)
+})
+
+test("a fast default still takes the short verification path", async (t) => {
+  const { trials, tuned } = await preparedTrials(t, [14, 28, 6, 4])
+  assert.deepEqual(trials, [[3, 512], [0, 512], [0, 64], [3, 64]])
+  assert.equal(tuned.f16Pack, 3)
+  assert.equal(tuned.submissionMs, 14)
+})
+
+test("a cold WebGPU pair cannot by itself switch the prompt layout", async (t) => {
+  const { trials, tuned } = await preparedTrials(t, [490, 250, 240, 300, 210, 270])
+  assert.deepEqual(trials.map(([pack]) => pack), [3, 0, 0, 3, 3, 0])
+  assert.equal(tuned.f16Pack, 3)
+  assert.equal(tuned.submissionMs, 210)
+})
+
+test("two warm wins can replace the default after a cold WebGPU pair", async (t) => {
+  const { tuned } = await preparedTrials(t, [300, 450, 210, 320, 330, 220])
+  assert.equal(tuned.f16Pack, 0)
+  assert.equal(tuned.submissionMs, 210)
+})
+
+test("a previous packing choice keeps its explicit warm-up", async (t) => {
+  const { trials, tuned } = await preparedTrials(t, [75, 70, 250, 235, 230, 240], true)
+  assert.deepEqual(trials.slice(0, 2), [[3, 64], [0, 64]])
+  assert.equal(tuned.f16Pack, 0)
+})
