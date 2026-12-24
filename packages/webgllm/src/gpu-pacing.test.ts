@@ -246,3 +246,20 @@ test("a throttled WebGPU page still waits on its fences, so the queue stays boun
   await paced
   assert.equal(gpu.paced.length, 0)
 })
+
+test("WebGPU pipeline discovery leaves texture contents alone until the real upload", async () => {
+  const { WebGpu } = await import("./gpu/webgpu.js")
+  let writes = 0
+  const gpu = Object.assign(Object.create(WebGpu.prototype), {
+    flushQueue() {},
+    flushQueueUsing() {},
+    upload() { writes++ }
+  })
+  const write = () => gpu.write({}, { x: 0, y: 0, width: 1, height: 1 }, { pixels: new Float32Array(4) })
+  gpu.startDryRun()
+  write()
+  assert.equal(writes, 0)
+  gpu.endDryRun()
+  write()
+  assert.equal(writes, 1)
+})

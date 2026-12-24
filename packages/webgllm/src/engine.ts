@@ -142,6 +142,12 @@ type GpuLayer = {
 /** An mHC site on the GPU: the selector, its biases (a row), and the chart (rows 0..15 K's, 16 r, 17 c0). */
 type GpuMix = { fn: GpuMatrix; base: Texture; chart: Texture }
 
+/** Whether an expanded Q6 upload fits in the activation staging texture. */
+function expandOnGpu(gm: GpuMatrix, stage: Texture | undefined) {
+  return gm.q6Expanded && TUNING.q6UploadGpu > 0 &&
+    stage?.internal === GL.RGBA32UI && stage.width >= gm.blocks * 52
+}
+
 /**
  * Knobs for A/B timing on the bench page (bench/check.html?ab=...); the
  * defaults are what the engine uses.
@@ -1177,8 +1183,8 @@ export class Engine {
         // Written in chunks: zeroed on the GPU first, or the browser
         // zero-fills it on the first chunk's write, far more slowly (430 ms
         // for Qwen3.5 2B's on an iPhone 16 Pro Max, against a 60 ms clear).
-        if (row0 === 0 && value.N < totalRows)
-          for (const t of this.matrixTextures(this.embedding)) this.gpu.zero(t)
+        if (row0 === 0)
+          await this.prepareEmbedding(this.embedding, value, value.N < totalRows)
         this.writeMatrix(this.embedding, value, row0)
         // The self-check's tokens' rows, as the loader gave them (headError).
         if (row0 === 0) this.embeddingSamples.clear()
@@ -1835,7 +1841,7 @@ export class Engine {
       Object.entries(R).map(([name, v]) => name + code(v)).join("\n") +
       Engine.toString() +
       Gpu.toString() +
-      weightPanelSource.toString() +
+      expandOnGpu.toString() + weightPanelSource.toString() +
       weightHeadRegions.toString() + expandQ6.toString() + fitsExpandedHead.toString() + headScratchBytes.toString() + fundedF16Scratch.toString() + calibratedReadQuota.toString() + calibratedWindow.toString() + pipelineSpeed.toString() + `${PACKING_PROBE_MS},${PACKING_PROBE_PAIRS}` + SubmissionBudget.toString() + q4WordsToRgba4.toString() +
       PacedGpu.toString() +
       Object.entries(NATIVE).map(([name, v]) => name + code(v)).join("\n") +
@@ -1969,6 +1975,14 @@ export class Engine {
       // the matmuls to about 25 ms, so a fast GPU's few milliseconds
       // aren't lost in the wait for it.
       if (stop()) throw new Stopped()
+      await Engine.preparePipelines(this.gpu, async () => {
+        for (const candidate of candidates) {
+          if (stop()) throw new Stopped()
+          this.tuned[key] = candidate
+          prepare()
+          await sample()
+        }
+      })
       prepare()
       for (let c = 1; c < candidates.length; c++) {
         this.tuned[key] = candidates[c]
@@ -2905,8 +2919,12 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       }
     }
     try {
-      for (let i = 0; i < options.length; i++)
-        await sample(i, Math.min(probeRows, Math.max(64, TUNING.f16MinRows)))
+      const warmAll = async () => {
+        for (let i = 0; i < options.length; i++)
+          await sample(i, Math.min(probeRows, Math.max(64, TUNING.f16MinRows)))
+      }
+      await Engine.preparePipelines(this.gpu, warmAll)
+      await warmAll()
       const verification = options.map(() => NaN)
       const verificationRows = Math.min(probeRows, Math.max(64, TUNING.f16MinRows))
       const timed = async (i: number) => {
@@ -3142,6 +3160,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
           settings.splice(s--, 1)
           continue
         }
+        await this.prepareEmbedding(gm, piece, false)
         for (let i = 0; i < count; i++) this.writeMatrix(gm, piece, i * piece.N)
         // Match the panel shader used for the complete embedding (where
         // it has panels: not on WebGPU, whose probe in panels timed one-row
@@ -3160,7 +3179,11 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
         this.embedding = made[index]
         await this.head(0, 1)
       }
-      for (let i = 0; i < settings.length; i++) await sample(i)
+      const warmAll = async () => {
+        for (let i = 0; i < settings.length; i++) await sample(i)
+      }
+      await Engine.preparePipelines(this.gpu, warmAll)
+      await warmAll()
       // (More rounds while the two fastest are within HEAD_CLOSE of each
       // other, up to HEAD_ROUNDS: in Firefox on a Pixel 10 Pro two rounds
       // timed Qwen3.5 2B GGUF's word and split heads 12.82 and 12.79 ms
@@ -3379,6 +3402,18 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
   /** The load's WebAssembly splitter (see q6Splitter): null where it can't run, undefined before the first rows. */
   private q6SplitWasm: ReturnType<typeof q6Splitter> | undefined = undefined
 
+  /** Compile the clear and Q6 upload kernels before writing the first chunk. */
+  private async prepareEmbedding(gm: GpuMatrix, piece: QuantMatrix, clear: boolean) {
+    const zero = () => {
+      if (clear) for (const t of this.matrixTextures(gm)) this.gpu.zero(t)
+    }
+    await Engine.preparePipelines(this.gpu, () => {
+      zero()
+      if (gm.q6Ordered || expandOnGpu(gm, this.buffers.act)) this.writeMatrix(gm, piece, 0)
+    })
+    zero()
+  }
+
   /** Writes `m`'s rows into rows [row0, row0 + m.N) of `gm` (row0 a multiple of 4). */
   private writeMatrix(gm: GpuMatrix, m: QuantMatrix, row0: number) {
     if (gm.q6Split) return this.writeQ6Split(gm, m, row0)
@@ -3404,11 +3439,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
     // Words of one row group: its quant texels' bytes over 4.
     const words = m.quants.length / groups
     const stage = this.buffers?.act
-    const gpuExpand =
-      gm.q6Expanded &&
-      TUNING.q6UploadGpu > 0 &&
-      stage?.internal === GL.RGBA32UI &&
-      stage.width >= blocks * 52
+    const gpuExpand = expandOnGpu(gm, stage)
     for (let g = g0; g < g0 + groups;) {
       const column = Math.floor(g / rowsPerColumn)
       const y = g - column * rowsPerColumn
@@ -4435,6 +4466,22 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
   }
 
   /**
+   * A synchronous pipeline creation can block Chrome's compositor even
+   * from a worker. Discover the variants with a dry run, then wait for
+   * background compilation before issuing real uploads, timings or reads.
+   */
+  private static async preparePipelines(gpu: Gpu | WebGpu, visit: () => void | Promise<void>) {
+    if (TUNING.deferWarmUp <= 0 || !("startDryRun" in gpu) || gpu.deferPipelines) return
+    gpu.startDryRun()
+    try {
+      await visit()
+    } finally {
+      gpu.endDryRun()
+      await gpu.settlePipelines()
+    }
+  }
+
+  /**
    * Runs every kind of pass once (a prompt batch, a draft batch, a single
    * token, both ways of sampling, a snapshot) so shaders compile, and the
    * driver builds its pipelines, at load rather than inside the first
@@ -4533,7 +4580,11 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
         delete this.tuned.gemmRowGroups
       }
     }
-    // First use compiles each layout. On a cold GPU the next pair still
+    await Engine.preparePipelines(this.gpu, async () => {
+      await sample(1)
+      await sample(2)
+    })
+    // First use can be slow. On a cold GPU the next pair still
     // runs at changing clocks. Warm both orders before comparing them.
     await sample(1)
     await sample(2)
@@ -4573,7 +4624,11 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       await this.gpu.finish()
       return performance.now() - start
     }
-    // The first use can compile a variant, so exclude it for both paths.
+    await Engine.preparePipelines(this.gpu, async () => {
+      await sample(false)
+      await sample(true)
+    })
+    // Exclude first use for both paths.
     await sample(false)
     await sample(true)
     const whole = [await sample(false)]
@@ -4710,6 +4765,12 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       scale = Math.max(scale, Math.abs(want[i]))
     }
     return scale > 0 ? diff / scale : diff
+  }
+
+  /** The validation reads must wait for a new conversion pipeline. */
+  private async runCheck(pass: Pass) {
+    await Engine.preparePipelines(this.gpu, () => this.gpu.run(pass))
+    this.gpu.run(pass)
   }
 
   /**
@@ -6425,7 +6486,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
     // from the same queries and cache (that output goes on).
     const qDims = c.numHeads * c.headDim
     const read = async () => {
-      this.gpu.run({
+      await this.runCheck({
         program: this.gpu.program(K.H2_TO_F32),
         inputs: { uX: b.attnOut },
         output: this.debugTexture(),
@@ -7531,7 +7592,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       await probe(layer, name, async () => {
         let src = tex
         if (h2) {
-          this.gpu.run({
+          await this.runCheck({
             program: this.gpu.program(K.H2_TO_F32),
             inputs: { uX: tex },
             output: this.debugTexture(),
@@ -8111,7 +8172,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       // What attentionError recomputes the attention from: the queries, its output, then the cache.
       await probe("q", async () => ({ data: await this.gpu.read(b.q, { x: 0, y: 0, width: qDims / 4, height: rows }), rows, dims: qDims, offset: pos0 }))
       await probe("attn_out", async () => {
-        this.gpu.run({
+        await this.runCheck({
           program: this.gpu.program(K.H2_TO_F32),
           inputs: { uX: b.attnOut },
           output: this.debugTexture(),
@@ -8127,7 +8188,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
             if (this.kvDebug) this.gpu.delete(this.kvDebug)
             this.kvDebug = this.f32(2 * c.headDim, Math.max(keys, this.capacity))
           }
-          this.gpu.run({
+          await this.runCheck({
             program: this.gpu.program(K.H2_TO_F32),
             inputs: { uX: layer.kv },
             output: this.kvDebug,
@@ -9461,7 +9522,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       await probe(layer, name, async () => {
         let src = tex
         if (h2) {
-          this.gpu.run({
+          await this.runCheck({
             program: this.gpu.program(
               split
                 ? this.fromSplit(K.PAIR_TO_F32, ["uX"], split)
@@ -9601,7 +9662,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
               if (this.kvDebug) this.gpu.delete(this.kvDebug)
               this.kvDebug = this.f32(2 * kvDims, Math.max(keys, this.capacity))
             }
-            this.gpu.run({
+            await this.runCheck({
               program: this.gpu.program(K.H2_TO_F32),
               inputs: { uX: kvCache },
               output: this.kvDebug,

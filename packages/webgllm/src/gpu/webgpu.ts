@@ -570,6 +570,8 @@ export class WebGpu extends PacedGpu<Fence> {
     rect: { x: number; y: number; width: number; height: number },
     data: { format: number; type: number; pixels: ArrayBufferView }
   ) {
+    // Pipeline discovery can visit uploads and reset recurrent state.
+    if (this.dryRun) return
     // The queue's write lands before the commands not yet submitted: fine
     // unless one of them uses the texture (it would see the new contents).
     // Otherwise staged behind them, which ends the compute pass. (A queued

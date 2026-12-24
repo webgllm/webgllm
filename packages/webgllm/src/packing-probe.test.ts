@@ -403,3 +403,34 @@ test("a second timing times the stored kernels only: the pacing kept is of the p
   const held = await again(false, { ...first, f16Pack: 0, f16Matmul: null }, () => 120)
   assert.deepEqual([held.tuned.f16Pack, held.tuned.submissionMs, held.tuned.submissionReads, held.tuned.submissionWindow], [0, 90, 2.7e8, 4])
 })
+
+for (const fail of [false, true]) {
+  test(`WebGPU packing waits for both pipelines and restores dry-run state${fail ? " on error" : ""}`, async () => {
+    const { state, layers } = fixture(false, fail)
+    const visited: number[] = []
+    let settled = false
+    const gpu = Object.assign(state.gpu, {
+      deferPipelines: false,
+      startDryRun() { this.deferPipelines = true },
+      endDryRun() { this.deferPipelines = false },
+      async settlePipelines() {
+        assert.equal(this.deferPipelines, false)
+        await new Promise(resolve => setImmediate(resolve))
+        settled = true
+      }
+    })
+    const forward = state.forwardHidden.bind(state)
+    state.forwardHidden = async (...args) => {
+      if (gpu.deferPipelines) visited.push(state.tuned.f16Pack!)
+      else assert.equal(settled, true, "real forward started during compilation")
+      await forward(...args)
+    }
+    const pending = state.choosePromptPacking.call(state)
+    if (fail) await assert.rejects(pending, /probe failed/)
+    else await pending
+    assert.deepEqual(visited, [3, 0])
+    assert.equal(settled, true)
+    assert.equal(gpu.deferPipelines, false)
+    assert.equal(state.layers, layers)
+  })
+}
