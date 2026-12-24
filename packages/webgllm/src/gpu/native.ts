@@ -1329,9 +1329,9 @@ ${rms ? `    var s = vec4<f32>(0.0);
 /**
  * bufferMatvec's work as split partial sums, one K-slice per lane.
  * A lane takes a group of four output rows. Two threads take a pair
- * each (p, p + 2), or one thread takes the whole group for a 4-bit
- * batch. A workgroup of 64 threads holds 32 / lanes or 64 / lanes row
- * groups (x) of one token (y). With paired rows, neighbouring threads
+ * each (p, p + 2), or one thread takes the whole group. For one token
+ * the four-output kernel uses 32 threads to keep the same number of
+ * workgroups as the 64-thread paired kernel. With paired rows, neighbouring threads
  * read neighbouring words at ~30 GB/s on a Pixel 10 Pro (byte texels
  * gave ~19) and over 800 on an M3 Ultra (texels gave ~360). Row r's block
  * is 16 bytes: byte i of word w holds weight 4w + i in its low nibble and
@@ -1341,19 +1341,19 @@ ${rms ? `    var s = vec4<f32>(0.0);
  * either way each slice is times the row's 1 / RMS, from uR's partial sums of
  * squares (kernels.ts's matmulSplitRgba4 alike).
  */
-export function bufferPairs(o: { normed: false | "weights" | "prescaled"; lanes: number; format: "rgba16float" | "rgba32float"; bits?: 4 | 8; zeros?: boolean; whole?: boolean }): NativeSpec {
+export function bufferPairs(o: { normed: false | "weights" | "prescaled"; lanes: number; format: "rgba16float" | "rgba32float"; bits?: 4 | 8; zeros?: boolean; whole?: boolean; single?: boolean }): NativeSpec {
   const weights = o.normed === "weights"
   const rms = !!o.normed
-  // With multiple tokens there are enough workgroups for a thread to
-  // write all four rows itself. This shares the activation loads between
-  // the two pairs and eliminates their workgroup exchange and barrier.
+  // Computing all four rows shares the activation loads between the
+  // two pairs and eliminates their workgroup exchange and barrier.
   const whole = o.whole && o.bits !== 8
   const offsets = whole ? [0, 1, 2, 3] : [0, 2]
   const dots = offsets.map((r) =>
     `rd(bW[base + kb * 4${r ? ` + ${r}` : ""}], A0, A1, A2, A3, A4, A5, A6, A7)`
   ).join(", ")
   const T = whole ? o.lanes : 2 * o.lanes
-  const G = 64 / T
+  const wg = whole && o.single ? 32 : 64
+  const G = wg / T
   const A = weights
     ? Array.from({ length: 8 }, (_, j) => `      let A${j} = textureLoad(tA, vec2<i32>(kb * 8 + ${j}, m), 0) * textureLoad(tNorm, vec2<i32>(kb * 8 + ${j}, 0), 0);`).join("\n")
     : [0, 1, 2, 3].map((j) => `      let a${j} = textureLoad(tA, vec2<i32>(u.aOff + kb * 4 + ${j}, m), 0);
@@ -1380,7 +1380,7 @@ fn s8(w: u32) -> vec4<f32> { return vec4<f32>(bitcast<vec4<i32>>(vec4<u32>(w) <<
 fn rd8(q0: vec4<u32>, q1: vec4<u32>, A0: vec4<f32>, A1: vec4<f32>, A2: vec4<f32>, A3: vec4<f32>, A4: vec4<f32>, A5: vec4<f32>, A6: vec4<f32>, A7: vec4<f32>) -> f32 {
   return dot(s8(q0.x), A0) + dot(s8(q0.y), A1) + dot(s8(q0.z), A2) + dot(s8(q0.w), A3) + dot(s8(q1.x), A4) + dot(s8(q1.y), A5) + dot(s8(q1.z), A6) + dot(s8(q1.w), A7);
 }
-@compute @workgroup_size(64)
+@compute @workgroup_size(${wg})
 fn main(@builtin(local_invocation_index) l: u32, @builtin(workgroup_id) w: vec3<u32>) {
   let t = i32(l % ${T}u);
 ${whole ? `  let lane = t;` : `  let lane = t / 2;

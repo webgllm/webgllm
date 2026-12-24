@@ -5680,14 +5680,17 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
         : 1
       const bits = w.bits === 8 ? 8 : 4
       const zeros = w.packed
-      // A thread can take all four outputs when the batch provides
-      // enough parallel work. Pairs still win for very short batches.
-      const whole = lanes > 1 && bits === 4 && rows >= 4
-      const key = `${normed} ${format} ${lanes} ${bits} ${zeros} ${whole}`
+      // The single-token tuning compares the cooperative matvec with
+      // an independent lane doing all four outputs. For symmetric Q4
+      // the latter can share activation reads without a barrier.
+      const single = lanes > 1 && bits === 4 && !zeros && rows === 1 &&
+        this.tuned.matvec === 0 && (this.tuned.lanes ?? TUNING.lanes) === 0
+      const whole = single || (lanes > 1 && bits === 4 && rows >= 4)
+      const key = `${normed} ${format} ${lanes} ${bits} ${zeros} ${whole} ${single}`
       let spec = this.bufferSpecs.get(key)
       if (!spec)
         this.bufferSpecs.set(key, (spec = lanes > 1
-          ? bufferPairs({ normed, lanes, format, bits, zeros, whole })
+          ? bufferPairs({ normed, lanes, format, bits, zeros, whole, single })
           : bufferMatvec({ normed, wg: TUNING.bufferMatvecThreads, format, bits, zeros })))
       this.gpu.run({
         name: "matmul",
