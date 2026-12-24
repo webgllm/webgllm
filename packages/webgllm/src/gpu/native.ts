@@ -1888,11 +1888,13 @@ ${[0, 1, 2, 3].map((j) => `      let a${j} = textureLoad(tA, vec2<i32>(kb * 4 + 
  * the dequantized weights from a storage buffer (bufferDequant's
  * `toBuffer`: row r at r · uStride h2 texels) and `trips` steps of two K
  * texels a slice (uKqSlice = 2 · trips: a pipeline a slice length; 0: as
- * many as the slice has, for a last slice cut short). An M3
+ * many as the slice has, for a last slice cut short). With 'slice',
+ * all slices are whole and their length is a uniform so matrices of
+ * different widths can share a single pipeline. An M3
  * Ultra ran LFM3's prompt matmuls 1.14x as fast this way as the GLSL
  * pass, with the same output (bench/gemm-exact.html).
  */
-export function promptMatmulBuffer(o: { trips: number; rowGroups?: number }): NativeSpec {
+export function promptMatmulBuffer(o: { trips: number | "slice"; rowGroups?: number }): NativeSpec {
   // rowGroups a thread (adjacent row groups: 4 rows each), workgroups of
   // wx rect rows by wy threads' row groups.
   const tm = o.rowGroups ?? 1
@@ -1933,8 +1935,9 @@ ${I.map((i) => `  let ok${i} = ${i === 0 ? "true" : `g0 + ${i} < i32(u.rect.x + 
   let c${i} = row${i} / u.hd;
   let wb${i} = (row${i} - c${i} * u.hd) * u.stride + ((c${i} * u.kqW - u.kq0 + kq0) >> 1u);
 ${T.map((t) => `  var acc${t}_${i} = vec4<f32>(0.0);`).join("\n")}`).join("\n")}
-  ${o.trips > 0 ? "" : "let trips = (min(u.kq, kq0 + u.kqSlice) - kq0) >> 1u;"}
-  for (var it = 0; it < ${o.trips > 0 ? o.trips : "trips"}; it++) {
+  ${o.trips === "slice" ? "let trips = u.kqSlice >> 1u;"
+    : o.trips > 0 ? "" : "let trips = (min(u.kq, kq0 + u.kqSlice) - kq0) >> 1u;"}
+  for (var it = 0; it < ${o.trips === "slice" || o.trips <= 0 ? "trips" : o.trips}; it++) {
     let ta = (kq0 >> 1u) + it;
 ${I.map((i) => `    let W${i}_0 = bW[wb${i} + it]; let W${i}_1 = bW[wb${i} + it + u.stride]; let W${i}_2 = bW[wb${i} + it + 2 * u.stride]; let W${i}_3 = bW[wb${i} + it + 3 * u.stride];`).join("\n")}
 ${T.map((t) => `    let A${t} = textureLoad(tA, vec2<i32>(ta, m0 + ${t}), 0);`).join("\n")}

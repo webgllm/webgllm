@@ -353,11 +353,20 @@ export class WebGpu extends PacedGpu<Fence> {
     return x.pipeline
   }
 
+  // On a cold M4 iPad, a fresh pipeline cost over 200 ms and a cached
+  // one under 4 ms. Require two batches averaging over 100 ms of wait
+  // per pipeline so a single slow submission can't change the choice.
+  private slowCompiles = 0
+  get costlyPipelines() { return this.slowCompiles >= 2 }
+
   /** Waits for the pipelines deferPipelines left compiling. */
   async settlePipelines() {
     const pending = this.pendingPipelines
     this.pendingPipelines = []
+    const started = performance.now()
     await Promise.all(pending)
+    if (pending.length && performance.now() - started > 100 * pending.length)
+      this.slowCompiles++
   }
 
   /** A compute pipeline: made now, or (deferPipelines) in the background, handed to `set` when it's done. */

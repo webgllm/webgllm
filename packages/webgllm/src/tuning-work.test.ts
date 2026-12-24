@@ -251,3 +251,21 @@ test("native prompt rows are timed once in both orders on the feed-forward down 
   await assert.rejects(engine.measurePromptRows(), /interrupted/)
   assert.equal(engine.tuned.gemmRowGroups, undefined)
 })
+
+test("a shared prompt matmul uses the current full slice and keeps the clipped tail separate", () => {
+  const engine = Object.assign(Object.create(Engine.prototype), {
+    gpu: { coopThreads: 32768 }, bufferSpecs: new Map(), tuned: {}
+  })
+  const fast = engine.promptBufferSpec(64)
+  assert.notEqual(fast, engine.promptBufferSpec(128))
+  const tail = engine.promptBufferSpec(0)
+  engine.tuned.sharedGemmLoop = true
+  const shared = engine.promptBufferSpec(64)
+  assert.notEqual(shared, fast)
+  assert.equal(shared, engine.promptBufferSpec(128))
+  assert.match(shared.code, /let trips = u.kqSlice >> 1u;/)
+  assert.equal(tail, engine.promptBufferSpec(0))
+  assert.match(tail.code, /min\(u.kq, kq0 \+ u.kqSlice\)/)
+  engine.tuned.gemmRowGroups = 2
+  assert.notEqual(shared, engine.promptBufferSpec(64))
+})

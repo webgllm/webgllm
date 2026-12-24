@@ -710,6 +710,8 @@ export type Tuned = {
   splitPrompt?: boolean
   /** Row groups per thread in the native WebGPU prompt matmul, timed once. */
   gemmRowGroups?: 1 | 2
+  /** Share the full-slice prompt shader across matrix sizes when compilation is costly. */
+  sharedGemmLoop?: boolean
   streamMatvec?: boolean
   submissionReads?: number
   /** Measured overlap; zero records that larger submissions missed rendering deadlines. */
@@ -767,7 +769,9 @@ export function timesAgain(stored: Tuned): boolean {
 
 /** Whether two tunings run prompts through the same kernels, so that a timing of one is a timing of the other. */
 function sameKernels(a: Tuned, b: Tuned) {
-  return (a.f16Pack ?? null) === (b.f16Pack ?? null) && (a.f16Matmul ?? null) === (b.f16Matmul ?? null)
+  return !!a.sharedGemmLoop === !!b.sharedGemmLoop &&
+    (a.f16Pack ?? null) === (b.f16Pack ?? null) &&
+    (a.f16Matmul ?? null) === (b.f16Matmul ?? null)
 }
 
 /**
@@ -1241,6 +1245,10 @@ export class Engine {
     this.orderStage = null
     this.uploads = new Uint32Array(0)
     started = performance.now()
+    // Use the wait for the upload pipelines before the first prompt
+    // multiply. Keep this choice across tuning and cached loads.
+    if ("costlyPipelines" in this.gpu && this.gpu.costlyPipelines)
+      this.tuned.sharedGemmLoop = true
     await this.choosePromptPacking(signal)
     this.loadMs.packing = performance.now() - started
     started = performance.now()
@@ -1911,6 +1919,7 @@ export class Engine {
       flashDecode: null,
       lanes: null,
       matvec: null,
+      sharedGemmLoop: before.sharedGemmLoop,
       streamMatvec: before.streamMatvec,
       submissionReads: before.submissionReads,
       submissionOverlap: before.submissionOverlap,
@@ -2199,6 +2208,7 @@ export class Engine {
         flashDecode,
         lanes,
         flashDecodeFrom: flashDecode == null ? undefined : keys,
+        sharedGemmLoop: before.sharedGemmLoop,
         streamMatvec: before.streamMatvec,
         submissionReads: before.submissionReads,
         submissionOverlap: before.submissionOverlap,
@@ -5801,9 +5811,10 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
   private promptBufferSpec(trips: number) {
     const rowGroups = TUNING.gemmRowGroups > 0 ? TUNING.gemmRowGroups
       : this.gpu.coopThreads > 0 ? this.tuned.gemmRowGroups ?? 1 : 2
-    const key = `gemm ${trips} ${rowGroups}`
+    const count = trips > 0 && this.tuned.sharedGemmLoop ? "slice" : trips
+    const key = `gemm ${count} ${rowGroups}`
     let spec = this.bufferSpecs.get(key)
-    if (!spec) this.bufferSpecs.set(key, (spec = promptMatmulBuffer({ trips, rowGroups })))
+    if (!spec) this.bufferSpecs.set(key, (spec = promptMatmulBuffer({ trips: count, rowGroups })))
     return spec
   }
   /**

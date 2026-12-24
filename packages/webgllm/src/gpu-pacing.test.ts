@@ -263,3 +263,22 @@ test("WebGPU pipeline discovery leaves texture contents alone until the real upl
   write()
   assert.equal(writes, 1)
 })
+
+test("two slow batches are required before sharing prompt loop lengths", async (t) => {
+  const { WebGpu } = await import("./gpu/webgpu.js")
+  const gpu = Object.assign(Object.create(WebGpu.prototype), { slowCompiles: 0 })
+  let now = 0
+  t.mock.method(performance, "now", () => now)
+  const wait = async (n: number, ms: number) => {
+    gpu.pendingPipelines = Array.from({ length: n }, () => Promise.resolve())
+    const done = gpu.settlePipelines()
+    now += ms
+    await done
+  }
+  await wait(0, 200)
+  await wait(4, 200)
+  await wait(1, 101)
+  assert.equal(gpu.costlyPipelines, false)
+  await wait(2, 220)
+  assert.equal(gpu.costlyPipelines, true)
+})
