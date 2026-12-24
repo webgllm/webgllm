@@ -3049,9 +3049,10 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
         for (let i = 0; i < options.length; i++) await timed(i)
       } else if (
         options.length === 2 && verificationRows < probeRows &&
-        // A short check can reverse a slow full trial. A cold first
-        // win by the challenger also needs full-size confirmation.
-        (!coldPair || (samples[0][0] <= 2 * this.gpu.expectedFrameMs && samples[0][0] <= samples[1][0]))
+        // Keep the short check when a full pair fits the probe budget.
+        // A cold win by the challenger still needs full-size confirmation.
+        (!coldPair || (samples[0][0] + samples[1][0] <= PACKING_PROBE_MS &&
+          samples[0][0] <= samples[1][0]))
       ) {
         const winner = samples[1][0] < samples[0][0] ? 1 : 0, other = 1 - winner
         if (samples[winner][0] < samples[other][0] * 0.8) {
@@ -3089,7 +3090,10 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
         // PACKING_PROBE_PAIRS: the other way must win them all.
         const spent = () => samples.reduce((sum, row) => sum + row.reduce((a, ms) => a + ms, 0), 0)
         const pair = () => samples.reduce((sum, row) => sum + row[row.length - 1], 0)
-        while (samples[0].length < PACKING_PROBE_PAIRS && spent() + pair() <= PACKING_PROBE_MS) {
+        // The alternate must win every warm round. The reverse pair is
+        // never dropped, so a loss there already settles a fresh choice.
+        const settled = coldPair && !compiled && !repeatFirst
+        while (!settled && samples[0].length < PACKING_PROBE_PAIRS && spent() + pair() <= PACKING_PROBE_MS) {
           const forward = samples[0].length % 2 === (repeatFirst ? 1 : 0)
           for (let k = 0; k < options.length; k++) await timed(forward ? k : options.length - 1 - k)
         }

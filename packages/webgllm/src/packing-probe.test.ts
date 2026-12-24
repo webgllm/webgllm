@@ -493,3 +493,16 @@ test("a previous packing choice keeps its explicit warm-up", async (t) => {
   assert.deepEqual(trials.slice(0, 2), [[3, 64], [0, 64]])
   assert.equal(tuned.f16Pack, 0)
 })
+
+test("a decisive pair within the packing budget uses the short check even past two frames", async (t) => {
+  const { trials, tuned } = await preparedTrials(t, [68, 125, 20, 12])
+  assert.deepEqual(trials, [[3, 512], [0, 512], [0, 64], [3, 64]])
+  assert.equal(tuned.f16Pack, 3)
+})
+
+test("a warm reverse loss settles a fresh layout even when more pairs fit", async (t) => {
+  const { trials, tuned } = await preparedTrials(t, [28, 30, 22, 11])
+  assert.deepEqual(trials, [[3, 512], [0, 512], [0, 512], [3, 512]])
+  assert.equal(tuned.f16Pack, 3)
+  assert.equal(tuned.submissionMs, 11)
+})
