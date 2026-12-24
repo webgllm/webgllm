@@ -983,6 +983,9 @@ const PER_LAYER_ROWS_KEPT = 1024
  */
 export const MIN_CONTEXT_LENGTH = 3
 
+/** Default prompt batch before scaling for smaller models. */
+export const PROMPT_BATCH = 512
+
 /**
  * expandQ6's bytes (RGBA8 texels, a row group's row: per super-block, each
  * row's 64) rearranged as EXPAND_Q6_WORDS lays them out: 16-byte runs, run
@@ -1255,6 +1258,83 @@ export class Engine {
     signal?.throwIfAborted()
     await this.chooseMatvec()
     this.loadMs.matvec = performance.now() - started
+  }
+
+  /**
+   * Walk one layer of each kind on an isolated engine while the file is
+   * arriving. Only WebGPU's pipeline cache survives. The real load still
+   * chooses the layouts, times the alternatives and checks the result.
+   */
+  async prepareDownload(config: ModelConfig, layers: LayerWeights[], bits: 4 | 6 | 8, done: () => boolean) {
+    const gpu = this.gpu
+    if (!("planPipelines" in gpu) || done()) return
+    await gpu.planPipelines(async () => {
+      this.configure({ ...config, numLayers: layers.length, layerTypes: layers.map(l => l.type) })
+      this.rgba4Layers = false
+      this.layers = layers.map(l => this.layer(l))
+      this.embeddingRows = config.vocabSize
+      this.finalNorm = this.f32(config.hiddenSize, 1)
+      this.tuned.f16Pack = 3
+      // Finish a batch before starting another. These are also the waits
+      // the real upload uses to decide whether to share the matmul loop.
+      for (const expanded of bits === 6 ? [true, false] : [false]) {
+        this.headChoice = { expanded, split: this.q6HeadSplit }
+        this.resizeScoreBuffers()
+        this.embedding = this.allocateMatrix(config.vocabSize, config.hiddenSize, bits, false)
+        const e = this.embedding
+        if (e.q6Ordered || expandOnGpu(e, this.buffers.act)) {
+          // The upload pass needs a rectangle, but no weight bytes.
+          this.writeMatrix(e, {
+            bits, N: Math.min(1024, e.N), K: e.K,
+            quants: new Uint32Array(0), scales: new Uint16Array(0), zeros: null
+          }, 0)
+        }
+        await gpu.settlePipelines()
+        if (done()) return
+        await this.head(0, 1)
+        await gpu.settlePipelines()
+        if (done()) return
+      }
+      for (const t of this.matrixTextures(this.embedding)) gpu.zero(t)
+      this.tuned.sharedGemmLoop = gpu.costlyPipelines
+      const full = this.layers.find(l => l.attention && l.type !== "sliding_attention")
+      const keys = Math.min(4096, this.contextLength)
+      if (full?.attention && this.mrt.chunks && keys > 4 * TUNING.flashPast) {
+        const layer = { ...full.attention, kv: this.kvTexture(keys) }
+        for (const mode of [0, 1]) {
+          this.tuned.flashDecode = mode
+          await this.attention(layer, full.type, 1, keys - 1, 0, this.buffers.qkvg)
+        }
+        this.tuned.flashDecode = null
+      }
+      const prompt = new Array<number>(Math.min(128, this.contextLength, this.batchSize)).fill(0)
+      if (this.activationCopyFits()) {
+        this.tuned.f16Pack = 0
+        await this.forwardHidden(prompt, { fullRows: true })
+        this.tuned.f16Pack = 3
+        this.f16Trim()
+        await gpu.settlePipelines()
+        if (done()) return
+      }
+      for (const lanes of [0, 32768]) {
+        this.tuned.lanes = lanes
+        this.tuned.matvec = lanes ? 1 : 0
+        this.reset()
+        await this.forwardHidden([0])
+        await gpu.settlePipelines()
+        if (done()) return
+        this.reset()
+        await this.forwardHidden(prompt, { fullRows: true })
+        await gpu.settlePipelines()
+        if (done()) return
+      }
+      this.reset()
+      await this.warmUpLayers()
+      await gpu.settlePipelines()
+      if (done() || !this.canDraft) return
+      this.reset()
+      await this.warmDraftBatches()
+    })
   }
 
   private configure(config: ModelConfig) {
@@ -2415,7 +2495,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 s=texelFetch(uPrev,p,0)*0.5;for(
       false,
       !!m.zeroHalves
     )
-    this.writeMatrix(gm, m, 0)
+    if (!("planning" in this.gpu && this.gpu.planning)) this.writeMatrix(gm, m, 0)
     this.storeQuants(gm)
     return gm
   }

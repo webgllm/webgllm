@@ -10,7 +10,8 @@ import type { GpuNote } from "./storage.js"
 import { uploadedGgufWeights, canReleaseStaging } from "./upload-staging.js"
 import { blobSource, keptSource, storedSources } from "./byte-source.js"
 import { ggufShape, readGgufHeader, type GgufHeader } from "./gguf.js"
-import { Engine, MAX_CHUNKS, retimedTuning, timesAgain, TUNING, tuningToRetime } from "./engine.js"
+import { compileLayers, ggufHeaderSpeedShape } from "./speed-probe.js"
+import { Engine, PROMPT_BATCH, MAX_CHUNKS, retimedTuning, timesAgain, TUNING, tuningToRetime } from "./engine.js"
 import { MIN_TEXTURE_SIZE } from "./limits.js"
 import { GpuError } from "./gpu/gl.js"
 import { WebGpu } from "./gpu/webgpu.js"
@@ -352,7 +353,7 @@ const keptFiles = new Map<Engine, () => Promise<void>>()
  * slower on an M3, and nothing the GPU reports tells where the room is
  * short (an M3 and an iPhone report the same limits).
  */
-export const PROMPT_BATCH = 512
+export { PROMPT_BATCH }
 
 class Superseded extends Error {
   constructor() {
@@ -368,7 +369,7 @@ const downloads = createSharedDownloads<File>()
  * `share` (a load's uploading takes the rest). Needs no GPU: a worker may
  * only download.
  */
-async function fetchFiles(model: string, signal: AbortSignal, share = 0.9) {
+async function fetchFiles(model: string, signal: AbortSignal, share = 0.9, preview?: (prefix: Uint8Array) => void) {
   // The page sends a resolved model's meta; a page that doesn't has it resolved here.
   const meta = await resolveModel(model)
   const weights: Array<ModelFile> =
@@ -414,7 +415,7 @@ async function fetchFiles(model: string, signal: AbortSignal, share = 0.9) {
         ? Promise.resolve(stored[i])
         : downloads(
             `${file.repo}/${file.path}`,
-            (onProgress, shared) => download(file, onProgress, shared),
+            (onProgress, shared) => download(file, onProgress, shared, file === weights[0] ? preview : undefined),
             (bytes, size) => {
               loaded[i] = bytes
               totals[i] = Math.max(totals[i], size)
@@ -450,6 +451,33 @@ async function fetchFiles(model: string, signal: AbortSignal, share = 0.9) {
     generationFile,
     weightFiles: rest
   }
+}
+
+/** The header is a hint only. A resumed or retried transfer can change
+ * files, so parse and validate the complete stored file again at load. */
+async function prepareDownload(gpu: WebGpu, prefix: Uint8Array, contextLength: number | undefined, done: () => boolean) {
+  const header = await readGgufHeader({
+    size: prefix.length,
+    read: async (offset, length) => prefix.subarray(offset, offset + length)
+  })
+  if (done()) return
+  const arch = header.metadata.get("general.architecture")
+  if (typeof arch !== "string") return
+  const count = Number(header.metadata.get(arch + ".block_count"))
+  if (!Number.isSafeInteger(count) || count < 1 || count > 1024) return
+  const shape = ggufHeaderSpeedShape(header)
+  const c = shape.config
+  // Only predict the byte-weight path with dense attention and convolution.
+  // Other shapes follow normal loading, as do very small contexts.
+  if (c.linear || c.streams || c.perLayer || !c.layerTypes.includes("conv") ||
+      Math.min(contextLength ?? Infinity, c.contextLength) < TUNING.f16MinRows ||
+      c.hiddenSize > gpu.limits.maxTextureSize || c.convKernel > 64 ||
+      c.headDim > 256 || c.numHeads > 256 || c.vocabSize > 1 << 20 ||
+      shape.kinds.length > 8) return
+  const probe = new Engine(new OffscreenCanvas(1, 1), {
+    gpu, contextLength, batchSize: TUNING.promptBatch > 0 ? TUNING.promptBatch : PROMPT_BATCH
+  })
+  await probe.prepareDownload(c, compileLayers(shape), shape.embedding.bits, done)
 }
 
 /** Attention's largest relative error the self-check passes (right: ~2e-4). */
@@ -507,15 +535,27 @@ async function load(
         `This GPU's textures go up to ${maxTextureSize} texels; the model needs ${MIN_TEXTURE_SIZE}.`
       )
     }
-    const {
-      cached,
-      tokenizerFile,
-      tokenizerConfigFile,
-      templateFile,
-      generationFile,
-      weightFiles
-    } = await fetchFiles(model, signal)
-    lap("files")
+    let finished = false
+    let preparing: Promise<void> | undefined
+    const done = () => finished || signal.aborted
+    const preview = webgpu && meta.files.kind === "gguf" && TUNING.deferWarmUp > 0 && TUNING.layerRgba4 < 0
+      ? (prefix: Uint8Array) => {
+          if (done()) return
+          // Missing/partial headers and unsupported shapes must never
+          // interrupt a download. Normal loading remains authoritative.
+          preparing = prepareDownload(webgpu, prefix, contextLength, done).catch(() => undefined)
+        }
+      : undefined
+    const files = await fetchFiles(model, signal, 0.9, preview).finally(async () => {
+      finished = true
+      lap("files")
+      // Join even on failure, before the device can be released or reused.
+      if (preparing) {
+        await preparing
+        lap("pipelineWait")
+      }
+    })
+    const { cached, tokenizerFile, tokenizerConfigFile, templateFile, generationFile, weightFiles } = files
     // Downloads waiting on this load needn't wait for the GPU.
     post({ type: "stored", model })
     post({ type: "progress", model, progress: cached ? 0 : 0.9, cached })

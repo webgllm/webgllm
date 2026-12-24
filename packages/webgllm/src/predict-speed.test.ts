@@ -494,3 +494,47 @@ test("a prediction remembered before the probe's code was part of its key is mea
   assert.ok(prediction.prompt > 1)
   assert.equal((await predictHere("m", {}, f.deps)).report.cached, true)
 })
+
+test("download planning compiles from layer shapes without weight buffers or GPU dispatches", async () => {
+  const { Engine } = await import("./engine.js")
+  const { WebGpu } = await import("./gpu/webgpu.js")
+  const { compileLayers } = await import("./speed-probe.js")
+  const layers = compileLayers(shape)
+  assert.equal(layers[0].gateUp.quants.byteLength, 0)
+  assert.equal(layers[0].gateUp.scales.byteLength, 0)
+  let pipelines = 0, buffers = 0, scopes = 0, pending = 0
+  const device = {
+    limits: { maxTextureDimension2D: 16384, maxStorageTexturesPerShaderStage: 16, maxSampledTexturesPerShaderStage: 32, minUniformBufferOffsetAlignment: 256 },
+    features: new Set(), lost: new Promise(() => {}), addEventListener() {},
+    createBuffer() { buffers++; return {} },
+    createBindGroupLayout() { return {} }, createPipelineLayout() { return {} },
+    createShaderModule() { return {} },
+    pushErrorScope() { scopes++ },
+    async popErrorScope() { scopes--; return null },
+    async createComputePipelineAsync() {
+      pending++
+      await Promise.resolve()
+      pipelines++
+      pending--
+      return {}
+    }
+  }
+  const gpu = new WebGpu(device as unknown as GPUDevice, "test")
+  const probe = new Engine({} as OffscreenCanvas, { gpu, batchSize: 512, contextLength: 8192 })
+  await probe.prepareDownload(config, layers, 6, () => false)
+  assert.ok(pipelines > 20)
+  assert.equal(buffers, 1, "only the device's initial uniform buffer")
+  assert.equal(pending, 0)
+  assert.equal(scopes, 0)
+  assert.equal(gpu.bytes, 0)
+  assert.equal(gpu.planning, false)
+  assert.equal(gpu.deferPipelines, false)
+  assert.equal(gpu.activePhase, "load")
+  const total = pipelines
+  await probe.prepareDownload(config, layers, 6, () => true)
+  assert.equal(pipelines, total)
+  await assert.rejects(gpu.planPipelines(async () => { throw new Error("interrupted") }), /interrupted/)
+  assert.equal(gpu.planning, false)
+  assert.equal(gpu.deferPipelines, false)
+  assert.equal(scopes, 0)
+})
