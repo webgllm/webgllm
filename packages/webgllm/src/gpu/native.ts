@@ -2119,4 +2119,4 @@ fn main(@builtin(local_invocation_index) l: u32, @builtin(workgroup_id) w: vec3<
   }
 }
 
-export const NATIVE_CODE: Array<unknown> = [PRESCALE, SITE_COLUMNS]
+export const NATIVE_CODE: Array<unknown> = [PRESCALE, SITE_COLUMNS, chunkPass]

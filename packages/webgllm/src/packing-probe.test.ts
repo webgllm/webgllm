@@ -505,6 +505,15 @@ test("a cold WebGPU pair cannot by itself switch the prompt layout", async (t) =
   assert.equal(tuned.submissionMs, 210)
 })
 
+test("a narrow reverse win still counts after the cold packing pair is replaced", async (t) => {
+  // After dropping the cold pair, 300 vs 303 ms misses the 2% margin.
+  // The faster final pair must not make that reverse trial look cold too.
+  const { trials, tuned } = await preparedTrials(t, [340, 400, 300, 303, 210, 190])
+  assert.deepEqual(trials.map(([pack]) => pack), [3, 0, 0, 3, 3, 0])
+  assert.equal(tuned.f16Pack, 3)
+  assert.equal(tuned.submissionMs, 210)
+})
+
 test("two warm wins can replace the default after a cold WebGPU pair", async (t) => {
   const { tuned } = await preparedTrials(t, [300, 450, 210, 320, 330, 220])
   assert.equal(tuned.f16Pack, 0)

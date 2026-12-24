@@ -3070,12 +3070,13 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
             verifiedWinner = winner
         }
       }
+      let replacedColdPair = false
       if (verifiedWinner < 0) {
         for (let i = options.length - 1; i >= 0; i--) await timed(i)
         // Only two warm comparisons may replace the default. If the
         // challenger wins the reverse pair, repeat the cold pair last.
-        const repeatFirst = coldPair && !compiled && samples[1][1] < samples[0][1]
-        if (repeatFirst) {
+        replacedColdPair = coldPair && !compiled && samples[1][1] < samples[0][1]
+        if (replacedColdPair) {
           for (const row of samples) row.shift()
           for (const row of work) row.shift()
           for (let i = 0; i < options.length; i++) await timed(i)
@@ -3093,9 +3094,9 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
         const pair = () => samples.reduce((sum, row) => sum + row[row.length - 1], 0)
         // The alternate must win every warm round. The reverse pair is
         // never dropped, so a loss there already settles a fresh choice.
-        const settled = coldPair && !compiled && !repeatFirst
+        const settled = coldPair && !compiled && !replacedColdPair
         while (!settled && samples[0].length < PACKING_PROBE_PAIRS && spent() + pair() <= PACKING_PROBE_MS) {
-          const forward = samples[0].length % 2 === (repeatFirst ? 1 : 0)
+          const forward = samples[0].length % 2 === (replacedColdPair ? 1 : 0)
           for (let k = 0; k < options.length; k++) await timed(forward ? k : options.length - 1 - k)
         }
       }
@@ -3114,8 +3115,9 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       const earlier = this.incumbent?.tuned
       const standing = earlier?.f16Pack == null ? 0 : Math.max(0, options.findIndex((o) =>
         o.pack === earlier.f16Pack && (!native || o.matmul === earlier.f16Matmul)))
-      // (A cold first round counts neither as a loss nor as timer noise: see warmRounds.)
-      const warm = warmRounds(samples)
+      // Once the cold pair is replaced, the first remaining pair is the
+      // warm reverse trial. It must also clear the winning margin.
+      const warm = replacedColdPair ? samples : warmRounds(samples)
       const margin = earlier?.f16Pack == null ? 0.98 : keepMargin(warm)
       const eligible = this.packingReport.filter((_, i) =>
         i === standing || (verifiedWinner >= 0
