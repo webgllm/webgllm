@@ -192,7 +192,7 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
       return logits
     },
     // The candidates with the mask in force (refused ones at -Infinity), and without it when asked for too.
-    async candidates(_row = 0, _k = 0, _penalty = 1, _guess = false, _presence = 0, unmaskedToo = false) {
+    async candidates(_row = 0, _k = 0, _penalty = 1, _guess = false, _presence = 0, unmaskedToo = false, _guessFraction?: number) {
       const [ids, logits] = options.candidates ?? rankedCandidates(_row)
       const raw = { ids: Int32Array.from(ids), logits: Float32Array.from(logits) }
       reads.unmaskedToo.push(unmaskedToo)
@@ -200,7 +200,7 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
       const unmasked = { ids: raw.ids, logits: raw.logits.map((l, i) => refused.has(ids[i]!) ? -Infinity : l) }
       return unmaskedToo && current ? { ...masked, unmasked } : masked
     },
-    async pick(_row: number, rows: number, _k = 0, _penalty = 1, _seen: unknown[] = [], _guess = false, _row0 = 0, _presence = 0, unmaskedToo = false) {
+    async pick(_row: number, rows: number, _k = 0, _penalty = 1, _seen: unknown[] = [], _guess = false, _row0 = 0, _presence = 0, unmaskedToo = false, _guessFraction?: number) {
       return Promise.all(Array.from({ length: rows }, (_, r) => this.candidates(r, 0, 1, false, 0, unmaskedToo)))
     }
   }
@@ -2250,4 +2250,34 @@ test("the pipeline can stop and resume during a seeded reply without changing an
   assert.equal(adaptive.guesses[0], true)
   assert.ok(adaptive.guesses.slice(8, 40).includes(false))
   assert.ok(adaptive.guesses.slice(80, 90).every(Boolean))
+})
+
+test("a sampled miss keeps the measured read-ahead limit on the next single-token guess", async (t) => {
+  const a = id("a"), b = id("b")
+  const s = scripted([], { candidates: [[a, b], [0, -Infinity]] })
+  const engine = s.model.engine
+  let clock = 0, draws = 0
+  t.mock.method(performance, "now", () => clock)
+  const candidates = engine.candidates.bind(engine)
+  const limits: Array<number | undefined> = []
+  engine.candidates = async (row, k, penalty, guess, presence, both) => {
+    clock += 25
+    draws++
+    engine.guessing = !!guess
+    // Five timed hits have established a 4 ms limit. Miss twice in a row.
+    engine.guessedToken = draws === 7 || draws === 8 ? b : a
+    return candidates(row, k, penalty, guess, presence, both)
+  }
+  engine.dropGuess = engine.keepGuess = () => { engine.guessing = false }
+  engine.pick = async (row, rows, k, penalty, _seen, guess, _row0, presence, both, fraction) => {
+    assert.equal(rows, 1)
+    assert.equal(guess, true)
+    limits.push(fraction)
+    return [await engine.candidates(row, k, penalty, guess, presence, both, fraction)]
+  }
+  await s.generate(request({
+    sampling: { temperature: 0.1, top_k: 2, repetition_penalty: 1 },
+    seed: 133, maxTokens: 14, pipeline: true, speculative: false
+  }))
+  assert.deepEqual(limits, [4 / 25, 4 / 25])
 })

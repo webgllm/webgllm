@@ -13,6 +13,7 @@ function fixture(native = false, fail = false) {
     quadMatmuls: true,
     tuned: {} as {
       f16Pack?: number
+      sharedGemmLoop?: boolean
       f16Matmul?: number
       submissionReads?: number
       submissionOverlap?: number
@@ -216,13 +217,35 @@ test("new full-batch compilation retains complete warm-up and full reversed pair
   assert.equal(state.tuned.f16Pack,3)
 })
 
+// The fixture already has its weights, so load can go straight to calibration.
+const loadedWeights = {
+  [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true as const, value: undefined }) })
+}
+
+test("slow compilation preserves the prompt shader used for cached pacing", async () => {
+  for (const sharedGemmLoop of [undefined, false, true]) {
+    const { state, calls } = fixture()
+    Object.assign(state.gpu, { costlyPipelines: true })
+    const stored = { f16Pack: 3, submissionRetime: 0, submissionMs: 21, sharedGemmLoop }
+    Object.assign(state.tuned, stored)
+    await Engine.prototype.load.call(state as unknown as Engine, loadedWeights)
+    assert.equal(calls(), 0)
+    assert.deepEqual(state.tuned, stored)
+  }
+})
+
+test("slow compilation still selects the shared prompt shader for fresh calibration", async () => {
+  const { state, calls } = fixture()
+  Object.assign(state.gpu, { costlyPipelines: true })
+  await Engine.prototype.load.call(state as unknown as Engine, loadedWeights)
+  assert.ok(calls() > 0)
+  assert.equal(state.tuned.sharedGemmLoop, true)
+})
+
 for (const contextLength of [256, 32])
   test(`cold weight load calibrates within a ${contextLength}-token context`, async () => {
     const { state, calls } = fixture()
     state.contextLength = contextLength
-    const loadedWeights = {
-      [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true as const, value: undefined }) })
-    }
     await Engine.prototype.load.call(state as unknown as Engine, loadedWeights)
     if (contextLength === 256) {
       assert.ok(calls() > 0)

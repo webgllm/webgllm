@@ -1248,9 +1248,10 @@ export class Engine {
     this.orderStage = null
     this.uploads = new Uint32Array(0)
     started = performance.now()
-    // Use the wait for the upload pipelines before the first prompt
-    // multiply. Keep this choice across tuning and cached loads.
-    if ("costlyPipelines" in this.gpu && this.gpu.costlyPipelines)
+    // Only choose a shader when choosing the packing. Cached pacing and
+    // retiming both belong to the stored kernels, even after a re-download.
+    if (this.tuned.f16Pack == null && this.tuned.sharedGemmLoop === undefined &&
+        "costlyPipelines" in this.gpu && this.gpu.costlyPipelines)
       this.tuned.sharedGemmLoop = true
     await this.choosePromptPacking(signal)
     this.loadMs.packing = performance.now() - started

@@ -1897,7 +1897,8 @@ async function generate(request: GenerateRequest) {
       guess,
       0,
       presence(),
-      rowMasks !== null
+      rowMasks !== null,
+      guess && rows === 1 ? pipeline.lookahead() : undefined
     )
     if (guess && engine.guessing) guessed = engine.guessedToken
     // (One mask is every row's; else row i has its own.)
