@@ -840,8 +840,12 @@ export class ToolCallGrammar {
    * writes its markers and tags as text (`p.literal`).
    */
   private readonly opaque: ReadonlyArray<number>
-  /** The vocabulary the call is matched over: the tokenizer's, those tokens opaque. */
-  private readonly vocab: CallVocab
+  // A reply with tools available may never call one. Build the sorted
+  // vocabulary only when a mask or a token actually needs it.
+  private matchedVocab?: CallVocab
+  private get vocab() {
+    return this.matchedVocab ??= opaqueVocab(this.o.vocab, this.opaque)
+  }
   /** The tokens no JSON value takes, though its constraint would: the end of generation, and the opaque tokens (their text read as characters there). */
   private readonly notInValue: ReadonlyArray<number>
   /** Whether a token of the reply was taken in yet (before one, a model that opens its own thought may). */
@@ -856,7 +860,6 @@ export class ToolCallGrammar {
     this.tools = o.tools.map(toolSchema)
     const reasoning = o.required && o.thinks ? [o.think, o.thinkEnd].filter((t): t is number => t !== null) : []
     this.opaque = o.format === "lfm2" ? [] : [o.start, o.end, ...reasoning]
-    this.vocab = opaqueVocab(o.vocab, this.opaque)
     this.notInValue = [...o.eog, ...this.opaque]
     if (!o.startsInThinking) this.pre = this.freshPreamble()
   }
@@ -918,9 +921,10 @@ export class ToolCallGrammar {
   /** Sets the bits of the tokens that may come next in a byte-level state (see allow). */
   private walk(s: State, bits: Uint32Array, into?: (s: JsonState, rest: Uint8Array, token: number) => boolean) {
     if (s.k === "pre") return preambleBits(this.vocab, s, bits)
-    const open = s.k === "until" ? s.m === 0 : s.k === "quoted" && s.q !== 0 && !s.esc
-    if (open) {
-      const { safe, rest } = split(this.vocab, s.k === "until" ? [s.suffix[0]] : [(s as { q: number }).q, 0x5c])
+    if (s.k === "until" || (s.k === "quoted" && s.q !== 0 && !s.esc)) {
+      // Even partway through a closing tag, a token without its final
+      // byte can only continue the raw string. Walk only possible exits.
+      const { safe, rest } = split(this.vocab, s.k === "until" ? [s.suffix[s.suffix.length - 1]] : [s.q, 0x5c])
       bits.set(safe)
       allow(this.vocab, s, bits, rest, into)
     } else allow(this.vocab, s, bits, undefined, into)

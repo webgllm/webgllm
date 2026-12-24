@@ -13,6 +13,7 @@ function fixture(native = false, fail = false) {
     quadMatmuls: true,
     tuned: {} as {
       f16Pack?: number
+      sharedGemmLoop?: boolean
       f16Matmul?: number
       submissionReads?: number
       submissionOverlap?: number
@@ -216,13 +217,35 @@ test("new full-batch compilation retains complete warm-up and full reversed pair
   assert.equal(state.tuned.f16Pack,3)
 })
 
+// The fixture already has its weights, so load can go straight to calibration.
+const loadedWeights = {
+  [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true as const, value: undefined }) })
+}
+
+test("slow compilation preserves the prompt shader used for cached pacing", async () => {
+  for (const sharedGemmLoop of [undefined, false, true]) {
+    const { state, calls } = fixture()
+    Object.assign(state.gpu, { costlyPipelines: true })
+    const stored = { f16Pack: 3, submissionRetime: 0, submissionMs: 21, sharedGemmLoop }
+    Object.assign(state.tuned, stored)
+    await Engine.prototype.load.call(state as unknown as Engine, loadedWeights)
+    assert.equal(calls(), 0)
+    assert.deepEqual(state.tuned, stored)
+  }
+})
+
+test("slow compilation still selects the shared prompt shader for fresh calibration", async () => {
+  const { state, calls } = fixture()
+  Object.assign(state.gpu, { costlyPipelines: true })
+  await Engine.prototype.load.call(state as unknown as Engine, loadedWeights)
+  assert.ok(calls() > 0)
+  assert.equal(state.tuned.sharedGemmLoop, true)
+})
+
 for (const contextLength of [256, 32])
   test(`cold weight load calibrates within a ${contextLength}-token context`, async () => {
     const { state, calls } = fixture()
     state.contextLength = contextLength
-    const loadedWeights = {
-      [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true as const, value: undefined }) })
-    }
     await Engine.prototype.load.call(state as unknown as Engine, loadedWeights)
     if (contextLength === 256) {
       assert.ok(calls() > 0)
@@ -402,4 +425,116 @@ test("a second timing times the stored kernels only: the pacing kept is of the p
   // A held-up one (slower than the stored timing): the stored pacing stays.
   const held = await again(false, { ...first, f16Pack: 0, f16Matmul: null }, () => 120)
   assert.deepEqual([held.tuned.f16Pack, held.tuned.submissionMs, held.tuned.submissionReads, held.tuned.submissionWindow], [0, 90, 2.7e8, 4])
+})
+
+for (const fail of [false, true]) {
+  test(`WebGPU packing waits for both pipelines and restores dry-run state${fail ? " on error" : ""}`, async () => {
+    const { state, layers } = fixture(false, fail)
+    const visited: number[] = []
+    let settled = false
+    const gpu = Object.assign(state.gpu, {
+      deferPipelines: false,
+      startDryRun() { this.deferPipelines = true },
+      endDryRun() { this.deferPipelines = false },
+      async settlePipelines() {
+        assert.equal(this.deferPipelines, false)
+        await new Promise(resolve => setImmediate(resolve))
+        settled = true
+      }
+    })
+    const forward = state.forwardHidden.bind(state)
+    state.forwardHidden = async (...args) => {
+      if (gpu.deferPipelines) visited.push(state.tuned.f16Pack!)
+      else assert.equal(settled, true, "real forward started during compilation")
+      await forward(...args)
+    }
+    const pending = state.choosePromptPacking.call(state)
+    if (fail) await assert.rejects(pending, /probe failed/)
+    else await pending
+    assert.deepEqual(visited, [3, 0])
+    assert.equal(settled, true)
+    assert.equal(gpu.deferPipelines, false)
+    assert.equal(state.layers, layers)
+  })
+}
+
+async function preparedTrials(t: import("node:test").TestContext, ms: number[], incumbent = false) {
+  let clock = 0
+  t.mock.method(performance, "now", () => clock)
+  const { state } = fixture()
+  let dry = false
+  Object.assign(state.gpu, {
+    startDryRun() { dry = true },
+    endDryRun() { dry = false },
+    async settlePipelines() {}
+  })
+  if (incumbent) Object.assign(state, { incumbent: { tuned: { f16Pack: 0 } } })
+  const forward = state.forwardHidden.bind(state)
+  const trials: number[][] = []
+  state.forwardHidden = async (...args) => {
+    await forward(...args)
+    if (dry) return
+    trials.push([state.tuned.f16Pack!, args[0].length])
+    const elapsed = ms.shift()
+    assert.ok(elapsed !== undefined, "unexpected extra packing trial")
+    clock += elapsed
+  }
+  await state.choosePromptPacking()
+  assert.equal(ms.length, 0)
+  return { trials, tuned: state.tuned as Tuned }
+}
+
+test("precompiled WebGPU packing uses reversed full trials on a slow pipeline", async (t) => {
+  const { trials, tuned } = await preparedTrials(t, [220, 330, 335, 225])
+  assert.deepEqual(trials, [[3, 512], [0, 512], [0, 512], [3, 512]])
+  assert.equal(tuned.f16Pack, 3)
+  assert.equal(tuned.submissionMs, 220)
+})
+
+test("a fast default still takes the short verification path", async (t) => {
+  const { trials, tuned } = await preparedTrials(t, [14, 28, 6, 4])
+  assert.deepEqual(trials, [[3, 512], [0, 512], [0, 64], [3, 64]])
+  assert.equal(tuned.f16Pack, 3)
+  assert.equal(tuned.submissionMs, 14)
+})
+
+test("a cold WebGPU pair cannot by itself switch the prompt layout", async (t) => {
+  const { trials, tuned } = await preparedTrials(t, [490, 250, 240, 300, 210, 270])
+  assert.deepEqual(trials.map(([pack]) => pack), [3, 0, 0, 3, 3, 0])
+  assert.equal(tuned.f16Pack, 3)
+  assert.equal(tuned.submissionMs, 210)
+})
+
+test("a narrow reverse win still counts after the cold packing pair is replaced", async (t) => {
+  // After dropping the cold pair, 300 vs 303 ms misses the 2% margin.
+  // The faster final pair must not make that reverse trial look cold too.
+  const { trials, tuned } = await preparedTrials(t, [340, 400, 300, 303, 210, 190])
+  assert.deepEqual(trials.map(([pack]) => pack), [3, 0, 0, 3, 3, 0])
+  assert.equal(tuned.f16Pack, 3)
+  assert.equal(tuned.submissionMs, 210)
+})
+
+test("two warm wins can replace the default after a cold WebGPU pair", async (t) => {
+  const { tuned } = await preparedTrials(t, [300, 450, 210, 320, 330, 220])
+  assert.equal(tuned.f16Pack, 0)
+  assert.equal(tuned.submissionMs, 210)
+})
+
+test("a previous packing choice keeps its explicit warm-up", async (t) => {
+  const { trials, tuned } = await preparedTrials(t, [75, 70, 250, 235, 230, 240], true)
+  assert.deepEqual(trials.slice(0, 2), [[3, 64], [0, 64]])
+  assert.equal(tuned.f16Pack, 0)
+})
+
+test("a decisive pair within the packing budget uses the short check even past two frames", async (t) => {
+  const { trials, tuned } = await preparedTrials(t, [68, 125, 20, 12])
+  assert.deepEqual(trials, [[3, 512], [0, 512], [0, 64], [3, 64]])
+  assert.equal(tuned.f16Pack, 3)
+})
+
+test("a warm reverse loss settles a fresh layout even when more pairs fit", async (t) => {
+  const { trials, tuned } = await preparedTrials(t, [28, 30, 22, 11])
+  assert.deepEqual(trials, [[3, 512], [0, 512], [0, 512], [3, 512]])
+  assert.equal(tuned.f16Pack, 3)
+  assert.equal(tuned.submissionMs, 11)
 })

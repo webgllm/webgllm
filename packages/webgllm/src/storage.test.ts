@@ -249,6 +249,34 @@ describe("download", () => {
   const name = diskName(file)
   const etag = `${name}.etag`
 
+  test("a preview gets one private prefix during a resume and cannot interrupt the download", async (t) => {
+    const fake = useFolder(t)
+    const start = 8 << 20
+    fake.files.set(name, new Uint8Array(start).fill(7))
+    fake.put(etag, '"v1"')
+    const total = start + (32 << 20) + 2
+    t.mock.method(globalThis, "fetch", async () => new Response(new ReadableStream({
+      start(c) {
+        c.enqueue(Uint8Array.of(8))
+        c.enqueue(Uint8Array.of(9))
+        c.enqueue(new Uint8Array(32 << 20))
+        c.close()
+      }
+    }), { status: 206, headers: { "Content-Range": `bytes ${start}-${total - 1}/${total}` } }))
+    const lengths: number[] = []
+    const preview = (prefix: Uint8Array) => {
+      lengths.push(prefix.byteLength)
+      prefix[0] = 0
+      throw new Error("cannot prepare this model")
+    }
+    const got = await download(file, () => undefined, undefined, preview)
+    assert.equal(got.size, total)
+    assert.equal(fake.files.get(name)![0], 7)
+    assert.equal(fake.files.get(name)![start + 1], 9)
+    await download(file, () => undefined, undefined, preview)
+    assert.deepEqual(lengths, [start])
+  })
+
   test("a write that comes back short is out of room, and keeps what it stored to resume from", async (t) => {
     // (The ETag file takes 4 bytes of the room.)
     const fake = useFolder(t, 7)

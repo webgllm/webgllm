@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { describe, test } from "node:test"
-import { DraftPolicy, draftTimes, lookupDraft } from "./draft.js"
+import { DraftPolicy, GuessPolicy, draftTimes, lookupDraft } from "./draft.js"
 
 describe("DraftPolicy.watch", () => {
   const remembered = () => {
@@ -63,6 +63,20 @@ describe("lookupDraft", () => {
     assert.deepEqual(lookupDraft([2, 5, 3, 2], 4, 2), [])
     assert.deepEqual(lookupDraft([2, 5, 3, 2], 4, 1), [5])
     assert.deepEqual(lookupDraft([1, 2, 3, 1, 2, 3], 0), [])
+  })
+
+  test("a single replacement can resume a long match, with the usual draft limit", () => {
+    const edited = [1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4, 42]
+    assert.deepEqual(lookupDraft(edited, 2, 2), [])
+    assert.deepEqual(lookupDraft(edited, 2, 2, 32, 4), [6, 7])
+    assert.deepEqual(lookupDraft(edited, 0, 2, 32, 4), [])
+    assert.deepEqual(lookupDraft(edited, 2, 2, 32, 5), [])
+    assert.deepEqual(lookupDraft([...edited, 43], 2, 2, 32, 4), [])
+  })
+
+  test("a direct match wins over resuming the passage before the last token", () => {
+    const tokens = [1, 2, 3, 4, 5, 6, 7, 4, 42, 9, 10, 1, 2, 3, 4, 42]
+    assert.deepEqual(lookupDraft(tokens, 2, 2, 32, 4), [9, 10])
   })
 
   test("drafts stop at the end of the text", () => {
@@ -357,4 +371,73 @@ describe("DraftPolicy", () => {
       assert.ok(p.rate(i) >= 0 && p.rate(i) <= 1, `rate(${i}) = ${p.rate(i)}`)
     }
   })
+})
+
+describe("GuessPolicy", () => {
+  test("keeps guessing predictable text without a trial", () => {
+    const policy = new GuessPolicy()
+    for (let i = 0; i < 80; i++) {
+      policy.observe(i % 24 !== 3)
+      assert.equal(policy.guessing(), true)
+    }
+  })
+
+  test("a missed guess must cost more than the wait it saves", () => {
+    for (const wait of [28, 40]) {
+      const policy = new GuessPolicy()
+      for (let i = 0; i < 20; i++) {
+        const hit = i % 4 !== 3
+        policy.observe(hit)
+        policy.time(hit, true, hit ? 27 : 48)
+      }
+      assert.equal(policy.guessing(), false)
+      // A step that starts or stops guessing isn't a plain step.
+      for (let i = 0; i < 10; i++) {
+        policy.time(undefined, true, 1)
+        policy.time(true, false, 1)
+      }
+      for (let i = 0; i < 5; i++) {
+        assert.equal(policy.guessing(), false)
+        policy.time(undefined, false, i === 0 ? 1000 : wait)
+      }
+      assert.equal(policy.guessing(), wait === 40)
+      // Even while waiting, correctly predicted draws restore the pipeline.
+      for (let i = 0; i < 32; i++) policy.observe(true)
+      assert.equal(policy.guessing(), true)
+    }
+  })
+})
+
+test("read-ahead waits for representative timings and shrinks on slow steps", () => {
+  const policy = new GuessPolicy()
+  for (const ms of [25, 25, 25, 300]) policy.time(true, true, ms)
+  assert.equal(policy.lookahead(), undefined)
+  policy.time(false, true, 40)
+  assert.equal(policy.lookahead(), undefined)
+  policy.time(true, true, 24)
+  assert.equal(policy.lookahead(), 4 / 25)
+  for (let i = 0; i < 5; i++) policy.time(true, true, 6)
+  assert.equal(policy.lookahead(), undefined)
+})
+
+test("read-ahead doubles only when 8 ms fits within a quarter of a hit", () => {
+  const policy = new GuessPolicy()
+  for (const ms of [48, 48, 48, 48, 48]) policy.time(true, true, ms)
+  assert.equal(policy.lookahead(), 8 / 48)
+  for (let i = 0; i < 4; i++) policy.time(true, true, 26)
+  assert.equal(policy.lookahead(), 8 / 48)
+  policy.time(true, true, 26)
+  assert.equal(policy.lookahead(), 4 / 26)
+  for (let i = 0; i < 5; i++) policy.time(true, true, 32)
+  assert.equal(policy.lookahead(), 8 / 32)
+})
+
+test("read-ahead covers 4 ms when that fits in half a hit", () => {
+  for (const ms of [7.9, 8, 12, 15.9, 16]) {
+    const policy = new GuessPolicy()
+    for (let i = 0; i < 4; i++) policy.time(true, true, ms)
+    assert.equal(policy.lookahead(), undefined)
+    policy.time(true, true, ms)
+    assert.equal(policy.lookahead(), ms < 8 ? undefined : 4 / ms)
+  }
 })

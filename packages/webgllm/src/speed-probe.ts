@@ -5,12 +5,11 @@
  * loader gives them, and the engine's own prompt and writing passes over
  * them, timed with fences.
  */
-import { Engine, TUNING } from "./engine.js"
+import { Engine, PROMPT_BATCH, TUNING } from "./engine.js"
 import { GL, type Gpu } from "./gpu/gl.js"
 import { WebGpu } from "./gpu/webgpu.js"
 import { GgmlType, readGgufHeader, tensorByteLength, type GgufHeader } from "./gguf.js"
 import { bytesToFloats, halvesToFloats, toHalf } from "./half.js"
-import { PROMPT_BATCH } from "./handler.js"
 import { ggufConfig, matrixStorage } from "./load-gguf.js"
 import { raonConfig, raonLayerMatrices, raonMatrixStorage } from "./load-raon.js"
 import { OnnxModel, planOnnx, type NBits } from "./load-onnx.js"
@@ -286,6 +285,7 @@ export function matrixShapes(config: ModelConfig, type: LayerType): Record<strin
 
 /** Random words, shared by every synthetic matrix (each a view of them). */
 class Noise {
+  constructor(readonly shapesOnly = false) {}
   private words = new Uint32Array(0)
   private bytes = new Uint8Array(0)
   private halves = new Uint16Array(0)
@@ -339,6 +339,11 @@ class Noise {
 
 /** A matrix of random weights in `storage`, as the loader would give it. */
 function randomMatrix(noise: Noise, N: number, K: number, storage: MatrixStorage): QuantMatrix {
+  if (noise.shapesOnly) return {
+    N, K, bits: storage.bits, quants: new Uint32Array(0), scales: new Uint16Array(0),
+    zeros: storage.zeros ? new Uint8Array(0) : null,
+    ...(storage.halves && { zeroHalves: new Uint16Array(0) })
+  }
   const blocks = K / (storage.bits === 6 ? 256 : 32)
   if (storage.raw && storage.bits === 4)
     return {
@@ -472,6 +477,12 @@ export function probePerLayerSource(shape: SpeedShape): ByteSource | undefined {
   const table = perLayerTable(shape, probeConfig(shape))
   if (!table) return undefined
   return { size: table.rows * table.rowBytes, read: async (_offset, length) => new Uint8Array(length) }
+}
+
+/** One layer of each kind, without allocating any matrix data. */
+export function compileLayers(shape: SpeedShape): LayerWeights[] {
+  const noise = new Noise(true)
+  return shape.kinds.map(k => randomLayer(noise, shape.config, k.type, k.matrices))
 }
 
 /** The probe model's pieces, as a loader yields them. */

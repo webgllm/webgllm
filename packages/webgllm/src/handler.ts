@@ -10,7 +10,8 @@ import type { GpuNote } from "./storage.js"
 import { uploadedGgufWeights, canReleaseStaging } from "./upload-staging.js"
 import { blobSource, keptSource, storedSources } from "./byte-source.js"
 import { ggufShape, readGgufHeader, type GgufHeader } from "./gguf.js"
-import { Engine, MAX_CHUNKS, retimedTuning, timesAgain, TUNING, tuningToRetime } from "./engine.js"
+import { compileLayers, ggufHeaderSpeedShape } from "./speed-probe.js"
+import { Engine, PROMPT_BATCH, MAX_CHUNKS, retimedTuning, timesAgain, TUNING, tuningToRetime } from "./engine.js"
 import { MIN_TEXTURE_SIZE } from "./limits.js"
 import { GpuError } from "./gpu/gl.js"
 import { WebGpu } from "./gpu/webgpu.js"
@@ -23,7 +24,7 @@ import { repackTime } from "./repack.js"
 import type { ModelFile } from "./model-meta.js"
 import { WEBGLLM } from "./protocol.js"
 import type { FinishReason, RunTimings, TokenLogprob, WorkerRequest, WorkerResponse } from "./protocol.js"
-import { DraftPolicy, draftTimes, lookupDraft, type DraftTimes } from "./draft.js"
+import { DraftPolicy, GuessPolicy, draftTimes, lookupDraft, type DraftTimes } from "./draft.js"
 import { createSampler, draw, drawAt, grammarMixture, logprobsOf, verify, verifyAt, type Sampling } from "./sampler.js"
 import { resolveSampling, samplingFromGenerationConfig, samplingFromGgufKeys } from "./model-sampling.js"
 import { download, incumbentGpuTuning, previousGpuTuning, readGpuNotes, saveManifest, sharedGpuTuning, storedFile, writeGpuNote } from "./storage.js"
@@ -255,13 +256,6 @@ let stopping: Promise<unknown> | undefined
  */
 const DRAFTS = 7
 /**
- * Guessing (see Engine.forwardGuess) stops while fewer than this share of
- * the last GUESS_WINDOW guesses were the token drawn: a wrong guess holds
- * the GPU up for the next token.
- */
-const GUESS_MIN_HITS = 0.6
-const GUESS_WINDOW = 16
-/**
  * What tokens and draft batches have cost on each loaded engine, kept from
  * reply to reply (see DraftPolicy). On a Pixel 10 Pro a batch of a token
  * and 4 drafts took 5.6× a token alone; each reply paid one to find out.
@@ -359,7 +353,7 @@ const keptFiles = new Map<Engine, () => Promise<void>>()
  * slower on an M3, and nothing the GPU reports tells where the room is
  * short (an M3 and an iPhone report the same limits).
  */
-export const PROMPT_BATCH = 512
+export { PROMPT_BATCH }
 
 class Superseded extends Error {
   constructor() {
@@ -375,7 +369,7 @@ const downloads = createSharedDownloads<File>()
  * `share` (a load's uploading takes the rest). Needs no GPU: a worker may
  * only download.
  */
-async function fetchFiles(model: string, signal: AbortSignal, share = 0.9) {
+async function fetchFiles(model: string, signal: AbortSignal, share = 0.9, preview?: (prefix: Uint8Array) => void) {
   // The page sends a resolved model's meta; a page that doesn't has it resolved here.
   const meta = await resolveModel(model)
   const weights: Array<ModelFile> =
@@ -421,7 +415,7 @@ async function fetchFiles(model: string, signal: AbortSignal, share = 0.9) {
         ? Promise.resolve(stored[i])
         : downloads(
             `${file.repo}/${file.path}`,
-            (onProgress, shared) => download(file, onProgress, shared),
+            (onProgress, shared) => download(file, onProgress, shared, file === weights[0] ? preview : undefined),
             (bytes, size) => {
               loaded[i] = bytes
               totals[i] = Math.max(totals[i], size)
@@ -457,6 +451,33 @@ async function fetchFiles(model: string, signal: AbortSignal, share = 0.9) {
     generationFile,
     weightFiles: rest
   }
+}
+
+/** The header is a hint only. A resumed or retried transfer can change
+ * files, so parse and validate the complete stored file again at load. */
+async function prepareDownload(gpu: WebGpu, prefix: Uint8Array, contextLength: number | undefined, done: () => boolean) {
+  const header = await readGgufHeader({
+    size: prefix.length,
+    read: async (offset, length) => prefix.subarray(offset, offset + length)
+  })
+  if (done()) return
+  const arch = header.metadata.get("general.architecture")
+  if (typeof arch !== "string") return
+  const count = Number(header.metadata.get(arch + ".block_count"))
+  if (!Number.isSafeInteger(count) || count < 1 || count > 1024) return
+  const shape = ggufHeaderSpeedShape(header)
+  const c = shape.config
+  // Only predict the byte-weight path with dense attention and convolution.
+  // Other shapes follow normal loading, as do very small contexts.
+  if (c.linear || c.streams || c.perLayer || !c.layerTypes.includes("conv") ||
+      Math.min(contextLength ?? Infinity, c.contextLength) < TUNING.f16MinRows ||
+      c.hiddenSize > gpu.limits.maxTextureSize || c.convKernel > 64 ||
+      c.headDim > 256 || c.numHeads > 256 || c.vocabSize > 1 << 20 ||
+      shape.kinds.length > 8) return
+  const probe = new Engine(new OffscreenCanvas(1, 1), {
+    gpu, contextLength, batchSize: TUNING.promptBatch > 0 ? TUNING.promptBatch : PROMPT_BATCH
+  })
+  await probe.prepareDownload(c, compileLayers(shape), shape.embedding.bits, done)
 }
 
 /** Attention's largest relative error the self-check passes (right: ~2e-4). */
@@ -514,15 +535,27 @@ async function load(
         `This GPU's textures go up to ${maxTextureSize} texels; the model needs ${MIN_TEXTURE_SIZE}.`
       )
     }
-    const {
-      cached,
-      tokenizerFile,
-      tokenizerConfigFile,
-      templateFile,
-      generationFile,
-      weightFiles
-    } = await fetchFiles(model, signal)
-    lap("files")
+    let finished = false
+    let preparing: Promise<void> | undefined
+    const done = () => finished || signal.aborted
+    const preview = webgpu && meta.files.kind === "gguf" && TUNING.deferWarmUp > 0 && TUNING.layerRgba4 < 0
+      ? (prefix: Uint8Array) => {
+          if (done()) return
+          // Missing/partial headers and unsupported shapes must never
+          // interrupt a download. Normal loading remains authoritative.
+          preparing = prepareDownload(webgpu, prefix, contextLength, done).catch(() => undefined)
+        }
+      : undefined
+    const files = await fetchFiles(model, signal, 0.9, preview).finally(async () => {
+      finished = true
+      lap("files")
+      // Join even on failure, before the device can be released or reused.
+      if (preparing) {
+        await preparing
+        lap("pipelineWait")
+      }
+    })
+    const { cached, tokenizerFile, tokenizerConfigFile, templateFile, generationFile, weightFiles } = files
     // Downloads waiting on this load needn't wait for the GPU.
     post({ type: "stored", model })
     post({ type: "progress", model, progress: cached ? 0 : 0.9, cached })
@@ -1332,7 +1365,7 @@ async function generate(request: GenerateRequest) {
       restricted: toolPlan.callable !== undefined,
       // Unset, as llama.cpp defaults it: whether the template writes a turn's second call.
       parallel: request.parallelToolCalls ?? tokenizer.writesParallelToolCalls(),
-      vocab: callVocab(tokenizer),
+      get vocab() { return callVocab(tokenizer) },
       start: callStart,
       end: callEnd,
       eog: [...tokenizer.endOfGeneration],
@@ -1613,12 +1646,8 @@ async function generate(request: GenerateRequest) {
   }
   // The likeliest token is read forward while each token is drawn (see
   // Engine.forwardGuess), while that's usually the token drawn.
-  const guesses: Array<boolean> = []
-  const guessing = () =>
-    onGpu &&
-    request.pipeline !== false &&
-    (guesses.length < GUESS_WINDOW / 2 ||
-      guesses.filter(Boolean).length >= GUESS_MIN_HITS * guesses.length)
+  const pipeline = new GuessPolicy()
+  const guessing = () => onGpu && request.pipeline !== false && pipeline.guessing()
   // The token guessed with the last distribution, or -1.
   let guessed = -1
   // While guessing is off, what it would have guessed (the likeliest
@@ -1631,8 +1660,7 @@ async function generate(request: GenerateRequest) {
     if (!onGpu || guessing()) return
     let best = 0
     for (let j = 1; j < d.p.length; j++) if (d.p[j] > d.p[best]) best = j
-    guesses.push(d.ids[best] === drawn)
-    if (guesses.length > GUESS_WINDOW) guesses.shift()
+    pipeline.observe(d.ids[best] === drawn)
   }
   // Drafts stop short of a call's closing marker until a call is written:
   // the rows after it may end the reply, which the batch's one mask (no
@@ -1662,7 +1690,9 @@ async function generate(request: GenerateRequest) {
   // drafts keep being right, shorter ones carry on.)
   let rolling = false
   const lookup = (max: number) =>
-    untilCallEnd(lookupDraft(history, max, rolling ? TUNING.draftMatch : TUNING.draftStart))
+    untilCallEnd(rolling
+      ? lookupDraft(history, max, TUNING.draftMatch, undefined, TUNING.draftStart)
+      : lookupDraft(history, max, TUNING.draftStart))
   // (Not every model reads draft batches: see Engine.canDraft.)
   const drafting = () => request.speculative !== false && engine.canDraft
   const draftsFor = async (max: number) => {
@@ -1792,7 +1822,8 @@ async function generate(request: GenerateRequest) {
         penalty(),
         guess,
         presence(),
-        !!mask
+        !!mask,
+        guess ? pipeline.lookahead() : undefined
       )
       if (guess && engine.guessing) guessed = engine.guessedToken
       return mixed(ids, logits, unmasked, mask)
@@ -1838,7 +1869,10 @@ async function generate(request: GenerateRequest) {
       rowMasks = mask ? [mask] : null
     }
     // Each row's penalties as drawing the drafts one by one would give them.
-    const seenRows = penalize() ? seen.ahead(drafts) : []
+    // Without either penalty the per-row overrides cannot affect a pick.
+    // Keeping them empty also lets WebGPU use its native picker. The
+    // mask still excludes padding and tokens refused by the grammar.
+    const seenRows = penalty() !== 1 || presence() !== 0 ? seen.ahead(drafts) : []
     if (greedy) {
       const tokens = await engine.argmax(
         0,
@@ -1863,7 +1897,8 @@ async function generate(request: GenerateRequest) {
       guess,
       0,
       presence(),
-      rowMasks !== null
+      rowMasks !== null,
+      guess && rows === 1 ? pipeline.lookahead() : undefined
     )
     if (guess && engine.guessing) guessed = engine.guessedToken
     // (One mask is every row's; else row i has its own.)
@@ -2030,13 +2065,12 @@ async function generate(request: GenerateRequest) {
   let going = emit(token)
   while (going && !stopped.has(id)) {
     const stepStart = performance.now()
-    if (engine.guessing) {
-      const hit = guessed === token
-      guesses.push(hit)
-      if (guesses.length > GUESS_WINDOW) guesses.shift()
+    const hit = engine.guessing ? guessed === token : undefined
+    if (hit !== undefined) {
+      pipeline.observe(hit)
       if (hit) {
-        // Already read: draw the next token (and guess the one after).
-        engine.keepGuess()
+        // Finish the guessed token before drawing its successor.
+        await engine.keepGuess()
         model.cached.push(token)
         // Guess the next token unless drafts follow (then a batch of them
         // gets more done than overlapping the wait).
@@ -2048,7 +2082,9 @@ async function generate(request: GenerateRequest) {
         const d = await distribution(0, guess)
         token = await budgetForced() ?? pick(d)
         if (!guess) scoreGuess(d, token)
-        policy.alone(performance.now() - stepStart)
+        const stepMs = performance.now() - stepStart
+        pipeline.time(hit, engine.guessing, stepMs)
+        policy.alone(stepMs)
         going = emit(token)
         continue
       }
@@ -2132,7 +2168,10 @@ async function generate(request: GenerateRequest) {
       stats.draftsChecked =
         (stats.draftsChecked ?? 0) + (going ? drafts.length : kept - 1)
       stats.draftsKept = (stats.draftsKept ?? 0) + kept - 1
-    } else policy.alone(stepMs)
+    } else {
+      pipeline.time(hit, engine.guessing, stepMs)
+      policy.alone(stepMs)
+    }
     // A draft turned down: the guess (made for all drafts kept) goes first,
     // then the batch back to the tokens kept.
     if (drafts.length) {

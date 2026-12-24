@@ -849,7 +849,7 @@ async function smoke(params: {
   if (params.chain) {
     await engine.warmUp()
     const E = engine as unknown as {
-      forwardBatch(b: Array<number>, p: undefined, idsOnGpu: boolean): Promise<number>
+      forwardBatch(b: Array<number>, p: undefined, guess: { from?: number }): Promise<number>
       head(row: number): void
     }
     const prompt = Array.from({ length: 64 }, (_, i) => 1000 + i)
@@ -858,11 +858,11 @@ async function smoke(params: {
       engine.setSeen(prompt, tokenizer.vocabSize)
       let row = await engine.forwardHidden(prompt)
       await engine.argmax(row, 1, 1.1, [], true)
-      engine.keepGuess()
+      await engine.keepGuess()
       let t = performance.now()
       for (let i = 0; i < 32; i++) {
         const [token] = await engine.argmax(0, 1, 1.1, [], true)
-        engine.keepGuess()
+        await engine.keepGuess()
         engine.markSeen(token)
       }
       const worker = (performance.now() - t) / 32
@@ -870,7 +870,7 @@ async function smoke(params: {
       await engine.gpu.finish()
       t = performance.now()
       for (let i = 0; i < 32; i++) {
-        await E.forwardBatch([0], undefined, true)
+        await E.forwardBatch([0], undefined, { from: 0 })
         E.head(0)
       }
       await engine.gpu.finish()

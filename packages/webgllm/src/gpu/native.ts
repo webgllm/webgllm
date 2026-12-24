@@ -212,13 +212,19 @@ fn hi(w: vec4<u32>) -> vec4<f32> { return vec4<f32>(unpack2x16float(w.z), unpack
 @compute @workgroup_size(64)
 fn main(@builtin(local_invocation_index) l: u32, @builtin(workgroup_id) w: vec3<u32>) {
   let x = i32(u.rect.x + w.x * 64u + l);
-  var y = i32(u.rect.y + w.y);
-  var m = y / u.logitRows;
-  y -= m * u.logitRows;
-${o.split ? `  let slice = m / u.rows;
-  m -= slice * u.rows;
+  // Visit each vocabulary stripe for all tokens while its weights are hot.
+  // The dispatch may be paced in bands. Transpose the absolute row within
+  // each K-slice back to the token-major layout the pick passes expect.
+  let at = i32(u.rect.y + w.y);
+  let m = at % u.rows;
+  let stripe = at / u.rows;
+${o.split ? `  let slice = stripe / u.logitRows;
+  let y = stripe - slice * u.logitRows;
+  let dst = (slice * u.rows + m) * u.logitRows + y;
   let sb0 = slice * u.kbSlice;
-  let sb1 = min(u.kb, sb0 + u.kbSlice);` : `  let sb0 = 0;
+  let sb1 = min(u.kb, sb0 + u.kbSlice);` : `  let y = stripe;
+  let dst = m * u.logitRows + y;
+  let sb0 = 0;
   let sb1 = u.kb;`}
   let row = ${o.prescaled ? "u.rowA0 + m" : "m"};
   // The slice's activations, once for the workgroup.
@@ -259,7 +265,7 @@ ${o.prescaled ? `    var s = vec4<f32>(0.0);
     for (var p = 0; p < u.parts; p++) { s += textureLoad(tR, vec2<i32>(u.rOff + p, u.rowA0 + m), 0); }
     o = acc * (inverseSqrt(dot(s, vec4<f32>(1.0)) / f32(u.texels * 4) + u.eps) * 32.0);` : "    o = acc;"}
   }
-  if (x < i32(u.rect.x + u.rect.z)) { textureStore(out0, vec2<i32>(x, i32(u.rect.y + w.y)), o); }
+  if (x < i32(u.rect.x + u.rect.z)) { textureStore(out0, vec2<i32>(x, dst), o); }
 }
 `
   return {
@@ -826,20 +832,37 @@ fn main(@builtin(local_invocation_index) li: u32, @builtin(workgroup_id) w: vec3
  * draft batches), which the GLSL pass keeps.
  */
 export function chunkMax(): NativeSpec {
+  return chunkPass()
+}
+
+/**
+ * Single-row sampled pick. Rank each chunk by its maximum, breaking
+ * ties by index, and write the winning chunks directly in rank order.
+ * Only rank zero's token id is used (the guess). Share the exact same
+ * per-logit penalties with the pass that found the maxima.
+ */
+export function chunkGather(chunks: number): NativeSpec {
+  return chunkPass(chunks)
+}
+
+function chunkPass(chunks = 0): NativeSpec {
   const inputs: NativeSpec["inputs"] = [
     { name: "uLogits", kind: "f" },
     { name: "uMask", kind: "u" },
     { name: "uAllowed", kind: "u" }
   ]
+  if (chunks) inputs.push({ name: "uMax", kind: "f" })
   const code = `
-struct Uni { rect: vec4<u32>, outW: i32, logitRows: i32, headSplit: i32, headStride: i32, penaltyRow0: i32, allowedEnabled: i32, allowedWidth: i32, allowedRows: i32, allowedStride: i32, penalty: f32, presence: f32 }
+struct Uni { rect: vec4<u32>, outW: i32, logitRows: i32, headSplit: i32, headStride: i32, penaltyRow0: i32, allowedEnabled: i32, allowedWidth: i32, allowedRows: i32, allowedStride: i32, penalty: f32, presence: f32${chunks ? ", count: i32" : ""} }
 @group(0) @binding(0) var<uniform> u: Uni;
 @group(0) @binding(1) var tLogits: texture_2d<f32>;
 @group(0) @binding(2) var tMask: texture_2d<u32>;
 @group(0) @binding(3) var tAllowed: texture_2d<u32>;
-@group(0) @binding(4) var out0: texture_storage_2d<rgba32float, write>;
+${chunks ? `@group(0) @binding(4) var tMax: texture_2d<f32>;
+@group(0) @binding(5) var out0: texture_storage_2d<rgba32float, write>;
+var<workgroup> ahead: atomic<u32>;` : `@group(0) @binding(4) var out0: texture_storage_2d<rgba32float, write>;
 var<workgroup> bv: array<f32, 64>;
-var<workgroup> bi: array<i32, 64>;
+var<workgroup> bi: array<i32, 64>;`}
 fn penalized(v0: f32, m: u32, id: i32, r: i32) -> f32 {
   var v = v0;
   if (u.allowedEnabled != 0) {
@@ -859,7 +882,17 @@ fn main(@builtin(local_invocation_index) l: u32, @builtin(workgroup_id) w: vec3<
   let c = i32(w.x);
   let r = i32(w.y);
   let t = i32(l);
-  let texel = c * 64 + t;
+  ${chunks ? `let top = textureLoad(tMax, vec2<i32>(c, r), 0);
+  var n = 0u;
+  for (var i = t; i < ${chunks}; i += 64) {
+    let v = textureLoad(tMax, vec2<i32>(i, r), 0).x;
+    n += select(0u, 1u, v > top.x || (v == top.x && i < c));
+  }
+  if (n > 0u) { atomicAdd(&ahead, n); }
+  workgroupBarrier();
+  let rank = i32(atomicLoad(&ahead));
+  if (rank >= u.count) { return; }
+  ` : ""}let texel = c * 64 + t;
   let p = vec2<i32>(texel % u.outW, texel / u.outW);
   var v = vec4<f32>(0.0);
   for (var s = 0; s < 4; s++) {
@@ -874,7 +907,11 @@ fn main(@builtin(local_invocation_index) l: u32, @builtin(workgroup_id) w: vec3<
     penalized(v.y, textureLoad(tMask, vec2<i32>(base + 1, p.y), 0).x, id + 1, pr),
     penalized(v.z, textureLoad(tMask, vec2<i32>(base + 2, p.y), 0).x, id + 2, pr),
     penalized(v.w, textureLoad(tMask, vec2<i32>(base + 3, p.y), 0).x, id + 3, pr));
-  // (As the GLSL scan: strictly larger replaces, so the first of equals stays.)
+  ${chunks ? `textureStore(out0, vec2<i32>(t, rank), q);
+  if (l == 0u) {
+    textureStore(out0, vec2<i32>(64, rank), vec4<f32>(f32(c), 0.0, 0.0, 0.0));
+    textureStore(out0, vec2<i32>(65, rank), vec4<f32>(f32(c * 256) + top.y, 0.0, 0.0, 0.0));
+  }` : `// (As the GLSL scan: strictly larger replaces, so the first of equals stays.)
   var mx = -3e38;
   var at = 0;
   if (q.x > mx) { mx = q.x; at = 4 * t; }
@@ -892,7 +929,7 @@ fn main(@builtin(local_invocation_index) l: u32, @builtin(workgroup_id) w: vec3<
     }
     workgroupBarrier();
   }
-  if (l == 0u) { textureStore(out0, vec2<i32>(c, r), vec4<f32>(bv[0], f32(bi[0]), 0.0, 0.0)); }
+  if (l == 0u) { textureStore(out0, vec2<i32>(c, r), vec4<f32>(bv[0], f32(bi[0]), 0.0, 0.0)); }`}
 }
 `
   return {
@@ -901,9 +938,10 @@ fn main(@builtin(local_invocation_index) l: u32, @builtin(workgroup_id) w: vec3<
     uniforms: [
       { name: "uOutW", type: "int" }, { name: "uLogitRows", type: "int" }, { name: "uHeadSplit", type: "int" }, { name: "uHeadStride", type: "int" },
       { name: "uPenaltyRow0", type: "int" }, { name: "uAllowedEnabled", type: "int" }, { name: "uAllowedWidth", type: "int" }, { name: "uAllowedRows", type: "int" },
-      { name: "uAllowedStride", type: "int" }, { name: "uPenalty", type: "float" }, { name: "uPresencePenalty", type: "float" }
+      { name: "uAllowedStride", type: "int" }, { name: "uPenalty", type: "float" }, { name: "uPresencePenalty", type: "float" },
+      ...(chunks ? [{ name: "uCount", type: "int" as const }] : [])
     ],
-    groups: (rect) => [rect.width, rect.height]
+    groups: (rect) => chunks ? [chunks, 1] : [rect.width, rect.height]
   }
 }
 
@@ -1289,12 +1327,13 @@ ${rms ? `    var s = vec4<f32>(0.0);
 }
 
 /**
- * bufferMatvec's work as split partial sums, a slice a lane (TUNING.bufferPairs): a thread a row pair (rows p, p + 2)
- * and block, `lanes` of them over K a row group, so that neighbouring threads
- * read neighbouring 16-byte words; a workgroup of 64 threads holds 32 / lanes
- * row groups (x) of one token (y). Neighbours on neighbouring words reads a
- * Pixel 10 Pro's buffers at ~30 GB/s where its byte texels gave ~19, and an M3
- * Ultra's past 800 where texels gave ~360; an iPhone's alike. Row r's block
+ * bufferMatvec's work as split partial sums, one K-slice per lane.
+ * A lane takes a group of four output rows. Two threads take a pair
+ * each (p, p + 2), or one thread takes the whole group. For one token
+ * the four-output kernel uses 32 threads to keep the same number of
+ * workgroups as the 64-thread paired kernel. With paired rows, neighbouring threads
+ * read neighbouring words at ~30 GB/s on a Pixel 10 Pro (byte texels
+ * gave ~19) and over 800 on an M3 Ultra (texels gave ~360). Row r's block
  * is 16 bytes: byte i of word w holds weight 4w + i in its low nibble and
  * 16 + 4w + i in its high one (unpack4x8unorm splits them); zero points are
  * 8. `normed`: "weights" reads the f32 residual times the norm weights
@@ -1302,11 +1341,19 @@ ${rms ? `    var s = vec4<f32>(0.0);
  * either way each slice is times the row's 1 / RMS, from uR's partial sums of
  * squares (kernels.ts's matmulSplitRgba4 alike).
  */
-export function bufferPairs(o: { normed: false | "weights" | "prescaled"; lanes: number; format: "rgba16float" | "rgba32float"; bits?: 4 | 8; zeros?: boolean }): NativeSpec {
+export function bufferPairs(o: { normed: false | "weights" | "prescaled"; lanes: number; format: "rgba16float" | "rgba32float"; bits?: 4 | 8; zeros?: boolean; whole?: boolean; single?: boolean }): NativeSpec {
   const weights = o.normed === "weights"
   const rms = !!o.normed
-  const T = 2 * o.lanes
-  const G = 64 / T
+  // Computing all four rows shares the activation loads between the
+  // two pairs and eliminates their workgroup exchange and barrier.
+  const whole = o.whole && o.bits !== 8
+  const offsets = whole ? [0, 1, 2, 3] : [0, 2]
+  const dots = offsets.map((r) =>
+    `rd(bW[base + kb * 4${r ? ` + ${r}` : ""}], A0, A1, A2, A3, A4, A5, A6, A7)`
+  ).join(", ")
+  const T = whole ? o.lanes : 2 * o.lanes
+  const wg = whole && o.single ? 32 : 64
+  const G = wg / T
   const A = weights
     ? Array.from({ length: 8 }, (_, j) => `      let A${j} = textureLoad(tA, vec2<i32>(kb * 8 + ${j}, m), 0) * textureLoad(tNorm, vec2<i32>(kb * 8 + ${j}, 0), 0);`).join("\n")
     : [0, 1, 2, 3].map((j) => `      let a${j} = textureLoad(tA, vec2<i32>(u.aOff + kb * 4 + ${j}, m), 0);
@@ -1321,7 +1368,7 @@ ${weights ? "@group(0) @binding(3) var tNorm: texture_2d<f32>;" : ""}
 ${rms ? `@group(0) @binding(${weights ? 4 : 3}) var tR: texture_2d<f32>;` : ""}
 @group(0) @binding(${2 + (weights ? 1 : 0) + (rms ? 1 : 0) + 1}) var<storage, read> bW: array<vec4<u32>>;
 @group(0) @binding(${2 + (weights ? 1 : 0) + (rms ? 1 : 0) + 2}) var out0: texture_storage_2d<${o.format}, write>;
-var<workgroup> pairs: array<vec2<f32>, 64>;
+${whole ? "" : "var<workgroup> pairs: array<vec2<f32>, 64>;"}
 fn lo(w: vec4<u32>) -> vec4<f32> { return vec4<f32>(unpack2x16float(w.x), unpack2x16float(w.y)); }
 fn hi(w: vec4<u32>) -> vec4<f32> { return vec4<f32>(unpack2x16float(w.z), unpack2x16float(w.w)); }
 fn rd(q: vec4<u32>, A0: vec4<f32>, A1: vec4<f32>, A2: vec4<f32>, A3: vec4<f32>, A4: vec4<f32>, A5: vec4<f32>, A6: vec4<f32>, A7: vec4<f32>) -> f32 {
@@ -1333,19 +1380,19 @@ fn s8(w: u32) -> vec4<f32> { return vec4<f32>(bitcast<vec4<i32>>(vec4<u32>(w) <<
 fn rd8(q0: vec4<u32>, q1: vec4<u32>, A0: vec4<f32>, A1: vec4<f32>, A2: vec4<f32>, A3: vec4<f32>, A4: vec4<f32>, A5: vec4<f32>, A6: vec4<f32>, A7: vec4<f32>) -> f32 {
   return dot(s8(q0.x), A0) + dot(s8(q0.y), A1) + dot(s8(q0.z), A2) + dot(s8(q0.w), A3) + dot(s8(q1.x), A4) + dot(s8(q1.y), A5) + dot(s8(q1.z), A6) + dot(s8(q1.w), A7);
 }
-@compute @workgroup_size(64)
+@compute @workgroup_size(${wg})
 fn main(@builtin(local_invocation_index) l: u32, @builtin(workgroup_id) w: vec3<u32>) {
   let t = i32(l % ${T}u);
-  let lane = t / 2;
-  let p = t % 2;
+${whole ? `  let lane = t;` : `  let lane = t / 2;
+  let p = t % 2;`}
   let g = i32(w.x) * ${G} + i32(l / ${T}u);
   let m = i32(w.y);
   let live = g < u.groups;
   let col = g / u.h;
   let gr = g - col * u.h;
-  let base = (gr * u.width + col * u.rowTexels) / 4${o.bits === 8 ? "" : " + p"};
+  let base = (gr * u.width + col * u.rowTexels) / 4${whole || o.bits === 8 ? "" : " + p"};
   let sx = col * u.kb;
-  var acc = vec2<f32>(0.0);
+  var acc = vec${offsets.length}<f32>(0.0);
   if (live) {
     for (var kb = lane; kb < u.kb; kb += ${o.lanes}) {
 ${A}
@@ -1354,25 +1401,27 @@ ${o.zeros
     ? `      let sz = textureLoad(tS, vec2<i32>(sx + kb, gr), 0);
       let d4 = vec4<f32>(unpack2x16float(sz.x), unpack2x16float(sz.y));
       let z4 = vec4<f32>(unpack2x16float(sz.z), unpack2x16float(sz.w));
-      let z = select(z4.xz, z4.yw, p == 1);`
+      let z = ${whole ? "z4" : "select(z4.xz, z4.yw, p == 1)"};`
     : "      let d4 = textureLoad(tS, vec2<i32>(sx + kb, gr), 0);"}
-      let d = select(d4.xz, d4.yw, p == 1);
+      let d = ${whole ? "d4" : "select(d4.xz, d4.yw, p == 1)"};
 ${o.bits === 8
     ? `      let r0 = base + kb * 8 + 2 * p;
       let r2 = r0 + 4;
       acc += d * vec2<f32>(rd8(bW[r0], bW[r0 + 1], A0, A1, A2, A3, A4, A5, A6, A7), rd8(bW[r2], bW[r2 + 1], A0, A1, A2, A3, A4, A5, A6, A7));`
-    : `      acc += d * (vec2<f32>(rd(bW[base + kb * 4], A0, A1, A2, A3, A4, A5, A6, A7), rd(bW[base + kb * 4 + 2], A0, A1, A2, A3, A4, A5, A6, A7)) - ${o.zeros ? "z" : "8.0"} * sa);`}
+    : `      acc += d * (vec${offsets.length}<f32>(${dots}) - ${o.zeros ? "z" : "8.0"} * sa);`}
     }
   }
 ${rms ? `  var s = vec4<f32>(0.0);
   for (var q = 0; q < u.parts; q++) { s += textureLoad(tR, vec2<i32>(u.rOff + q, m), 0); }
   acc *= inverseSqrt(dot(s, vec4<f32>(1.0)) / f32(u.texels * 4) + u.eps)${o.normed === "prescaled" ? " * 32.0" : ""};` : ""}
-  pairs[l] = acc;
+${whole ? `  if (live) {
+    textureStore(out0, vec2<i32>(g + i32(u.rect.x), m * ${o.lanes} + lane), acc);
+  }` : `  pairs[l] = acc;
   workgroupBarrier();
   if (live && p == 0) {
     let b = pairs[l + 1u];
     textureStore(out0, vec2<i32>(g + i32(u.rect.x), m * ${o.lanes} + lane), vec4<f32>(acc.x, b.x, acc.y, b.y));
-  }
+  }`}
 }`
   return {
     code,
@@ -1839,11 +1888,13 @@ ${[0, 1, 2, 3].map((j) => `      let a${j} = textureLoad(tA, vec2<i32>(kb * 4 + 
  * the dequantized weights from a storage buffer (bufferDequant's
  * `toBuffer`: row r at r · uStride h2 texels) and `trips` steps of two K
  * texels a slice (uKqSlice = 2 · trips: a pipeline a slice length; 0: as
- * many as the slice has, for a last slice cut short). An M3
+ * many as the slice has, for a last slice cut short). With 'slice',
+ * all slices are whole and their length is a uniform so matrices of
+ * different widths can share a single pipeline. An M3
  * Ultra ran LFM3's prompt matmuls 1.14x as fast this way as the GLSL
  * pass, with the same output (bench/gemm-exact.html).
  */
-export function promptMatmulBuffer(o: { trips: number; rowGroups?: number }): NativeSpec {
+export function promptMatmulBuffer(o: { trips: number | "slice"; rowGroups?: number }): NativeSpec {
   // rowGroups a thread (adjacent row groups: 4 rows each), workgroups of
   // wx rect rows by wy threads' row groups.
   const tm = o.rowGroups ?? 1
@@ -1884,8 +1935,9 @@ ${I.map((i) => `  let ok${i} = ${i === 0 ? "true" : `g0 + ${i} < i32(u.rect.x + 
   let c${i} = row${i} / u.hd;
   let wb${i} = (row${i} - c${i} * u.hd) * u.stride + ((c${i} * u.kqW - u.kq0 + kq0) >> 1u);
 ${T.map((t) => `  var acc${t}_${i} = vec4<f32>(0.0);`).join("\n")}`).join("\n")}
-  ${o.trips > 0 ? "" : "let trips = (min(u.kq, kq0 + u.kqSlice) - kq0) >> 1u;"}
-  for (var it = 0; it < ${o.trips > 0 ? o.trips : "trips"}; it++) {
+  ${o.trips === "slice" ? "let trips = u.kqSlice >> 1u;"
+    : o.trips > 0 ? "" : "let trips = (min(u.kq, kq0 + u.kqSlice) - kq0) >> 1u;"}
+  for (var it = 0; it < ${o.trips === "slice" || o.trips <= 0 ? "trips" : o.trips}; it++) {
     let ta = (kq0 >> 1u) + it;
 ${I.map((i) => `    let W${i}_0 = bW[wb${i} + it]; let W${i}_1 = bW[wb${i} + it + u.stride]; let W${i}_2 = bW[wb${i} + it + 2 * u.stride]; let W${i}_3 = bW[wb${i} + it + 3 * u.stride];`).join("\n")}
 ${T.map((t) => `    let A${t} = textureLoad(tA, vec2<i32>(ta, m0 + ${t}), 0);`).join("\n")}
@@ -2067,4 +2119,4 @@ fn main(@builtin(local_invocation_index) l: u32, @builtin(workgroup_id) w: vec3<
   }
 }
 
-export const NATIVE_CODE: Array<unknown> = [PRESCALE, SITE_COLUMNS]
+export const NATIVE_CODE: Array<unknown> = [PRESCALE, SITE_COLUMNS, chunkPass]

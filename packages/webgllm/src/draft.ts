@@ -1,9 +1,8 @@
 /**
  * Drafts for speculative decoding by prompt lookup: guesses at the next
  * tokens, taken from the text so far. The engine checks a token and its
- * drafts in one batch, as fast as one token alone (writing is bound by the
- * number of GPU passes, not their width), and keeps the drafts the model
- * agrees with.
+ * drafts in one batch and keeps the drafts the model agrees with.
+ * DraftPolicy measures whether that saves time on this GPU.
  */
 
 /**
@@ -12,15 +11,26 @@
  * equally long ones), or none below `minMatch`. In repeated code, the latest
  * few matching tokens are often another copy's boilerplate. A longer match
  * is likelier to go on, so it drafts more: up to 2^(n−1) tokens after an
- * n-token match, and at most `max`.
+ * n-token match, and at most `max`. During a run of successful drafts,
+ * `resumeMatch` lets the caller try resuming after a one-token edit.
  */
 export function lookupDraft(
   tokens: ArrayLike<number>,
   max: number,
   minMatch = 1,
-  longest = 32
+  longest = 32,
+  resumeMatch = 0
 ): Array<number> {
   const end = tokens.length
+  const direct = lookupAt(tokens, end, max, minMatch, longest)
+  if (direct.length || resumeMatch <= 0 || max <= 0) return direct
+  // The model may have replaced one token in a passage it was copying.
+  // Find the match just before that token, then skip its old spelling.
+  // Only the proposed tokens change. The model still checks each one.
+  return lookupAt(tokens, end - 1, max + 1, resumeMatch, longest).slice(1)
+}
+
+function lookupAt(tokens: ArrayLike<number>, end: number, max: number, minMatch: number, longest: number) {
   if (max <= 0 || end < 2) return []
   const last = tokens[end - 1]
   let best = 0
@@ -250,5 +260,64 @@ export class DraftPolicy {
   private outcome(i: number, right: boolean) {
     this.kept[i] = this.decay * this.kept[i] + (right ? 1 : 0)
     this.checked[i] = this.decay * this.checked[i] + 1
+  }
+}
+
+/**
+ * Pipelining the next token hides the wait for a pick. A miss does an
+ * extra forward. Compare that cost at the recent hit rate to waiting for
+ * the pick first, using only single-token steps from this reply.
+ */
+export class GuessPolicy {
+  private readonly recent: boolean[] = []
+  private readonly hits: number[] = []
+  private readonly misses: number[] = []
+  private readonly plain: number[] = []
+
+  observe(hit: boolean) {
+    this.recent.push(hit)
+    if (this.recent.length > 32) this.recent.shift()
+  }
+
+  /** Ignore the steps that fill or drain the pipeline. */
+  time(hit: boolean | undefined, next: boolean, ms: number) {
+    if (next !== (hit !== undefined) || !(ms > 0)) return
+    const costs = hit === undefined ? this.plain : hit ? this.hits : this.misses
+    costs.push(ms)
+    if (costs.length > 9) costs.shift()
+  }
+
+  /**
+   * Cover the draw's latency without running the whole model on a miss.
+   * Allow 4 ms once that fits in half a hit (about a third on an M4
+   * iPad), and 8 ms when it fits in a quarter. Keep full overlap on
+   * faster steps and until we have timings from this reply.
+   */
+  lookahead() {
+    if (this.hits.length < 5) return
+    const ms = this.median(this.hits)
+    if (ms < 8) return
+    return (ms >= 32 ? 8 : 4) / ms
+  }
+
+  private median(xs: number[]) {
+    return xs.slice().sort((a, b) => a - b)[xs.length >> 1]
+  }
+
+  guessing() {
+    const n = this.recent.length
+    if (n < 8) return true
+    const misses = n - this.recent.filter(Boolean).length
+    // Keep the original 60% hit-rate floor. Don't interrupt a run of
+    // mostly correct guesses to time waiting after a few isolated misses.
+    if (misses > 0.4 * n) return false
+    // Sample waiting on tokens we need anyway after five misses.
+    if (this.plain.length < 5) return misses < 5
+    if (misses < 3 || this.hits.length < 3 || this.misses.length < 2) return true
+    // A single stalled step shouldn't flip the decision. Keep guessing
+    // when the predicted times are within 3%.
+    const hit = this.median(this.hits)
+    const guess = hit + misses / n * (this.median(this.misses) - hit)
+    return guess <= this.median(this.plain) * 1.03
   }
 }

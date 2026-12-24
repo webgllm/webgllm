@@ -14,7 +14,7 @@ import { WEBGPU_CODE, type NativeSpec, type WebGpu } from "./gpu/webgpu.js"
 import * as NATIVE from "./gpu/native.js"
 import { WGSL_CODE } from "./gpu/wgsl.js"
 import { PacedGpu } from "./gpu/paced.js"
-import { attentionPrep, bufferDequant, bufferMatvec, bufferPairMatmul, bufferPairs, chunkArgmax, linChunkLoop, linRecurrence, promptConv, promptMatmul, promptMatmulBuffer, promptPrep, chunkMax, expandedHead, FLASH_KEYS, flashChunks, flashCombine, flashFits, fusedAdd, q4WordHead, streamSite, streamSiteFits, wordHead } from "./gpu/native.js"
+import { attentionPrep, bufferDequant, bufferMatvec, bufferPairMatmul, bufferPairs, chunkArgmax, linChunkLoop, linRecurrence, promptConv, promptMatmul, promptMatmulBuffer, promptPrep, chunkGather, chunkMax, expandedHead, FLASH_KEYS, flashChunks, flashCombine, flashFits, fusedAdd, q4WordHead, streamSite, streamSiteFits, wordHead } from "./gpu/native.js"
 import type { PendingRead, Texture } from "./gpu/gl.js"
 import * as K from "./gpu/kernels.js"
 import * as R from "./gpu/raon-kernels.js"
@@ -142,6 +142,12 @@ type GpuLayer = {
 /** An mHC site on the GPU: the selector, its biases (a row), and the chart (rows 0..15 K's, 16 r, 17 c0). */
 type GpuMix = { fn: GpuMatrix; base: Texture; chart: Texture }
 
+/** Whether an expanded Q6 upload fits in the activation staging texture. */
+function expandOnGpu(gm: GpuMatrix, stage: Texture | undefined) {
+  return gm.q6Expanded && TUNING.q6UploadGpu > 0 &&
+    stage?.internal === GL.RGBA32UI && stage.width >= gm.blocks * 52
+}
+
 /**
  * Knobs for A/B timing on the bench page (bench/check.html?ab=...); the
  * defaults are what the engine uses.
@@ -219,8 +225,8 @@ export const TUNING = {
   bufferGemm8: 1,
   /**
    * bufferGemm's matmul: row groups a thread (see gpu/native.ts's
-   * promptMatmulBuffer); 0: one where tune's lanes won (threads sharing K
-   * loops: a GPU that wants more threads), else two. Two read LFM3's
+   * promptMatmulBuffer); 0: time both where lanes won (threads sharing K
+   * loops), else two. Two read LFM3's
    * prompts 1.42x as fast on a Pixel 10 Pro (bench/gemm-exact.html), 3%
    * faster on an iPhone 16 Pro Max, and LFM2.5 350M's 5% slower on an M3
    * Ultra, whose lanes win.
@@ -700,6 +706,12 @@ const PACKING_PROBE_PAIRS = 4
 /** See Engine.tuned. */
 export type Tuned = {
   shortSplit: number | null
+  /** Use decode-sized batches for short prompts, timed during WebGPU warm-up. */
+  splitPrompt?: boolean
+  /** Row groups per thread in the native WebGPU prompt matmul, timed once. */
+  gemmRowGroups?: 1 | 2
+  /** Share the full-slice prompt shader across matrix sizes when compilation is costly. */
+  sharedGemmLoop?: boolean
   streamMatvec?: boolean
   submissionReads?: number
   /** Measured overlap; zero records that larger submissions missed rendering deadlines. */
@@ -757,7 +769,9 @@ export function timesAgain(stored: Tuned): boolean {
 
 /** Whether two tunings run prompts through the same kernels, so that a timing of one is a timing of the other. */
 function sameKernels(a: Tuned, b: Tuned) {
-  return (a.f16Pack ?? null) === (b.f16Pack ?? null) && (a.f16Matmul ?? null) === (b.f16Matmul ?? null)
+  return !!a.sharedGemmLoop === !!b.sharedGemmLoop &&
+    (a.f16Pack ?? null) === (b.f16Pack ?? null) &&
+    (a.f16Matmul ?? null) === (b.f16Matmul ?? null)
 }
 
 /**
@@ -957,6 +971,7 @@ const HALF_INT = Uint16Array.from({ length: 256 }, (_, n) => {
 
 /** Batches this small split their matmuls along K (see TUNING). */
 const SPLIT_ROWS = 8
+const SHORT_PROMPT_ROWS = 3 * SPLIT_ROWS
 /** A few rows' selector reads the streams divided by this (halves' range), as the add's prescaled input is. */
 const STREAM_PRESCALE = 32
 /** Per-layer table rows kept after they're read (24 KB each for Raon-1 nano). */
@@ -967,6 +982,9 @@ const PER_LAYER_ROWS_KEPT = 1024
  * of two tokens and one token after it.
  */
 export const MIN_CONTEXT_LENGTH = 3
+
+/** Default prompt batch before scaling for smaller models. */
+export const PROMPT_BATCH = 512
 
 /**
  * expandQ6's bytes (RGBA8 texels, a row group's row: per super-block, each
@@ -1040,6 +1058,9 @@ export class Engine {
   private bytes: boolean
   private ringCache: boolean
   private layers: Array<GpuLayer> = []
+  // At most two samples per path and batch count. Keep the decision local
+  // to this loaded engine, independent of prompt contents and KV state.
+  private shortTimings = new Map<number, number[]>()
   private embedding!: GpuMatrix
   private quadMatmuls: boolean
   /**
@@ -1169,8 +1190,8 @@ export class Engine {
         // Written in chunks: zeroed on the GPU first, or the browser
         // zero-fills it on the first chunk's write, far more slowly (430 ms
         // for Qwen3.5 2B's on an iPhone 16 Pro Max, against a 60 ms clear).
-        if (row0 === 0 && value.N < totalRows)
-          for (const t of this.matrixTextures(this.embedding)) this.gpu.zero(t)
+        if (row0 === 0)
+          await this.prepareEmbedding(this.embedding, value, value.N < totalRows)
         this.writeMatrix(this.embedding, value, row0)
         // The self-check's tokens' rows, as the loader gave them (headError).
         if (row0 === 0) this.embeddingSamples.clear()
@@ -1227,12 +1248,94 @@ export class Engine {
     this.orderStage = null
     this.uploads = new Uint32Array(0)
     started = performance.now()
+    // Only choose a shader when choosing the packing. Cached pacing and
+    // retiming both belong to the stored kernels, even after a re-download.
+    if (this.tuned.f16Pack == null && this.tuned.sharedGemmLoop === undefined &&
+        "costlyPipelines" in this.gpu && this.gpu.costlyPipelines)
+      this.tuned.sharedGemmLoop = true
     await this.choosePromptPacking(signal)
     this.loadMs.packing = performance.now() - started
     started = performance.now()
     signal?.throwIfAborted()
     await this.chooseMatvec()
     this.loadMs.matvec = performance.now() - started
+  }
+
+  /**
+   * Walk one layer of each kind on an isolated engine while the file is
+   * arriving. Only WebGPU's pipeline cache survives. The real load still
+   * chooses the layouts, times the alternatives and checks the result.
+   */
+  async prepareDownload(config: ModelConfig, layers: LayerWeights[], bits: 4 | 6 | 8, done: () => boolean) {
+    const gpu = this.gpu
+    if (!("planPipelines" in gpu) || done()) return
+    await gpu.planPipelines(async () => {
+      this.configure({ ...config, numLayers: layers.length, layerTypes: layers.map(l => l.type) })
+      this.rgba4Layers = false
+      this.layers = layers.map(l => this.layer(l))
+      this.embeddingRows = config.vocabSize
+      this.finalNorm = this.f32(config.hiddenSize, 1)
+      this.tuned.f16Pack = 3
+      // Finish a batch before starting another. These are also the waits
+      // the real upload uses to decide whether to share the matmul loop.
+      for (const expanded of bits === 6 ? [true, false] : [false]) {
+        this.headChoice = { expanded, split: this.q6HeadSplit }
+        this.resizeScoreBuffers()
+        this.embedding = this.allocateMatrix(config.vocabSize, config.hiddenSize, bits, false)
+        const e = this.embedding
+        if (e.q6Ordered || expandOnGpu(e, this.buffers.act)) {
+          // The upload pass needs a rectangle, but no weight bytes.
+          this.writeMatrix(e, {
+            bits, N: Math.min(1024, e.N), K: e.K,
+            quants: new Uint32Array(0), scales: new Uint16Array(0), zeros: null
+          }, 0)
+        }
+        await gpu.settlePipelines()
+        if (done()) return
+        await this.head(0, 1)
+        await gpu.settlePipelines()
+        if (done()) return
+      }
+      for (const t of this.matrixTextures(this.embedding)) gpu.zero(t)
+      this.tuned.sharedGemmLoop = gpu.costlyPipelines
+      const full = this.layers.find(l => l.attention && l.type !== "sliding_attention")
+      const keys = Math.min(4096, this.contextLength)
+      if (full?.attention && this.mrt.chunks && keys > 4 * TUNING.flashPast) {
+        const layer = { ...full.attention, kv: this.kvTexture(keys) }
+        for (const mode of [0, 1]) {
+          this.tuned.flashDecode = mode
+          await this.attention(layer, full.type, 1, keys - 1, 0, this.buffers.qkvg)
+        }
+        this.tuned.flashDecode = null
+      }
+      const prompt = new Array<number>(Math.min(128, this.contextLength, this.batchSize)).fill(0)
+      if (this.activationCopyFits()) {
+        this.tuned.f16Pack = 0
+        await this.forwardHidden(prompt, { fullRows: true })
+        this.tuned.f16Pack = 3
+        this.f16Trim()
+        await gpu.settlePipelines()
+        if (done()) return
+      }
+      for (const lanes of [0, 32768]) {
+        this.tuned.lanes = lanes
+        this.tuned.matvec = lanes ? 1 : 0
+        this.reset()
+        await this.forwardHidden([0])
+        await gpu.settlePipelines()
+        if (done()) return
+        this.reset()
+        await this.forwardHidden(prompt, { fullRows: true })
+        await gpu.settlePipelines()
+        if (done()) return
+      }
+      this.reset()
+      await this.warmUpLayers()
+      await gpu.settlePipelines()
+      if (done() || !this.canDraft) return
+      this.reset()
+      await this.warmDraftBatches()
+    })
   }
 
   private configure(config: ModelConfig) {
@@ -1827,7 +1930,7 @@ export class Engine {
       Object.entries(R).map(([name, v]) => name + code(v)).join("\n") +
       Engine.toString() +
       Gpu.toString() +
-      weightPanelSource.toString() +
+      expandOnGpu.toString() + weightPanelSource.toString() +
       weightHeadRegions.toString() + expandQ6.toString() + fitsExpandedHead.toString() + headScratchBytes.toString() + fundedF16Scratch.toString() + calibratedReadQuota.toString() + calibratedWindow.toString() + pipelineSpeed.toString() + `${PACKING_PROBE_MS},${PACKING_PROBE_PAIRS}` + SubmissionBudget.toString() + q4WordsToRgba4.toString() +
       PacedGpu.toString() +
       Object.entries(NATIVE).map(([name, v]) => name + code(v)).join("\n") +
@@ -1897,6 +2000,7 @@ export class Engine {
       flashDecode: null,
       lanes: null,
       matvec: null,
+      sharedGemmLoop: before.sharedGemmLoop,
       streamMatvec: before.streamMatvec,
       submissionReads: before.submissionReads,
       submissionOverlap: before.submissionOverlap,
@@ -1961,6 +2065,14 @@ export class Engine {
       // the matmuls to about 25 ms, so a fast GPU's few milliseconds
       // aren't lost in the wait for it.
       if (stop()) throw new Stopped()
+      await Engine.preparePipelines(this.gpu, async () => {
+        for (const candidate of candidates) {
+          if (stop()) throw new Stopped()
+          this.tuned[key] = candidate
+          prepare()
+          await sample()
+        }
+      })
       prepare()
       for (let c = 1; c < candidates.length; c++) {
         this.tuned[key] = candidates[c]
@@ -2169,12 +2281,15 @@ export class Engine {
       if (forwards) this.reset()
       picked = {
         matvec,
+        splitPrompt: before.splitPrompt,
+        gemmRowGroups: before.gemmRowGroups,
         shortSplit,
         f16Matmul,
         f16Pack,
         flashDecode,
         lanes,
         flashDecodeFrom: flashDecode == null ? undefined : keys,
+        sharedGemmLoop: before.sharedGemmLoop,
         streamMatvec: before.streamMatvec,
         submissionReads: before.submissionReads,
         submissionOverlap: before.submissionOverlap,
@@ -2381,7 +2496,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 s=texelFetch(uPrev,p,0)*0.5;for(
       false,
       !!m.zeroHalves
     )
-    this.writeMatrix(gm, m, 0)
+    if (!("planning" in this.gpu && this.gpu.planning)) this.writeMatrix(gm, m, 0)
     this.storeQuants(gm)
     return gm
   }
@@ -2895,8 +3010,15 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       }
     }
     try {
-      for (let i = 0; i < options.length; i++)
-        await sample(i, Math.min(probeRows, Math.max(64, TUNING.f16MinRows)))
+      const warmAll = async () => {
+        for (let i = 0; i < options.length; i++)
+          await sample(i, Math.min(probeRows, Math.max(64, TUNING.f16MinRows)))
+      }
+      // A WebGPU dry run already built both pipelines. On a fresh
+      // two-layout comparison let the first full pair warm them up.
+      const prepared = await Engine.preparePipelines(this.gpu, warmAll)
+      const coldPair = prepared && !native && options.length === 2 && !this.incumbent?.tuned
+      if (!coldPair) await warmAll()
       const verification = options.map(() => NaN)
       const verificationRows = Math.min(probeRows, Math.max(64, TUNING.f16MinRows))
       const timed = async (i: number) => {
@@ -2909,9 +3031,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
         work[i].push(this.gpu.submittedWork - beforeWork)
         return (this.gpu.compiled?.count ?? 0) !== beforeCompile
       }
-      // The short warm-up compiles the same kernels and touches their full
-      // weight scratch. Observe compilation rather than always repeating
-      // every full-batch candidate before measuring it.
+      // A full batch can still need a specialization the short one missed.
       trial = true
       let compiled = false
       for (let i = 0; i < options.length; i++) compiled = await timed(i) || compiled
@@ -2928,7 +3048,13 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
         for (const row of work) row.length = 0
         trial = true
         for (let i = 0; i < options.length; i++) await timed(i)
-      } else if (options.length === 2 && verificationRows < probeRows) {
+      } else if (
+        options.length === 2 && verificationRows < probeRows &&
+        // Keep the short check when a full pair fits the probe budget.
+        // A cold win by the challenger still needs full-size confirmation.
+        (!coldPair || (samples[0][0] + samples[1][0] <= PACKING_PROBE_MS &&
+          samples[0][0] <= samples[1][0]))
+      ) {
         const winner = samples[1][0] < samples[0][0] ? 1 : 0, other = 1 - winner
         if (samples[winner][0] < samples[other][0] * 0.8) {
           let shortCompiled = false
@@ -2944,8 +3070,17 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
             verifiedWinner = winner
         }
       }
+      let replacedColdPair = false
       if (verifiedWinner < 0) {
         for (let i = options.length - 1; i >= 0; i--) await timed(i)
+        // Only two warm comparisons may replace the default. If the
+        // challenger wins the reverse pair, repeat the cold pair last.
+        replacedColdPair = coldPair && !compiled && samples[1][1] < samples[0][1]
+        if (replacedColdPair) {
+          for (const row of samples) row.shift()
+          for (const row of work) row.shift()
+          for (let i = 0; i < options.length; i++) await timed(i)
+        }
         // Two pairs settle it where a timing is long (a phone's pipeline is
         // half a second, its two ways a tenth apart). On a fast GPU it is
         // 26 ms, timed to within a few ms, and the ways are a millisecond
@@ -2957,8 +3092,11 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
         // PACKING_PROBE_PAIRS: the other way must win them all.
         const spent = () => samples.reduce((sum, row) => sum + row.reduce((a, ms) => a + ms, 0), 0)
         const pair = () => samples.reduce((sum, row) => sum + row[row.length - 1], 0)
-        while (samples[0].length < PACKING_PROBE_PAIRS && spent() + pair() <= PACKING_PROBE_MS) {
-          const forward = samples[0].length % 2 === 0
+        // The alternate must win every warm round. The reverse pair is
+        // never dropped, so a loss there already settles a fresh choice.
+        const settled = coldPair && !compiled && !replacedColdPair
+        while (!settled && samples[0].length < PACKING_PROBE_PAIRS && spent() + pair() <= PACKING_PROBE_MS) {
+          const forward = samples[0].length % 2 === (replacedColdPair ? 1 : 0)
           for (let k = 0; k < options.length; k++) await timed(forward ? k : options.length - 1 - k)
         }
       }
@@ -2977,8 +3115,9 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       const earlier = this.incumbent?.tuned
       const standing = earlier?.f16Pack == null ? 0 : Math.max(0, options.findIndex((o) =>
         o.pack === earlier.f16Pack && (!native || o.matmul === earlier.f16Matmul)))
-      // (A cold first round counts neither as a loss nor as timer noise: see warmRounds.)
-      const warm = warmRounds(samples)
+      // Once the cold pair is replaced, the first remaining pair is the
+      // warm reverse trial. It must also clear the winning margin.
+      const warm = replacedColdPair ? samples : warmRounds(samples)
       const margin = earlier?.f16Pack == null ? 0.98 : keepMargin(warm)
       const eligible = this.packingReport.filter((_, i) =>
         i === standing || (verifiedWinner >= 0
@@ -3132,6 +3271,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
           settings.splice(s--, 1)
           continue
         }
+        await this.prepareEmbedding(gm, piece, false)
         for (let i = 0; i < count; i++) this.writeMatrix(gm, piece, i * piece.N)
         // Match the panel shader used for the complete embedding (where
         // it has panels: not on WebGPU, whose probe in panels timed one-row
@@ -3150,7 +3290,11 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
         this.embedding = made[index]
         await this.head(0, 1)
       }
-      for (let i = 0; i < settings.length; i++) await sample(i)
+      const warmAll = async () => {
+        for (let i = 0; i < settings.length; i++) await sample(i)
+      }
+      await Engine.preparePipelines(this.gpu, warmAll)
+      await warmAll()
       // (More rounds while the two fastest are within HEAD_CLOSE of each
       // other, up to HEAD_ROUNDS: in Firefox on a Pixel 10 Pro two rounds
       // timed Qwen3.5 2B GGUF's word and split heads 12.82 and 12.79 ms
@@ -3369,6 +3513,18 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
   /** The load's WebAssembly splitter (see q6Splitter): null where it can't run, undefined before the first rows. */
   private q6SplitWasm: ReturnType<typeof q6Splitter> | undefined = undefined
 
+  /** Compile the clear and Q6 upload kernels before writing the first chunk. */
+  private async prepareEmbedding(gm: GpuMatrix, piece: QuantMatrix, clear: boolean) {
+    const zero = () => {
+      if (clear) for (const t of this.matrixTextures(gm)) this.gpu.zero(t)
+    }
+    await Engine.preparePipelines(this.gpu, () => {
+      zero()
+      if (gm.q6Ordered || expandOnGpu(gm, this.buffers.act)) this.writeMatrix(gm, piece, 0)
+    })
+    zero()
+  }
+
   /** Writes `m`'s rows into rows [row0, row0 + m.N) of `gm` (row0 a multiple of 4). */
   private writeMatrix(gm: GpuMatrix, m: QuantMatrix, row0: number) {
     if (gm.q6Split) return this.writeQ6Split(gm, m, row0)
@@ -3394,11 +3550,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
     // Words of one row group: its quant texels' bytes over 4.
     const words = m.quants.length / groups
     const stage = this.buffers?.act
-    const gpuExpand =
-      gm.q6Expanded &&
-      TUNING.q6UploadGpu > 0 &&
-      stage?.internal === GL.RGBA32UI &&
-      stage.width >= blocks * 52
+    const gpuExpand = expandOnGpu(gm, stage)
     for (let g = g0; g < g0 + groups;) {
       const column = Math.floor(g / rowsPerColumn)
       const y = g - column * rowsPerColumn
@@ -4425,6 +4577,23 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
   }
 
   /**
+   * A synchronous pipeline creation can block Chrome's compositor even
+   * from a worker. Discover the variants with a dry run, then wait for
+   * background compilation before issuing real uploads, timings or reads.
+   */
+  private static async preparePipelines(gpu: Gpu | WebGpu, visit: () => void | Promise<void>) {
+    if (TUNING.deferWarmUp <= 0 || !("startDryRun" in gpu) || gpu.deferPipelines) return false
+    gpu.startDryRun()
+    try {
+      await visit()
+    } finally {
+      gpu.endDryRun()
+      await gpu.settlePipelines()
+    }
+    return true
+  }
+
+  /**
    * Runs every kind of pass once (a prompt batch, a draft batch, a single
    * token, both ways of sampling, a snapshot) so shaders compile, and the
    * driver builds its pipelines, at load rather than inside the first
@@ -4471,6 +4640,10 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
           this.gpu.deferPipelines = false
           await this.gpu.settlePipelines()
         }
+        if (!options.shortOnly) {
+          await this.measurePromptRows()
+          await this.measureShortPrompt()
+        }
         // Full draft batches' pipelines go on compiling after the load (the
         // next forward waits for any still compiling): awaited here they
         // cost a Pixel 10 Pro 330 ms more load; left to its first draft
@@ -4492,6 +4665,89 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       this.work = null
       this.reset()
     }
+  }
+
+  /**
+   * Sharing one token's dot products across threads doesn't predict how
+   * many rows a thread should read during prefill. Time both layouts on
+   * the feed-forward down projection, using the warm-up scratch. On an M4
+   * iPad a short forward hid the difference in the other layer work.
+   */
+  private async measurePromptRows() {
+    const rows = Math.min(512, this.batchSize, this.capacity, this.contextLength)
+    if (TUNING.gemmRowGroups > 0 || this.tuned.gemmRowGroups !== undefined ||
+        !this.f16 || !this.f16.wbuf || this.gpu.coopThreads <= 0 ||
+        rows < Math.max(TUNING.f16MinRows, SPLIT_ROWS + 1)) return
+    const layer = this.layers.find(l => l.down.bits === 4 && l.down.stored)
+    if (!layer) return
+    const b = this.buffers
+    const sample = async (groups: 1 | 2) => {
+      this.tuned.gemmRowGroups = groups
+      try {
+        const start = performance.now()
+        await this.matmul(b.act, layer.down, b.ffnOut, rows)
+        await this.gpu.finish()
+        return performance.now() - start
+      } finally {
+        delete this.tuned.gemmRowGroups
+      }
+    }
+    await Engine.preparePipelines(this.gpu, async () => {
+      await sample(1)
+      await sample(2)
+    })
+    // First use can be slow. On a cold GPU the next pair still
+    // runs at changing clocks. Warm both orders before comparing them.
+    await sample(1)
+    await sample(2)
+    await sample(2)
+    await sample(1)
+    const wins = async (reverse: boolean) => {
+      const first = await sample(reverse ? 2 : 1)
+      const second = await sample(reverse ? 1 : 2)
+      return reverse ? first < second * 0.98 : second < first * 0.98
+    }
+    // A stall in one round can hide a small gain. Retry only the losing
+    // order on a split decision. Two groups still have to win both ways.
+    const forward = await wins(false)
+    const reverse = await wins(true)
+    const useTwo = forward === reverse ? forward : await wins(forward)
+    this.tuned.gemmRowGroups = useTwo ? 2 : 1
+  }
+
+  /**
+   * A short prompt (often the part after cached tools) can spend longer
+   * unpacking weights for a matrix multiply than reading them directly
+   * several times. Compare on the warm-up layers, at the longest prompt
+   * we would split. Both orders must win. Cache the decision with tuning.
+   */
+  private async measureShortPrompt() {
+    if (this.tuned.splitPrompt !== undefined || this.capacity < SHORT_PROMPT_ROWS ||
+        this.contextLength < SHORT_PROMPT_ROWS || this.config.linear || this.config.streams ||
+        this.config.perLayer || !this.layers.every(layer => layer.gateUp.stored)) return
+    const tokens = new Array<number>(SHORT_PROMPT_ROWS).fill(0)
+    const sample = async (split: boolean) => {
+      this.reset()
+      await this.gpu.finish()
+      const start = performance.now()
+      const size = split ? SPLIT_ROWS : tokens.length
+      for (let i = 0; i < tokens.length; i += size)
+        await this.forwardBatch(tokens.slice(i, i + size), undefined)
+      await this.gpu.finish()
+      return performance.now() - start
+    }
+    await Engine.preparePipelines(this.gpu, async () => {
+      await sample(false)
+      await sample(true)
+    })
+    // Exclude first use for both paths.
+    await sample(false)
+    await sample(true)
+    const whole = [await sample(false)]
+    const split = [await sample(true), await sample(true)]
+    whole.push(await sample(false))
+    this.tuned.splitPrompt = replaces(split, whole, keepMargin([whole, split]))
+    this.reset()
   }
 
   /** A full draft batch, plain and with chunked attention, its rows read both ways with a guess (see warmUp). */
@@ -4621,6 +4877,12 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       scale = Math.max(scale, Math.abs(want[i]))
     }
     return scale > 0 ? diff / scale : diff
+  }
+
+  /** The validation reads must wait for a new conversion pipeline. */
+  private async runCheck(pass: Pass) {
+    await Engine.preparePipelines(this.gpu, () => this.gpu.run(pass))
+    this.gpu.run(pass)
   }
 
   /**
@@ -5421,11 +5683,17 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
         : 1
       const bits = w.bits === 8 ? 8 : 4
       const zeros = w.packed
-      const key = `${normed} ${format} ${lanes} ${bits} ${zeros}`
+      // The single-token tuning compares the cooperative matvec with
+      // an independent lane doing all four outputs. For symmetric Q4
+      // the latter can share activation reads without a barrier.
+      const single = lanes > 1 && bits === 4 && !zeros && rows === 1 &&
+        this.tuned.matvec === 0 && (this.tuned.lanes ?? TUNING.lanes) === 0
+      const whole = single || (lanes > 1 && bits === 4 && rows >= 4)
+      const key = `${normed} ${format} ${lanes} ${bits} ${zeros} ${whole} ${single}`
       let spec = this.bufferSpecs.get(key)
       if (!spec)
         this.bufferSpecs.set(key, (spec = lanes > 1
-          ? bufferPairs({ normed, lanes, format, bits, zeros })
+          ? bufferPairs({ normed, lanes, format, bits, zeros, whole, single })
           : bufferMatvec({ normed, wg: TUNING.bufferMatvecThreads, format, bits, zeros })))
       this.gpu.run({
         name: "matmul",
@@ -5562,6 +5830,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
     }
     return {
       max: spec("max", chunkMax),
+      gather: () => spec(`gather ${chunks}`, () => chunkGather(chunks)),
       argmax: spec(`argmax ${chunks}`, () => chunkArgmax({ chunks, rows: false })),
       rows: spec(`rows ${chunks}`, () => chunkArgmax({ chunks, rows: true }))
     }
@@ -5645,10 +5914,12 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
     return spec
   }
   private promptBufferSpec(trips: number) {
-    const rowGroups = TUNING.gemmRowGroups > 0 ? TUNING.gemmRowGroups : this.gpu.coopThreads > 0 ? 1 : 2
-    const key = `gemm ${trips} ${rowGroups}`
+    const rowGroups = TUNING.gemmRowGroups > 0 ? TUNING.gemmRowGroups
+      : this.gpu.coopThreads > 0 ? this.tuned.gemmRowGroups ?? 1 : 2
+    const count = trips > 0 && this.tuned.sharedGemmLoop ? "slice" : trips
+    const key = `gemm ${count} ${rowGroups}`
     let spec = this.bufferSpecs.get(key)
-    if (!spec) this.bufferSpecs.set(key, (spec = promptMatmulBuffer({ trips, rowGroups })))
+    if (!spec) this.bufferSpecs.set(key, (spec = promptMatmulBuffer({ trips: count, rowGroups })))
     return spec
   }
   /**
@@ -6331,7 +6602,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
     // from the same queries and cache (that output goes on).
     const qDims = c.numHeads * c.headDim
     const read = async () => {
-      this.gpu.run({
+      await this.runCheck({
         program: this.gpu.program(K.H2_TO_F32),
         inputs: { uX: b.attnOut },
         output: this.debugTexture(),
@@ -7437,7 +7708,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       await probe(layer, name, async () => {
         let src = tex
         if (h2) {
-          this.gpu.run({
+          await this.runCheck({
             program: this.gpu.program(K.H2_TO_F32),
             inputs: { uX: tex },
             output: this.debugTexture(),
@@ -8017,7 +8288,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       // What attentionError recomputes the attention from: the queries, its output, then the cache.
       await probe("q", async () => ({ data: await this.gpu.read(b.q, { x: 0, y: 0, width: qDims / 4, height: rows }), rows, dims: qDims, offset: pos0 }))
       await probe("attn_out", async () => {
-        this.gpu.run({
+        await this.runCheck({
           program: this.gpu.program(K.H2_TO_F32),
           inputs: { uX: b.attnOut },
           output: this.debugTexture(),
@@ -8033,7 +8304,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
             if (this.kvDebug) this.gpu.delete(this.kvDebug)
             this.kvDebug = this.f32(2 * c.headDim, Math.max(keys, this.capacity))
           }
-          this.gpu.run({
+          await this.runCheck({
             program: this.gpu.program(K.H2_TO_F32),
             inputs: { uX: layer.kv },
             output: this.kvDebug,
@@ -8113,6 +8384,8 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
     tokens: ArrayLike<number>,
     options: {
       draft?: boolean
+      /** Only the last hidden row of this prompt step will be read. */
+      prompt?: boolean
       /** Retain all final hidden rows for a calibration checksum. */
       fullRows?: boolean
       /**
@@ -8152,7 +8425,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       this.saving = saveAt !== undefined ? [] : null
       this.prefixSaving = learned ? { row: prefixAt!, state: learned } : null
       try {
-        const last = await this.forwardBatch(Array.from(tokens), undefined, false, saveAt, fullRows)
+        const last = await this.forwardBatch(Array.from(tokens), undefined, undefined, saveAt, fullRows)
         if (saveAt !== undefined) {
           const saved: Snapshot = { conv: [], windows: [], linear: this.saving! }
           this.keepSnapshot(pos0 + saveAt, saved, true)
@@ -8171,11 +8444,41 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
     }
     let last = 0
     let start = 0
-    for (const size of this.batchSizes(tokens.length)) {
+    // Keep checkpoint boundaries and full-row reads intact. Only split
+    // the work inside a single prompt step, never the snapshot plan.
+    const short = options.prompt && !fullRows && tokens.length > SPLIT_ROWS && tokens.length <= SHORT_PROMPT_ROWS
+    let split = short && this.tuned.splitPrompt
+    let sample: number[] | undefined
+    // A brief warm-up can overestimate the cost of small batches. On slow
+    // pipelines compare real short forwards in both orders, without running
+    // extra tokens. Distinguish two batches from three. Long contexts can
+    // make attention dominate, so leave them out of this comparison.
+    if (short && this.tuned.splitPrompt === false && "nativeProgram" in this.gpu &&
+        (this.tuned.submissionMs ?? 0) > this.gpu.expectedFrameMs * 2 && this.position <= this.batchSize) {
+      const count = Math.ceil(tokens.length / SPLIT_ROWS)
+      let times = this.shortTimings.get(count)
+      if (!times) this.shortTimings.set(count, (times = []))
+      if (times.length < 4) {
+        sample = times
+        split = times.length === 1 || times.length === 2
+      } else {
+        const whole = [times[0], times[3]], parts = [times[1], times[2]]
+        split = replaces(parts, whole, Math.min(0.8, keepMargin([whole, parts])))
+      }
+    }
+    const timingStart = sample ? performance.now() : 0
+    const sizes = split
+      ? Array.from({ length: Math.ceil(tokens.length / SPLIT_ROWS) }, (_, i) => Math.min(SPLIT_ROWS, tokens.length - i * SPLIT_ROWS))
+      : this.batchSizes(tokens.length)
+    for (const size of sizes) {
       const from = start
       start += size
       const batch = Array.from({ length: size }, (_, i) => tokens[from + i])
-      last = await this.forwardBatch(batch, undefined, false, undefined, fullRows)
+      last = await this.forwardBatch(batch, undefined, undefined, undefined, fullRows)
+    }
+    if (sample) {
+      await this.gpu.finish()
+      sample.push(performance.now() - timingStart)
     }
     return last
   }
@@ -8295,7 +8598,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
   guessedToken = -1
 
   /** Where a guessed token was read (see `forwardGuess`), while it's pending. */
-  private guessAt: number | null = null
+  private guessAt: { position: number; layers: number } | null = null
 
   /** Whether a guessed token's forward is pending (keepGuess or dropGuess). */
   get guessing() {
@@ -8305,25 +8608,31 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
   /**
    * Reads the token in the ids texture (CHUNK_ARGMAX's pick) as one
    * more token, without the CPU: it runs while the candidates are read back
-   * and a token drawn from them. If that's the token, keepGuess, and the
-   * GPU never waited; if not, dropGuess forgets it.
+   * and a token drawn from them. On a hit keepGuess finishes the token.
+   * On a miss dropGuess rolls back the layers already submitted.
    */
-  private async forwardGuess() {
+  private async forwardGuess(limit?: number) {
     if (this.position + 1 > this.contextLength) return
     // A token's per-layer table row is read from the file, by its id: nothing to read ahead of the pick.
     if (this.config.perLayer) return
     // Its state pass would overwrite the state accept replays a draft batch from.
     if (this.draft && this.config.linear) return
-    const at = this.position
-    await this.forwardBatch([0], undefined, true)
-    this.guessAt = at
+    // A sampled guess can be wrong. Only run enough layers to overlap
+    // the readback, leaving their residual in place until the draw.
+    const position = this.position
+    const partial = "nativeProgram" in this.gpu && !this.draft && !this.config.linear && !this.config.streams
+    const layers = partial && limit !== undefined && limit > 0 && limit < 1
+      ? Math.ceil(limit * this.layers.length)
+      : this.layers.length
+    await this.forwardBatch([0], undefined, { end: layers })
+    this.guessAt = { position, layers }
     this.gpu.flush()
   }
 
   /** forwardGuess while `read` goes back: a guess that throws frees the read. */
-  private async guessWhile(read: PendingRead) {
+  private async guessWhile(read: PendingRead, limit?: number) {
     try {
-      await this.forwardGuess()
+      await this.forwardGuess(limit)
     } catch (error) {
       read.cancel()
       throw error
@@ -8331,8 +8640,13 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
   }
 
   /** The guessed token was the one drawn: it stays in the cache. */
-  keepGuess() {
+  async keepGuess() {
+    const guess = this.guessAt
     this.guessAt = null
+    if (guess && guess.layers < this.layers.length) {
+      await this.forwardBatch([0], undefined, { from: guess.layers })
+      this.gpu.flush()
+    }
   }
 
   /**
@@ -8342,12 +8656,14 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
    */
   dropGuess() {
     if (this.guessAt === null) return
-    for (const layer of this.layers) {
+    // The untouched layers still hold their pre-guess state.
+    for (let i = 0; i < this.guessAt.layers; i++) {
+      const layer = this.layers[i]
       layer.conv?.state.reverse()
       layer.linear?.convState.reverse()
       layer.linear?.state.reverse()
     }
-    this.position = this.guessAt
+    this.position = this.guessAt.position
     this.guessAt = null
   }
 
@@ -8472,9 +8788,10 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
     penalty: number,
     guess = false,
     presencePenalty = 0,
-    unmaskedToo = false
+    unmaskedToo = false,
+    guessFraction?: number
   ): Promise<{ ids: Int32Array; logits: Float32Array; unmasked?: { ids: Int32Array; logits: Float32Array } }> {
-    return (await this.pick(row, 1, chunks, penalty, [], guess, 0, presencePenalty, unmaskedToo))[0]
+    return (await this.pick(row, 1, chunks, penalty, [], guess, 0, presencePenalty, unmaskedToo, guessFraction))[0]
   }
 
   private greedyOut: Texture | null = null
@@ -8576,7 +8893,8 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
     guess = false,
     penaltyRow0 = 0,
     presencePenalty = 0,
-    unmaskedToo = false
+    unmaskedToo = false,
+    guessFraction?: number
   ): Promise<Array<{ ids: Int32Array; logits: Float32Array; unmasked?: { ids: Int32Array; logits: Float32Array } }>> {
     const c = this.config
     const b = this.buffers
@@ -8627,6 +8945,17 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
           output: b.ids,
           rect: { x: 0, y: 0, width: 1, height: 1 }
         })
+      }
+      if (rows === 1 && native) {
+        this.gpu.run({
+          name: "pick",
+          program: native.gather(),
+          inputs: { uLogits: head.logits, uMask: b.mask, uAllowed: this.allowedTokens ?? b.mask, uMax: b.chunkMax },
+          uniforms: { ...uniforms, uCount: { int: count } },
+          output: b.candidates,
+          rect: { x: 0, y: 0, width: CHUNK / 4 + 2, height: count }
+        })
+        return
       }
       this.gpu.run({
         name: "pick",
@@ -8683,7 +9012,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       if (guess || TUNING.blockingReads <= 0 || both) {
         pending = this.gpu.readStart(b.candidates, rect)
         // Read it forward while the candidates go back to the CPU (see guess).
-        if (guess) await this.guessWhile(pending)
+        if (guess) await this.guessWhile(pending, guessFraction)
         unmaskedData = await unmaskedRead?.()
         data = await pending()
       } else {
@@ -9124,11 +9453,14 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
   private async forwardBatch(
     batch: Array<number>,
     probe: LayerProbe | undefined,
-    idsOnGpu = false,
+    /** Read the id from the GPU. A sampled guess may pause between layers. */
+    guess?: { from?: number; end?: number },
     /** Gated DeltaNet layers copy their state after this many rows into `saving`. */
     saveAt?: number,
     fullRows = false
   ) {
+    const firstLayer = guess?.from ?? 0
+    const endLayer = guess?.end ?? this.layers.length
     const c = this.config
     const b = this.buffers
     const rows = batch.length
@@ -9159,7 +9491,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
         ? Math.min(this.contextLength, pos0 + rows * (1 + this.querySlots()))
         : pos0 + rows
     )
-    if (!idsOnGpu) {
+    if (!guess) {
       this.gpu.write(
         b.ids,
         { x: 0, y: 0, width: 1, height: rows },
@@ -9207,7 +9539,10 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       prescaled &&
       (e.rgba4 || this.q4WordsHead(e) || (e.bits === 6 && !e.bytes && !e.q6Split && TUNING.q6FoldNorm > 0)) &&
       foldFfn(this.layers.length - 1)
-    if (embedFolded) {
+    if (firstLayer > 0) {
+      // Resuming a sampled guess. The preceding layer already wrote
+      // the residual and any folded norm for this layer.
+    } else if (embedFolded) {
       const texels = c.hiddenSize / 4
       const embedInputs = {
         uIds: b.ids,
@@ -9303,7 +9638,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       await probe(layer, name, async () => {
         let src = tex
         if (h2) {
-          this.gpu.run({
+          await this.runCheck({
             program: this.gpu.program(
               split
                 ? this.fromSplit(K.PAIR_TO_F32, ["uX"], split)
@@ -9352,7 +9687,10 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
     // Only the last row's logits are asked for (see lastRowOnly).
     const lastRowOnly = TUNING.lastRowOnly > 0 && rows > SPLIT_ROWS && !probe && !fullRows
     this.lastRowOnly = lastRowOnly
-    for (let i = 0; i < this.layers.length; i++) {
+    // A WebGPU guess runs ahead of the CPU, with forwardGuess flushing
+    // its last layer. Let the adaptive fences submit the groups in between.
+    const groupGuess = !!guess && "nativeProgram" in this.gpu
+    for (let i = firstLayer; i < endLayer; i++) {
       const layer = this.layers[i]
       const groupEnd = i > 0 && decodeLayers > 0 &&
         this.gpu.readsPerSlice > 0 && i % decodeLayers === 0
@@ -9360,7 +9698,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       else {
         if (groupEnd) await this.gpu.pace(2, true, 0, decodeLayers)
         // Grouped decode's fence flushes its own layers.
-        if ((!this.gpu.groupsDecode || decodeLayers <= 0 || this.gpu.readsPerSlice <= 0) &&
+        if (((!groupGuess && !this.gpu.groupsDecode) || decodeLayers <= 0 || this.gpu.readsPerSlice <= 0) &&
           TUNING.flushLayers > 0 && i > 0 && i % TUNING.flushLayers === 0)
           this.gpu.flush()
       }
@@ -9440,7 +9778,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
               if (this.kvDebug) this.gpu.delete(this.kvDebug)
               this.kvDebug = this.f32(2 * kvDims, Math.max(keys, this.capacity))
             }
-            this.gpu.run({
+            await this.runCheck({
               program: this.gpu.program(K.H2_TO_F32),
               inputs: { uX: kvCache },
               output: this.kvDebug,
@@ -9547,7 +9885,7 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 a=vec4(0);for(int i=0;i<64;i++){
       await look(i, "l_out", h, c.hiddenSize)
       if (paced) this.unpaced += rows * this.layerWork(i)
     }
-    this.position += rows
+    if (endLayer === this.layers.length) this.position += rows
     return lastRowOnly ? 0 : rows - 1
   }
 

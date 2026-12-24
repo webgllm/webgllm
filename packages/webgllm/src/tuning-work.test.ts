@@ -80,3 +80,192 @@ test("tuning's token forwards stay inside a small context: a stretch holds no mo
     }
   }
 })
+
+test("only a short prompt with a measured win is split, preserving token order and the last row", async () => {
+  const batches: number[][] = []
+  const engine = Object.assign(Object.create(Engine.prototype), {
+    gpu: {}, contextLength: 256, capacity: 64, position: 0, guessAt: null, tuned: { splitPrompt: true },
+    forwardBatch: async (tokens: number[]) => {
+      batches.push(tokens)
+      return tokens.length - 1
+    }
+  }) as Engine
+  const check = async (n: number, expected: number[], options = { prompt: true }) => {
+    batches.length = 0
+    const tokens = Array.from({ length: n }, (_, i) => i)
+    const row = await engine.forwardHidden(tokens, options)
+    assert.deepEqual(batches.map(batch => batch.length), expected)
+    assert.deepEqual(batches.flat(), tokens)
+    assert.equal(row, expected.at(-1)! - 1)
+  }
+  await check(8, [8])
+  await check(9, [8, 1])
+  await check(19, [8, 8, 3])
+  await check(24, [8, 8, 8])
+  await check(25, [25])
+  await check(19, [19], { prompt: false })
+  engine.tuned.splitPrompt = false
+  await check(19, [19])
+})
+
+test("short prompt calibration needs a win in both orders and reuses either result", async (t) => {
+  let now = 0
+  t.mock.method(performance, "now", () => now)
+  for (const [cost, win] of [[2, true], [4, false], [5, false]] as const) {
+    const calls: number[] = []
+    const probe = Object.assign(Object.create(Engine.prototype), {
+      contextLength: 24, capacity: 64, config: {}, layers: [{ gateUp: { stored: {} } }], tuned: {},
+      gpu: { finish: async () => undefined }, reset() {},
+      forwardBatch: async (tokens: number[]) => {
+        calls.push(tokens.length)
+        now += tokens.length === 8 ? cost : 12
+      }
+    })
+    await probe.measureShortPrompt()
+    assert.equal(probe.tuned.splitPrompt, win)
+    assert.deepEqual(calls, [24, 8, 8, 8, 24, 8, 8, 8, 8, 8, 8, 24])
+    calls.length = 0
+    await probe.measureShortPrompt()
+    assert.deepEqual(calls, [])
+  }
+})
+
+test("slow short prompts sample real forwards once in both orders, separately by batch count", async t => {
+  let now = 0
+  t.mock.method(performance, "now", () => now)
+  for (const [cost, win] of [[2, true], [4, false], [5, false]] as const) {
+    const batches: number[] = []
+    let waits = 0
+    const engine = Object.assign(Object.create(Engine.prototype), {
+      gpu: { nativeProgram() {}, expectedFrameMs: 16, finish: async () => { waits++ } },
+      position: 0, contextLength: 1024, capacity: 64, batchSize: 512, guessAt: null,
+      tuned: { splitPrompt: false, submissionMs: 120 }, shortTimings: new Map(),
+      forwardBatch: async (tokens: number[]) => {
+        batches.push(tokens.length)
+        now += tokens.length <= 8 ? cost : 12
+        return tokens.length - 1
+      }
+    }) as Engine
+    const run = async (n: number, expected: number[], prompt = true) => {
+      batches.length = 0
+      const row = await engine.forwardHidden(Array(n).fill(0), { prompt })
+      assert.equal(row, expected.at(-1)! - 1)
+      assert.deepEqual(batches, expected)
+    }
+    await run(19, [19])
+    await run(19, [19], false)
+    await run(15, [15])
+    await run(24, [8, 8, 8])
+    await run(19, [8, 8, 3])
+    await run(17, [17])
+    await run(20, win ? [8, 8, 4] : [20])
+    await run(16, [8, 8])
+    await run(8, [8])
+    await run(25, [25])
+    assert.equal(waits, 6)
+  }
+})
+
+test("short prompt timing leaves fast pipelines, WebGL, long contexts and full rows alone", async () => {
+  const calls: number[] = []
+  const gpu = { nativeProgram() {}, expectedFrameMs: 16, finish: async () => assert.fail("unexpected timing fence") }
+  const state = {
+    gpu: {} as Partial<typeof gpu>,
+    position: 0, contextLength: 1024, capacity: 64, batchSize: 512, guessAt: null,
+    tuned: { splitPrompt: false, submissionMs: 120 }, shortTimings: new Map<number, number[]>(),
+    forwardBatch: async (tokens: number[]) => {
+      calls.push(tokens.length)
+      return tokens.length - 1
+    }
+  }
+  const engine = Object.assign(Object.create(Engine.prototype), state) as Engine
+  const prompt = Array(19).fill(0)
+  await engine.forwardHidden(prompt, { prompt: true })
+  Object.assign(engine, { gpu })
+  state.tuned.submissionMs = 32
+  await engine.forwardHidden(prompt, { prompt: true })
+  state.tuned.submissionMs = 120
+  await engine.forwardHidden(prompt, { prompt: true, fullRows: true })
+  Object.assign(engine, { position: 513 })
+  await engine.forwardHidden(prompt, { prompt: true })
+  assert.equal(state.shortTimings.size, 0)
+  assert.deepEqual(calls, [19, 19, 19, 19])
+})
+
+test("native prompt rows are timed once in both orders on the feed-forward down projection", async (t) => {
+  let now = 0
+  t.mock.method(performance, "now", () => now)
+  const probe = (costs: number[]) => {
+    const seen: number[] = []
+    const engine = Object.assign(Object.create(Engine.prototype), {
+      tuned: {}, batchSize: 512, contextLength: 160, capacity: 256,
+      layers: [{ down: { bits: 4, stored: {} } }],
+      buffers: { act: {}, ffnOut: {} },
+      f16: { wbuf: {} }, gpu: { coopThreads: 32768, finish: async () => {} },
+      async matmul(input: unknown, matrix: unknown, out: unknown, rows: number) {
+        assert.equal(rows, 160)
+        assert.equal(input, engine.buffers.act)
+        assert.equal(matrix, engine.layers[0].down)
+        assert.equal(out, engine.buffers.ffnOut)
+        seen.push(engine.tuned.gemmRowGroups)
+        now += costs[seen.length - 1]
+      }
+    })
+    return { engine, seen }
+  }
+  // The first two rounds warm both orders. A split vote repeats only
+  // the order in which the challenger failed to clear the margin.
+  for (const [costs, retry, expected] of [
+    [[100, 90, 95, 100], [], 2],
+    [[100, 99, 99, 100], [], 1],
+    [[100, 90, 102, 100, 99, 100], [2, 1], 1],
+    [[100, 90, 102, 100, 94, 100], [2, 1], 2],
+    [[100, 105, 90, 100, 100, 93], [1, 2], 2]
+  ] as const) {
+    const { engine, seen } = probe([300, 600, 130, 105, ...costs])
+    await engine.measurePromptRows()
+    assert.equal(engine.tuned.gemmRowGroups, expected)
+    await engine.measurePromptRows()
+    assert.deepEqual(seen, [1, 2, 2, 1, 1, 2, 2, 1, ...retry])
+  }
+  for (const skip of [
+    { f16: null }, { f16: {} }, { layers: [] }, { contextLength: 8 }, { capacity: 8 },
+    { gpu: { coopThreads: 0 } }, { tuned: { gemmRowGroups: 2 } },
+    { layers: [{ down: { bits: 8, stored: {} } }] }
+  ]) {
+    const { engine, seen } = probe([])
+    Object.assign(engine, skip)
+    await engine.measurePromptRows()
+    assert.deepEqual(seen, [])
+  }
+  const { engine, seen } = probe([])
+  const pin = TUNING.gemmRowGroups
+  try {
+    TUNING.gemmRowGroups = 1
+    await engine.measurePromptRows()
+    assert.deepEqual(seen, [])
+  } finally {
+    TUNING.gemmRowGroups = pin
+  }
+  engine.gpu.finish = async () => { throw new Error("interrupted") }
+  await assert.rejects(engine.measurePromptRows(), /interrupted/)
+  assert.equal(engine.tuned.gemmRowGroups, undefined)
+})
+
+test("a shared prompt matmul uses the current full slice and keeps the clipped tail separate", () => {
+  const engine = Object.assign(Object.create(Engine.prototype), {
+    gpu: { coopThreads: 32768 }, bufferSpecs: new Map(), tuned: {}
+  })
+  const fast = engine.promptBufferSpec(64)
+  assert.notEqual(fast, engine.promptBufferSpec(128))
+  const tail = engine.promptBufferSpec(0)
+  engine.tuned.sharedGemmLoop = true
+  const shared = engine.promptBufferSpec(64)
+  assert.notEqual(shared, fast)
+  assert.equal(shared, engine.promptBufferSpec(128))
+  assert.match(shared.code, /let trips = u.kqSlice >> 1u;/)
+  assert.equal(tail, engine.promptBufferSpec(0))
+  assert.match(tail.code, /min\(u.kq, kq0 \+ u.kqSlice\)/)
+  engine.tuned.gemmRowGroups = 2
+  assert.notEqual(shared, engine.promptBufferSpec(64))
+})

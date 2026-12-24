@@ -339,6 +339,43 @@ export class WebGpu extends PacedGpu<Fence> {
     this.deferPipelines = false
   }
 
+  private planningOnly = false
+  get planning() { return this.planningOnly }
+
+  /** Before the real load, discover pipelines using only texture shapes.
+   * Never bind a placeholder or submit a dispatch. If a speculative shader
+   * fails, discard this early cache so normal loading can start cleanly. */
+  async planPipelines(visit: () => Promise<void>) {
+    const phase = this.activePhase, threads = this.coopThreads
+    this.device.pushErrorScope("validation")
+    this.startDryRun()
+    this.planningOnly = true
+    let complete = false
+    try {
+      await visit()
+      await this.settlePipelines()
+      complete = true
+    } finally {
+      this.endDryRun()
+      this.planningOnly = false
+      this.coopThreads = threads
+      this.resetPacing(true)
+      this.setPhase(phase)
+      await this.settlePipelines()
+      const error = await this.device.popErrorScope()
+      if (!complete || error || this.planFailed) {
+        this.programs.clear()
+        this.natives.clear()
+        this.slowCompiles = 0
+      }
+    }
+  }
+
+  private planFailed = false
+  private virtual(internal: number, width: number, height: number): Texture {
+    return { id: this.nextId++, tex: null, width, height, internal, bytes: 0 }
+  }
+
   /** Whether pipelines deferPipelines asked for are still compiling. */
   get compiling() {
     return this.pendingPipelines.length > 0
@@ -353,18 +390,29 @@ export class WebGpu extends PacedGpu<Fence> {
     return x.pipeline
   }
 
+  // On a cold M4 iPad, a fresh pipeline cost over 200 ms and a cached
+  // one under 4 ms. Require two batches averaging over 100 ms of wait
+  // per pipeline so a single slow submission can't change the choice.
+  private slowCompiles = 0
+  get costlyPipelines() { return this.slowCompiles >= 2 }
+
   /** Waits for the pipelines deferPipelines left compiling. */
   async settlePipelines() {
     const pending = this.pendingPipelines
     this.pendingPipelines = []
+    const started = performance.now()
     await Promise.all(pending)
+    if (pending.length && performance.now() - started > 100 * pending.length)
+      this.slowCompiles++
   }
 
   /** A compute pipeline: made now, or (deferPipelines) in the background, handed to `set` when it's done. */
   private makePipeline(descriptor: GPUComputePipelineDescriptor, set: (p: GPUComputePipeline) => void): GPUComputePipeline | undefined {
     if (!this.deferPipelines) return this.device.createComputePipeline(descriptor)
+    const planning = this.planning
     this.pendingPipelines.push(
       this.device.createComputePipelineAsync(descriptor).then(set, (error: Error) => {
+        if (planning) { this.planFailed = true; return }
         this.errors.push(`pipeline: ${error.message}`)
         set(this.device.createComputePipeline(descriptor))
       })
@@ -483,6 +531,7 @@ export class WebGpu extends PacedGpu<Fence> {
       program.pipelines.set(key, p)
       this.count(`native ${spec.code.slice(0, 40)}`, performance.now() - started)
     }
+    if (this.planning) return
     const inputs = [...spec.inputs, ...buffers].map(({ name }) => {
       const t = pass.inputs[name]
       if (!t) throw new GpuError(`Pass is missing input ${name}.`)
@@ -541,6 +590,7 @@ export class WebGpu extends PacedGpu<Fence> {
     const max = this.limits.maxTextureSize
     if (width > max || height > max || width < 1 || height < 1)
       throw new GpuError(`A ${width}×${height} texture is past this GPU's limit of ${max}.`)
+    if (this.planning) return this.virtual(internal, width, height)
     const f = formatOf(internal)
     this.device.pushErrorScope("out-of-memory")
     const tex = this.device.createTexture({
@@ -570,6 +620,8 @@ export class WebGpu extends PacedGpu<Fence> {
     rect: { x: number; y: number; width: number; height: number },
     data: { format: number; type: number; pixels: ArrayBufferView }
   ) {
+    // Pipeline discovery can visit uploads and reset recurrent state.
+    if (this.dryRun) return
     // The queue's write lands before the commands not yet submitted: fine
     // unless one of them uses the texture (it would see the new contents).
     // Otherwise staged behind them, which ends the compute pass. (A queued
@@ -628,6 +680,7 @@ export class WebGpu extends PacedGpu<Fence> {
   }
 
   delete(texture: Texture) {
+    if (this.planning) return
     // A queued pass that uses it is dispatched first: its bind groups are
     // made then, so they go with the texture's below.
     this.flushQueueUsing(texture)
@@ -650,6 +703,7 @@ export class WebGpu extends PacedGpu<Fence> {
   toStorage(texture: Texture): Texture | null {
     const rowBytes = texture.width * formatOf(texture.internal).bytes
     if (rowBytes % 256) return null
+    if (this.planning) return this.virtual(STORAGE_BUFFER, texture.width, texture.height)
     const bytes = rowBytes * texture.height
     this.device.pushErrorScope("out-of-memory")
     const buffer = this.device.createBuffer({ size: bytes, usage: BUFFER.STORAGE | BUFFER.COPY_DST })
@@ -671,6 +725,7 @@ export class WebGpu extends PacedGpu<Fence> {
 
   /** An empty storage buffer of `bytes` (a native pass's output; see NativeSpec), as a `width` × `height` texture's stand-in. */
   storage(bytes: number, width: number, height: number): Texture {
+    if (this.planning) return this.virtual(STORAGE_BUFFER, width, height)
     this.device.pushErrorScope("out-of-memory")
     const buffer = this.device.createBuffer({ size: bytes, usage: BUFFER.STORAGE | BUFFER.COPY_DST })
     void this.device.popErrorScope().then((e) => {
@@ -791,6 +846,7 @@ export class WebGpu extends PacedGpu<Fence> {
     const rect = pass.rect ?? { x: 0, y: 0, width: outputs[0].width, height: outputs[0].height }
     if (rect.width <= 0 || rect.height <= 0) return
     const v = this.variant(program, outputs, pass.inputs, rect.width, rect.height)
+    if (this.planning) return
     if (v.t.samplers.length > this.limits.maxTextureUnits)
       throw new GpuError(`This GPU reads ${this.limits.maxTextureUnits} textures in a pass; one needs ${v.t.samplers.length}.`)
     const inputs = v.t.samplers.map(({ name }) => {

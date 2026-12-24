@@ -48,11 +48,11 @@ await build({ stdin: { loader: "ts", resolveDir: join(process.cwd(), "src"), con
   import { CodedError } from './worker-errors.js';
   import { createSampler, draw, drawAt, grammarMixture, logprobsOf, verify, verifyAt } from './sampler.js';
   import { resolveSampling } from './model-sampling.js';
-  import { DraftPolicy, draftTimes, lookupDraft } from './draft.js';
+  import { DraftPolicy, GuessPolicy, draftTimes, lookupDraft } from './draft.js';
   import { closesWithText, createThinkingSplitter, createThinkingTracker, opensWithText, placeTokens, textOf, THINK_OPEN, thoughtTokens } from './reply.js';
   import { createReplyReader, readsToolCalls } from './chat-completions.js';
   const MAX_CHUNKS = 64, TUNING = { draftMatch: 2, draftStart: 4, guessDrafts: 0 };
-  const DRAFTS = 7, GUESS_MIN_HITS = 0.6, GUESS_WINDOW = 16;
+  const DRAFTS = 7;
   // (Text prompts: the image steps pass the prompt through; image-input.test.ts covers them.)
   const promptImages = async (_model, prompt) => ({ prompt, keys: prompt, images: [] }), encodeImages = async () => 0;
   const abortFor = () => new AbortController().signal;
@@ -111,7 +111,7 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
   const seen: number[][] = [], penalties: Array<[number, number]> = []
   let position = 0
   // Whole-logit readbacks, and raw prompts tokenized.
-  const reads = { logits: 0, raw: [] as string[], forwards: [] as number[], unmaskedToo: [] as boolean[] }
+  const reads = { batches: [] as number[][], penaltyRows: [] as number[], logits: 0, raw: [] as string[], forwards: [] as number[], unmaskedToo: [] as boolean[] }
   const claims: number[] = []
   // With `ranked`, the model's picks by the reply's position, each the first its mask allows (what argmax over
   // masked logits does): row r of a batch starting at reply token i picks for position i + r + 1.
@@ -153,6 +153,7 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
     setImages() {},
     // The first forward is the prompt's (in one batch: see batchSizes); the ones after it the reply's.
     async forwardHidden(batch: number[]) {
+      if (promptEnd >= 0 && batch.length > 1) reads.batches.push(batch.slice())
       if (promptEnd >= 0) batchStart = position
       position += batch.length
       if (promptEnd < 0) promptEnd = position
@@ -162,6 +163,7 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
     refuse(token: number) { refused.add(token) },
     async argmax(_row: number, _rows: number, penalty: number, _seenRows: unknown[], _guess: boolean, presence = 0) {
       penalties.push([penalty, presence])
+      if (_rows > 1) reads.penaltyRows.push(_seenRows.length)
       stepMasks.push(current)
       if (options.ranked) {
         const first = batchStart < 0 ? 0 : batchStart - promptEnd + _row + 1
@@ -190,7 +192,7 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
       return logits
     },
     // The candidates with the mask in force (refused ones at -Infinity), and without it when asked for too.
-    async candidates(_row = 0, _k = 0, _penalty = 1, _guess = false, _presence = 0, unmaskedToo = false) {
+    async candidates(_row = 0, _k = 0, _penalty = 1, _guess = false, _presence = 0, unmaskedToo = false, _guessFraction?: number) {
       const [ids, logits] = options.candidates ?? rankedCandidates(_row)
       const raw = { ids: Int32Array.from(ids), logits: Float32Array.from(logits) }
       reads.unmaskedToo.push(unmaskedToo)
@@ -198,7 +200,7 @@ function scripted(script: number[], options: { ranked?: Array<number[]>; draftin
       const unmasked = { ids: raw.ids, logits: raw.logits.map((l, i) => refused.has(ids[i]!) ? -Infinity : l) }
       return unmaskedToo && current ? { ...masked, unmasked } : masked
     },
-    async pick(_row: number, rows: number, _k = 0, _penalty = 1, _seen: unknown[] = [], _guess = false, _row0 = 0, _presence = 0, unmaskedToo = false) {
+    async pick(_row: number, rows: number, _k = 0, _penalty = 1, _seen: unknown[] = [], _guess = false, _row0 = 0, _presence = 0, unmaskedToo = false, _guessFraction?: number) {
       return Promise.all(Array.from({ length: rows }, (_, r) => this.candidates(r, 0, 1, false, 0, unmaskedToo)))
     }
   }
@@ -278,6 +280,24 @@ const done = (messages: WorkerResponse[]) => {
   assert.ok(d?.type === "done")
   return d
 }
+
+test("drafts resume after an edit and a wrong continuation still rolls back", async () => {
+  const start = ["a", "b", "c", "d", "Hello"].map(id)
+  const rest = [" world", ".", " more"].map(id)
+  const prompt = [2, ...start, id(" STOP"), ...rest, 2, 20, 21]
+  for (const continuation of [rest, [id(" hm"), id(".")]]) {
+    const tokens = [...start, id("The"), ...continuation]
+    const ranked = tokens.map(t => [t])
+    for (const [repetition_penalty, presence_penalty] of [[1, 0], [1.1, 0], [1, 0.5]]) {
+      const s = scripted([], { ranked, prompt, drafting: true })
+      await s.generate(request({ sampling: { temperature: 0, top_k: 1, repetition_penalty, presence_penalty } }))
+      assert.equal(text(s.messages), tokens.map(t => TEXT[t]).join(""))
+      assert.ok(s.reads.batches.some(b => b[0] === id("The") && b[1] === rest[0]))
+      const active = repetition_penalty !== 1 || presence_penalty !== 0
+      assert.equal(s.reads.penaltyRows.some(n => n > 0), active)
+    }
+  }
+})
 
 test("any end-of-generation token ends the reply, not only the eos, and writes no text", async () => {
   const a = scripted([id("Hello"), END_OF_TEXT, id(" world")])
@@ -393,6 +413,17 @@ const CALL = [TOOL_CALL, id("\n<function=get_weather>\n"), id("<parameter=city>\
 const callText = "<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>"
 const blocksEnd = (mask: Uint32Array | null) => !!mask && (mask[EOS >>> 5] & (1 << (EOS & 31))) === 0
 const allows = (mask: Uint32Array | null, token: number) => !mask || (mask[token >>> 5] & (1 << (token & 31))) !== 0
+
+test("offering tools only indexes the vocabulary when a call needs it", async (t) => {
+  for (const call of [false, true]) {
+    const s = scripted(call ? CALL : [id("Hello")])
+    const bytes = t.mock.method(s.model.tokenizer, "tokenBytes")
+    await s.generate(request({ tools: [weather] }))
+    assert.equal(text(s.messages), call ? callText : "Hello")
+    // " more" is in the vocabulary, never in either reply.
+    assert.equal(bytes.mock.calls.some(({ arguments: [token] }) => token === id(" more")), call)
+  }
+})
 
 test("a named tool's call is written in the model's format, held to that tool, and read from the text", async () => {
   const s = scripted([...CALL])
@@ -2186,4 +2217,67 @@ test("LFM2's reply ending partway through a </think> written in text: the unfini
           assert.equal(readLfm2(s.messages).reasoning, end.reasoning, label)
           assert.equal(done(s.messages).stats.thinkingTokens, end.tokens, label)
         }
+})
+
+test("the pipeline can stop and resume during a seeded reply without changing any picks", async () => {
+  const a = id("a"), b = id("b")
+  const sampling = { temperature: 1, top_k: 2, repetition_penalty: 1 }
+  const run = async (pipeline: boolean) => {
+    const s = scripted([], { candidates: [[a, b], [0, 0]] })
+    const engine = s.model.engine
+    const guesses: boolean[] = []
+    const candidates = engine.candidates.bind(engine)
+    engine.candidates = async (row, k, penalty, guess, presence, unmaskedToo) => {
+      guesses.push(!!guess)
+      engine.guessing = !!guess
+      engine.guessedToken = guess ? a : -1
+      const result = await candidates(row, k, penalty, guess, presence, unmaskedToo)
+      if (guesses.length > 40) result.logits[1] = -Infinity
+      return result
+    }
+    engine.dropGuess = engine.keepGuess = () => { engine.guessing = false }
+    const pick = engine.pick.bind(engine)
+    engine.pick = async (row, rows, k, penalty, seen, guess, row0, presence, both) => {
+      if (rows === 1) return [await engine.candidates(row, k, penalty, guess, presence, both)]
+      return pick(row, rows, k, penalty, seen, guess, row0, presence, both)
+    }
+    await s.generate(request({ sampling, seed: 133, maxTokens: 96, pipeline }))
+    return { answer: text(s.messages), guesses }
+  }
+  const normal = await run(false)
+  const adaptive = await run(true)
+  assert.equal(adaptive.answer, normal.answer)
+  assert.equal(adaptive.guesses[0], true)
+  assert.ok(adaptive.guesses.slice(8, 40).includes(false))
+  assert.ok(adaptive.guesses.slice(80, 90).every(Boolean))
+})
+
+test("a sampled miss keeps the measured read-ahead limit on the next single-token guess", async (t) => {
+  const a = id("a"), b = id("b")
+  const s = scripted([], { candidates: [[a, b], [0, -Infinity]] })
+  const engine = s.model.engine
+  let clock = 0, draws = 0
+  t.mock.method(performance, "now", () => clock)
+  const candidates = engine.candidates.bind(engine)
+  const limits: Array<number | undefined> = []
+  engine.candidates = async (row, k, penalty, guess, presence, both) => {
+    clock += 25
+    draws++
+    engine.guessing = !!guess
+    // Five timed hits have established a 4 ms limit. Miss twice in a row.
+    engine.guessedToken = draws === 7 || draws === 8 ? b : a
+    return candidates(row, k, penalty, guess, presence, both)
+  }
+  engine.dropGuess = engine.keepGuess = () => { engine.guessing = false }
+  engine.pick = async (row, rows, k, penalty, _seen, guess, _row0, presence, both, fraction) => {
+    assert.equal(rows, 1)
+    assert.equal(guess, true)
+    limits.push(fraction)
+    return [await engine.candidates(row, k, penalty, guess, presence, both, fraction)]
+  }
+  await s.generate(request({
+    sampling: { temperature: 0.1, top_k: 2, repetition_penalty: 1 },
+    seed: 133, maxTokens: 14, pipeline: true, speculative: false
+  }))
+  assert.deepEqual(limits, [4 / 25, 4 / 25])
 })

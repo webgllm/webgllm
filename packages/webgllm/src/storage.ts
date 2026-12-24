@@ -441,7 +441,8 @@ async function removeOldVersions(
 export async function download(
   file: ModelFile,
   onProgress: (loaded: number, total: number) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  preview?: (prefix: Uint8Array) => void
 ): Promise<File> {
   const done = await storedFile(file)
   if (done) return done
@@ -546,6 +547,18 @@ export async function download(
             loaded += wrote
             if (wrote !== value.byteLength)
               throw new DOMException(`There's no room to store ${file.path} past ${loaded} bytes.`, "QuotaExceededError")
+            // One bounded snapshot through the existing handle. Skip short
+            // transfers and near-complete resumes, and never retry a preview.
+            if (preview && loaded >= (8 << 20) && total - loaded >= (32 << 20)) {
+              const send = preview
+              preview = undefined
+              try {
+                const prefix = new Uint8Array(8 << 20)
+                if (access.read(prefix, { at: 0 }) === prefix.length) send(prefix)
+              } catch {
+                // Optional. Only the normal file reads can fail the load.
+              }
+            }
             onProgress(loaded, total)
           }
           access.flush()

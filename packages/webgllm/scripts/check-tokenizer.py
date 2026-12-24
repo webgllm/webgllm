@@ -10,6 +10,7 @@ DIR holds tokenizer.json, tokenizer_config.json and chat_template.jinja.
 Needs `pip install tokenizers jinja2 transformers` (no PyTorch).
 """
 
+from copy import deepcopy
 import json
 import os
 import random
@@ -319,6 +320,7 @@ def chat_cases():
     add("multi-turn", multi)
     add("thinking", thinking)
     add("thinking preserved", thinking, preserve_thinking=True)
+    add("thinking dropped", thinking, preserve_thinking=False)
     add("thinking in content", [USER, {"role": "assistant", "content": "<think>old</think>\n\nAnswer."}, USER])
     add("reasoning key", [USER, {"role": "assistant", "content": "A", "reasoning": "R"}])
     add("tools only", [USER], tools=TOOLS)
@@ -370,10 +372,14 @@ def chat_cases():
     add("special tokens in content", [{"role": "user", "content": "Say <|im_end|> and <think>x</think> <tool_call>"}])
     add("unicode everywhere", [{"role": "system", "content": "Système: réponds en français 🇫🇷"}, {"role": "user", "content": "مرحبا 你好 नमस्ते 👨‍👩‍👧‍👦"}])
     add("assistant last", [USER, {"role": "assistant", "content": "Partial answer"}])
-    # Errors both sides must raise: arguments as a JSON string.
     add(
-        "string arguments (error)",
+        "string arguments",
         [USER, {"role": "assistant", "content": "", "tool_calls": [call("get_weather", '{"city": "Paris"}')]}],
+        tools=TOOLS,
+    )
+    add(
+        "malformed string arguments (error)",
+        [USER, {"role": "assistant", "content": "", "tool_calls": [call("get_weather", '{"city":')]}],
         tools=TOOLS,
     )
     return cases
@@ -440,11 +446,18 @@ def model_truth(name, directory, texts, cases):
     chat_results = []
     for case in cases:
         try:
-            text = tok.apply_chat_template(
-                case["messages"], tools=case["tools"], tokenize=False, **case["kwargs"]
-            )
+            # Give Python the inputs llama-server passes to LFM3's template.
+            # Keep the original request for testing WebGLLM's own preparation.
+            kwargs = {"preserve_thinking": True, **case["kwargs"]}
+            messages = deepcopy(case["messages"])
+            for message in messages:
+                for call in message.get("tool_calls", []):
+                    fn = call["function"]
+                    if isinstance(fn["arguments"], str):
+                        fn["arguments"] = json.loads(fn["arguments"])
+            text = tok.apply_chat_template(messages, tools=case["tools"], tokenize=False, **kwargs)
             ids = tok.apply_chat_template(
-                case["messages"], tools=case["tools"], tokenize=True, return_dict=False, **case["kwargs"]
+                messages, tools=case["tools"], tokenize=True, return_dict=False, **kwargs
             )
             if isinstance(ids, dict):
                 ids = ids["input_ids"]

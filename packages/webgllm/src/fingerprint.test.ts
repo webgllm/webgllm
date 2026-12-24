@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { Engine } from "./engine.js"
 import { PacedGpu } from "./gpu/paced.js"
-import { bufferMatvec } from "./gpu/native.js"
+import { bufferMatvec, chunkGather } from "./gpu/native.js"
 import * as R from "./gpu/raon-kernels.js"
 import { WGSL_CODE } from "./gpu/wgsl.js"
 import { WebGpu } from "./gpu/webgpu.js"
@@ -16,6 +16,12 @@ test("the engine fingerprint covers the WebGPU backend, its native kernels, the 
   // The translator's classes and helpers, not only its exported entry points.
   for (const part of WGSL_CODE.filter((v) => typeof v === "function")) covered((part as { name: string }).name, String(part))
   assert.match(Engine.fingerprint, /^[0-9a-f]+$/)
+})
+
+test("the engine fingerprint includes the shared picker shader behind the native wrappers", () => {
+  const rank = "let rank = i32(atomicLoad(&ahead));"
+  assert.ok(chunkGather(2).code.includes(rank))
+  assert.ok(Engine.fingerprintText().includes(rank))
 })
 
 test("the engine fingerprint covers Raon's kernels: a change to one of them alone is a change to it", () => {

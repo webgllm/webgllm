@@ -331,7 +331,7 @@ async function turn(engine: Engine, tokenizer: Tokenizer, messages: Array<ChatMe
     const more = reply.length < Math.min(params.reply, room)
     if (engine.guessing) {
       if (engine.guessedToken === token) {
-        engine.keepGuess()
+        await engine.keepGuess()
         cached.push(token)
         if (!more) break
         token = top(await engine.candidates(0, k, penalty, true))
@@ -563,6 +563,17 @@ async function draftCheck(params: Params, got: Awaited<ReturnType<typeof files>>
         engine.reset()
         await engine.forwardHidden(prompt)
         const last = await engine.forwardHidden(rest.slice(0, n), { draft: true })
+        // check() reads one row at a time. Also exercise the batched head,
+        // including rejected rows, against those same hidden states.
+        if (keep === 1) {
+          const first = last - n + 1
+          const batch = await engine.argmax(first, n, 1, [])
+          for (let r = 0; r < n; r++) {
+            const [single] = await engine.argmax(first + r, 1, 1, [])
+            if (batch[r] !== single)
+              throw new Error(`Draft head row ${r} of ${n} picked ${batch[r]}, read alone it picked ${single}.`)
+          }
+        }
         for (let r = 0; r < keep; r++) await check(last - n + 1 + r, r)
         await picks(last - n + 1, n)
         engine.accept(keep)
